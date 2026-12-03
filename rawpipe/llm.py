@@ -122,5 +122,3 @@ class LocalQwenLLM:
         await worker          # 生成线程如果出了异常，在这里重新抛出
         self.history += [{"role": "user", "content": user_text},
                          {"role": "assistant", "content": reply}]
-        self.history += [{"role": "user", "content": user_text},
-                         {"role": "assistant", "content": reply}]

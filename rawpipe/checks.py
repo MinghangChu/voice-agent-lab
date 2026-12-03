@@ -1,0 +1,142 @@
+"""单独验证三个模块（不经过管道）：python -m rawpipe check asr|llm|tts。
+
+每个模块各自加载、各自计时，先确认它们能在这台机器上跑起来、数字是多少，
+再去接管道。出了问题能立刻知道是模型的问题还是管道的问题。
+"""
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+
+from .audio import FRAME_SEC, WaveWriter, iter_frames, read_wav_16k_mono, resample
+from .questions import QUESTIONS
+from .tracing import now
+
+
+def cer(ref: str, hyp: str) -> float:
+    """字错误率（先去掉标点和空白再算编辑距离）。"""
+    strip = lambda s: re.sub(r"[\s，。、！？!?；;：:,.]", "", s)
+    ref, hyp = strip(ref), strip(hyp)
+    d = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        prev, d[0] = d[0], i                  # prev = 左上角那一格（对角线）
+        for j, h in enumerate(hyp, 1):
+            cur = min(d[j] + 1,               # 删
+                      d[j - 1] + 1,           # 插
+                      prev + (r != h))        # 对角线：相同则 0，不同则替换
+            prev, d[j] = d[j], cur
+    return d[len(hyp)] / max(len(ref), 1)
+
+
+async def check_asr(root: Path, questions_dir: Path, realtime: bool) -> None:
+    """3a：按实时速度喂 5 段提问，看 partial 什么时候出来、最终文本对不对。"""
+    from .stt import SherpaSTT
+
+    t0 = now()
+    stt = SherpaSTT(root / "asr-zipformer-zh-int8")
+    print(f"ASR 加载 {now() - t0:.2f}s（CPU，2 线程）")
+    manifest = json.loads((questions_dir / "questions.json").read_text(encoding="utf-8"))
+    errors = []
+    for item in manifest:
+        pcm = read_wav_16k_mono(questions_dir / item["file"])
+        duration = len(pcm) / 2 / 16000
+        stt.reset()
+        t0, last, updates, busy, first_partial = now(), "", 0, 0.0, None
+        for i, frame in enumerate(iter_frames(pcm)):
+            s = now()
+            text = await stt.feed(frame)
+            busy += now() - s
+            if text != last:
+                updates += 1
+                last = text
+                if first_partial is None and text:
+                    first_partial = now() - t0
+            if realtime:
+                await asyncio.sleep(max(0, t0 + (i + 1) * FRAME_SEC - now()))
+        s = now()
+        final = await stt.finish()
+        busy += now() - s
+        errors.append(cer(item["text"], final))
+        print(f"\n{item['file']}  {duration:.1f}s")
+        print(f"  参考：{item['text']}")
+        print(f"  识别：{final}")
+        print(f"  首个 partial @{first_partial if first_partial is None else round(first_partial, 2)}s"
+              f"｜partial 更新 {updates} 次｜解码总耗时 {busy:.2f}s（RTF {busy / duration:.3f}）")
+    print(f"\n5 段平均字错误率：{np.mean(errors):.1%}")
+
+
+async def check_llm(root: Path) -> None:
+    """3b：流式生成，测首 token 延迟和每秒 token 数。"""
+    from .llm import LocalQwenLLM
+
+    t0 = now()
+    llm = LocalQwenLLM(root / "llm-qwen3-4b-instruct-2507")
+    print(f"LLM 加载 {now() - t0:.1f}s，权重显存 {llm.vram_gb:.2f}GB")
+    try:
+        import torch
+        torch.cuda.reset_peak_memory_stats()
+    except Exception:  # noqa: BLE001
+        torch = None
+    for i, q in enumerate(QUESTIONS[:2], 1):
+        t0, first, n = now(), None, 0
+        text = ""
+        async for chunk in llm.stream(q):
+            if first is None:
+                first = now()
+            n += 1
+            text += chunk
+        total = now() - t0
+        gen = total - (first - t0)
+        print(f"\n问：{q}\n答：{text}")
+        print(f"  首 token {1000 * (first - t0):.0f}ms｜{n} 段 / {gen:.2f}s ≈ {n / gen:.1f} 段/s")
+    if torch is not None:
+        print(f"\n峰值显存：{torch.cuda.max_memory_allocated() / 1e9:.2f}GB")
+
+
+async def check_tts(root: Path, speaker: str, out: Path) -> None:
+    """3c：合成几句，测合成耗时和速度；顺便把 8 个中文音色各合成一句供试听。"""
+    from .tts import KOKORO_ZH_SPEAKERS, SherpaTTS
+
+    t0 = now()
+    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
+    print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，线程数 2")
+    out.mkdir(parents=True, exist_ok=True)
+    for text in ["你好，我是一个语音助手。", *QUESTIONS]:
+        t0 = now()
+        pcm = tts.synth_sync(text)
+        sec = now() - t0
+        audio = len(pcm) / 2 / tts.sample_rate
+        print(f"  {len(text):2d}字 合成 {sec * 1000:6.0f}ms → 音频 {audio:4.1f}s（RTF {sec / audio:.3f}） {text[:14]}…")
+    print("\n8 个中文音色（同一句话），请试听后选一个：")
+    text = "你好，我是一个语音助手，很高兴认识你。"
+    for name in KOKORO_ZH_SPEAKERS:
+        tts.sid = KOKORO_ZH_SPEAKERS[name]
+        pcm = tts.synth_sync(text)
+        w = WaveWriter(out / f"voice_{name}.wav", tts.sample_rate)
+        w.write(pcm)
+        w.close()
+        print(f"  {out / f'voice_{name}.wav'}")
+
+
+def make_questions(root: Path, speaker: str, out: Path) -> None:
+    """用 kokoro 把 5 个问题合成 16k 单声道 WAV，当作用户说的话。"""
+    from .tts import SherpaTTS
+
+    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for i, text in enumerate(QUESTIONS, 1):
+        pcm = tts.synth_sync(text)
+        x = np.frombuffer(pcm, np.int16)
+        x16 = np.round(resample(x, tts.sample_rate, 16000)).astype(np.int16)
+        w = WaveWriter(out / f"q{i}.wav", 16000)
+        for frame in iter_frames(x16.tobytes()):
+            w.write(frame)
+        w.close()
+        manifest.append({"file": f"q{i}.wav", "text": text, "seconds": round(w.seconds, 2)})
+        print(f"  {out / f'q{i}.wav'}  {w.seconds:.1f}s  {text}")
+    (out / "questions.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

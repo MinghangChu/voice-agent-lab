@@ -3,21 +3,26 @@
 为什么要切：TTS 需要拿到一段相对完整的文本才能合成。
 LLM 一边生成，我们一边切，切出一句就立刻送 TTS，后面的句子边生成边播。
 
-首句切得短（first_max），因为首句的长度直接决定 TTS 首包延迟。
+首句的策略（本机实测，见 README「做过的实验」）：
+
+  等整句生成完再合成     端到端 2446ms   听感最好，但最慢
+  首句最长 16 字         端到端 1364ms   在逗号处切，自然
+  首句最长 6 字          端到端  869ms   最快，但会把词切断（「…是先｜识字再合成」）
+  在第一个标点处切（默认）              既自然又快：「你好，」「会识别插话，」这样的短句先出声
 
 切在哪里只取决于「当前缓冲区的前 limit 个字」，和 token 是一个一个来还是一次来一串无关。
 """
 
 STRONG = "。！？!?；;\n"     # 强边界：一定切
-SOFT = "，,、：:"            # 弱边界：够长了才切
+SOFT = "，,、：:"            # 弱边界：逗号、顿号等
 
 
 class SentenceSplitter:
-    def __init__(self, first_max: int = 16, soft_min: int = 6, max_len: int = 40):
+    def __init__(self, first_max: int = 24, soft_min: int = 2, max_len: int = 40):
         """
-        first_max  首句最长多少字（到了就硬切）
-        soft_min   首句在弱边界前至少要有多少字，才允许在弱边界切
-        max_len    后面每句最长多少字
+        first_max  首句最长多少字。到了还没遇到标点才硬切
+        soft_min   首句在弱边界前至少要有多少字，才允许在弱边界切（默认 2 = 见标点就切）
+        max_len    后面每句最长多少字。后面的句子不着急，可以长一些，读起来更连贯
         """
         self.first_max = first_max
         self.soft_min = soft_min
@@ -55,10 +60,15 @@ class SentenceSplitter:
         strong = self._first(buf, STRONG)
         soft = self._first(buf, SOFT)
 
-        if strong is not None and strong < limit:
-            cut = strong + 1                      # 强边界：马上切
-        elif first and soft is not None and soft < limit and soft + 1 >= self.soft_min:
-            cut = soft + 1                        # 首句：弱边界够长就切，为了尽快出声
+        if first:
+            # 首句：第一个标点（句号、逗号都算）处就切，为了尽快出声
+            marks = [i for i in (strong, soft)
+                     if i is not None and (i != soft or soft + 1 >= self.soft_min)]
+        else:
+            # 后面的句子：只在强边界切，逗号留着让一句话读得更连贯
+            marks = [strong] if strong is not None else []
+        if marks and min(marks) < limit:
+            cut = min(marks) + 1
         elif len(buf) >= limit:
             # 太长了必须切：优先在这个长度内最后一个弱边界切，读起来更自然
             last = max(buf.rfind(c, 0, limit) for c in SOFT)

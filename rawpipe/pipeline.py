@@ -92,9 +92,10 @@ async def _sentences(tokens: AsyncIterator[str], splitter: SentenceSplitter,
     trace.mark("sentence_last")
 
 
-async def _reply(prompt: str, llm, tts, down: asyncio.Queue, trace: TurnTrace) -> None:
+async def _reply(prompt: str, llm, tts, down: asyncio.Queue, trace: TurnTrace,
+                split_kwargs: dict | None = None) -> None:
     """回复 worker：LLM -> 切句 -> TTS -> 下行队列。"""
-    async for sent in _sentences(llm.stream(prompt), SentenceSplitter(), trace):
+    async for sent in _sentences(llm.stream(prompt), SentenceSplitter(**(split_kwargs or {})), trace):
         t0 = time.perf_counter()            # 这一句开始合成
         first_frame = True
         async for frame in tts.synthesize(sent):
@@ -122,8 +123,12 @@ async def _play(down: asyncio.Queue, sink: AudioSink, trace: TurnTrace) -> None:
 
 # ---------------------------------------------------------------- 一轮对话
 
-async def run_turn(turn_id: int, source: AudioSource, stt, llm, tts, sink: AudioSink) -> TurnTrace:
-    """跑完一轮：用户说完一句话，助手回答并播完。返回这一轮的时间线。"""
+async def run_turn(turn_id: int, source: AudioSource, stt, llm, tts, sink: AudioSink,
+                   split_kwargs: dict | None = None) -> TurnTrace:
+    """跑完一轮：用户说完一句话，助手回答并播完。返回这一轮的时间线。
+
+    split_kwargs 传给切句器的参数（first_max / soft_min / max_len），用来调首句长度。
+    """
     up: asyncio.Queue = asyncio.Queue()
     down: asyncio.Queue = asyncio.Queue()
     trace = TurnTrace(turn_id)
@@ -140,7 +145,7 @@ async def run_turn(turn_id: int, source: AudioSource, stt, llm, tts, sink: Audio
             trace.text["asr_text"] = result.text
             trace.text["n_user_chars"] = len(result.text)
             if result.text.strip():
-                await _reply(result.text, llm, tts, down, trace)
+                await _reply(result.text, llm, tts, down, trace, split_kwargs)
             else:
                 trace.text["note"] = "没识别到内容，本轮不回复"
                 await down.put(Item(time.perf_counter(), None))

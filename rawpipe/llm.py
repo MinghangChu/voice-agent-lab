@@ -13,9 +13,10 @@ from typing import AsyncIterator, Protocol
 
 # 语音场景对回答的要求：短、口语化、没有书面符号。回答越短，首句越快出来。
 DEFAULT_SYSTEM_PROMPT = (
-    "你是一个语音助手，正在和用户实时语音对话。"
-    "请用中文口语直接回答，每次回答不超过两句话、总共不超过 60 个字。"
-    "不要用列表、标题、Markdown、表情或任何无法读出来的符号。"
+    "你是一个语音助手，正在和用户实时语音对话。你说的每个字都会被直接转成语音播出来。"
+    "请用口语化的中文直接回答，每次不超过两句话、总共不超过 60 个字。"
+    "绝对不要使用序号、列表、引号、括号、Markdown、表情符号，因为语音合成读不了它们。"
+    "如果要列举几个要点，就用口语说出来，比如第一是什么、第二是什么。"
 )
 
 
@@ -61,17 +62,34 @@ class LocalQwenLLM:
         self.history: list[dict[str, str]] = []
         self.load_seconds = time.perf_counter() - t0
         self.vram_gb = torch.cuda.memory_allocated() / 1e9
+        # 预热：第一次 generate 要做 CUDA kernel 的初始化，实测首 token 要 520ms，之后只要 75~170ms。
+        # 在加载时先空跑一次，第一轮对话就不会背这个开销
+        self.warmup()
+
+    def warmup(self) -> None:
+        import torch
+
+        ids = self.tok.apply_chat_template(
+            [{"role": "user", "content": "你好"}], add_generation_prompt=True, return_tensors="pt",
+        )["input_ids"].to(self.device)
+        with torch.inference_mode():
+            self.model.generate(ids, max_new_tokens=4, do_sample=False)
 
     def _generate(self, prompt_ids, streamer) -> None:
         import torch
 
-        with torch.inference_mode():
-            self.model.generate(
-                prompt_ids,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,          # 贪心解码：同样的问题回答稳定，方便对比延迟
-                streamer=streamer,
-            )
+        try:
+            with torch.inference_mode():
+                self.model.generate(
+                    prompt_ids,
+                    max_new_tokens=self.max_new_tokens,
+                    do_sample=False,          # 贪心解码：同样的问题回答稳定，方便对比延迟
+                    streamer=streamer,
+                )
+        finally:
+            # 不管正常结束还是出错，都给消费端一个结束信号。
+            # 否则生成线程一旦抛异常，等待 token 的一方会永远等下去。
+            streamer.end()
 
     async def stream(self, user_text: str) -> AsyncIterator[str]:
         from transformers import TextIteratorStreamer
@@ -81,7 +99,7 @@ class LocalQwenLLM:
         messages += self.history + [{"role": "user", "content": user_text}]
         prompt_ids = self.tok.apply_chat_template(
             messages, add_generation_prompt=True, return_tensors="pt",
-        ).to(self.device)
+        )["input_ids"].to(self.device)
 
         # TextIteratorStreamer 是一个线程安全队列：generate 在线程里往里塞 token，这里往外取
         streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True)
@@ -96,10 +114,13 @@ class LocalQwenLLM:
                     break
                 reply += chunk
                 yield chunk
-        finally:
+        except BaseException:
             # 下游提前不听了（W2 的打断会用到）：放弃这个生成任务。
             # 注意线程本身打断不了，generate 会在后台把剩下的 token 跑完，W2 需要加停止开关。
             worker.cancel()
-        await worker
+            raise
+        await worker          # 生成线程如果出了异常，在这里重新抛出
+        self.history += [{"role": "user", "content": user_text},
+                         {"role": "assistant", "content": reply}]
         self.history += [{"role": "user", "content": user_text},
                          {"role": "assistant", "content": reply}]

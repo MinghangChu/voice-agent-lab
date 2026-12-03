@@ -14,9 +14,9 @@ def test_strong_boundary_always_cuts():
     assert feed("你好。我是助手。") == ["你好。", "我是助手。"]
 
 
-def test_first_sentence_needs_enough_chars_before_comma():
-    # 第一个逗号前只有 2 个字，不切；第二个逗号前有 12 个字，切
-    assert feed("你好，我是一个语音助手，可以回答问题。") == ["你好，我是一个语音助手，", "可以回答问题。"]
+def test_first_sentence_cuts_at_first_comma_to_speak_soon():
+    # 首句见逗号就切，让第一段声音尽快出来
+    assert feed("你好，我是一个语音助手，可以回答问题。") == ["你好，", "我是一个语音助手，可以回答问题。"]
 
 
 def test_later_sentences_keep_commas():
@@ -28,7 +28,7 @@ def test_no_punctuation_gets_hard_cut():
     s = "这是一个没有任何标点符号但是特别特别长的句子需要被硬切掉才行"
     out = feed(s)
     assert "".join(out) == s
-    assert len(out) == 2 and len(out[0]) == 16
+    assert len(out) == 2 and len(out[0]) == 24
 
 
 def test_ascii_period_is_not_a_boundary():
@@ -36,7 +36,7 @@ def test_ascii_period_is_not_a_boundary():
 
 
 def test_flush_emits_remainder():
-    assert feed("你好，我是助手") == ["你好，我是助手"]
+    assert feed("你好，我是助手") == ["你好，", "我是助手"]
 
 
 def test_token_by_token_matches_whole():

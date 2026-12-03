@@ -80,6 +80,8 @@ class SherpaSTT:
         )
         self._stream = None
         self.reset()
+        self._finish_sync()   # 预热：第一次解码有初始化开销（实测 ~90ms，之后 ~45ms）
+        self.reset()
 
     def reset(self) -> None:
         self._stream = self._rec.create_stream()

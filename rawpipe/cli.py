@@ -77,7 +77,8 @@ def cmd_run(args: argparse.Namespace) -> None:
             print(f"\n第 {i} 轮：{wav.name}")
             source = FileSource(wav, realtime=realtime)
             sink = FileSink(out / f"reply_{i}.wav", tts.sample_rate, realtime=realtime)
-            trace = await run_turn(i, source, stt, llm, tts, sink)
+            trace = await run_turn(i, source, stt, llm, tts, sink,
+                                   split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min})
             writer.write(trace)
             print(f"  识别：{trace.text.get('asr_text', '')!r}")
             if "partial_first" in trace.text:
@@ -127,6 +128,8 @@ def main() -> None:
     p.add_argument("--out", default="runs", help="输出目录")
     p.add_argument("--fake", action="store_true", help="用假服务跑，不加载模型")
     p.add_argument("--no-realtime", action="store_true", help="不按实时速度采集和播放（更快，但排队数据失真）")
+    p.add_argument("--first-max", type=int, default=24, help="首句最长多少字，到了还没遇到标点才硬切")
+    p.add_argument("--soft-min", type=int, default=2, help="首句在逗号前至少多少字才切（2 = 见逗号就切）")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("report", help="从 trace.jsonl 重新出耗时表")

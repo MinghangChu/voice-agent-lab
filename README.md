@@ -95,3 +95,4 @@ python -m rawpipe report runs/<时间戳>/trace.jsonl  # 从日志重新出表
 
 - [docs/W1-实施步骤.md](docs/W1-实施步骤.md)：W1 的实施步骤与选型记录
 - [docs/W1-问题与解决方案.md](docs/W1-问题与解决方案.md)：遇到的问题、方案、效果、实测数据与遗留问题
+- [docs/端到端延迟分析优化记录.md](docs/端到端延迟分析优化记录.md)：延迟逐段拆解、优化效果与下一步方向

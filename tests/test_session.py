@@ -1,0 +1,535 @@
+"""用假服务测连续会话：VAD 端点、状态机、打断。不需要任何模型，也不依赖实时速度。
+
+时间都是「虚拟」的：FakeVAD 按帧号判断有没有声，端点检测器按帧数判断静音够不够。
+需要「回复正在播的时候用户插话」这种时序，就用一个会卡的 Sink 把播放挡住，
+再用 on_event 回调让 Source 知道什么时候该往下产帧。
+"""
+
+import asyncio
+from collections import defaultdict
+
+import numpy as np
+import pytest
+
+from rawpipe.audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
+from rawpipe.llm import FakeLLM
+from rawpipe.session import run_session
+from rawpipe.stt import FakeSTT
+from rawpipe.tts import FakeTTS
+from rawpipe.vad import FakeVAD
+
+TEXT1 = "你好，请介绍一下你自己。"
+TEXT2 = "那打断是怎么做的？"
+REPLY = "你好。我是助手。再见。"          # 切成两句：「你好。」「我是助手。再见。」
+SEC = 0.032                              # 一帧的时长
+
+
+def frame(amp: int) -> bytes:
+    """幅值为 amp 的帧。amp=0 是静音。"""
+    return (amp * np.ones(FRAME_BYTES // 2, np.int16)).tobytes()
+
+
+def nf(sec: float) -> int:
+    return round(sec / SEC)
+
+
+class ScriptedSTT(FakeSTT):
+    """每次 finish() 按顺序返回下一段文本。"""
+
+    def __init__(self, texts):
+        super().__init__(cost_per_frame=0)
+        self.texts = list(texts)
+
+    async def finish(self) -> str:
+        await asyncio.sleep(0.01)
+        return self.texts.pop(0)
+
+
+class TaggedTTS(FakeTTS):
+    """第 N 句的音频用固定幅值 N×100 标记，播放端就能分辨这是第几句的声音。"""
+
+    def __init__(self):
+        super().__init__(synth_delay=0.01, sec_per_char=0.2)
+        self.n_sentences = 0
+
+    async def synthesize(self, text: str, should_stop=None):
+        self.n_sentences += 1
+        await asyncio.sleep(0.01)
+        f = frame(self.n_sentences * 100)
+        for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
+            if should_stop and should_stop():
+                return
+            yield f
+
+
+class GateSink:
+    """写到第 block_after 帧之后卡住，直到 release 被打开。block_after=None 表示不卡。"""
+
+    sample_rate = SAMPLE_RATE
+
+    def __init__(self, block_after: int | None = None):
+        self.tags: list[int] = []          # 每一帧的句子编号
+        self.block_after = block_after
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def write(self, pcm: bytes) -> None:
+        self.tags.append(int(np.frombuffer(pcm, np.int16)[0]) // 100)
+        if self.block_after is not None and len(self.tags) >= self.block_after:
+            await self.release.wait()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class Hook:
+    """记住每种事件发生了几次，并让测试能等「第 n 次某种事件」。"""
+
+    def __init__(self):
+        self.counts: dict[str, int] = defaultdict(int)
+        self.conds: dict[tuple[str, int], asyncio.Event] = defaultdict(asyncio.Event)
+
+    def __call__(self, kind: str, trace) -> None:
+        self.counts[kind] += 1
+        self.conds[(kind, self.counts[kind])].set()
+
+    async def wait(self, kind: str, n: int = 1) -> None:
+        await asyncio.wait_for(self.conds[(kind, n)].wait(), 5)
+
+
+def services(texts, reply: str = REPLY):
+    llm = FakeLLM(reply=reply, first_token_delay=0.05, token_interval=0.005)
+    return ScriptedSTT(texts), llm, TaggedTTS()
+
+
+class Src:
+    """把一个异步生成器包成 AudioSource（接口要求有 frames()）。"""
+
+    def __init__(self, gen):
+        self._gen = gen
+
+    def frames(self):
+        return self._gen
+
+
+def go(source, segments, stt, llm, tts, sink, hook, guard=None):
+    """跑完一个会话，返回每一轮的日志（dict）。5 秒内没结束就当挂死。"""
+    if not hasattr(source, "frames"):
+        source = Src(source)
+
+    async def main():
+        records = await asyncio.wait_for(
+            run_session(source, stt, llm, tts, sink, FakeVAD(segments), on_event=hook, guard=guard,
+                        min_silence_sec=0.6), 5)
+        return [r.to_dict() for r in records]
+
+    return asyncio.run(main())
+
+
+def frames_of(sentence: str) -> int:
+    """TaggedTTS 给这句话产多少帧。"""
+    return max(1, int(len(sentence) * 0.2 / PLAY_FRAME_SEC))
+
+
+# ---------------------------------------------------------------- 端点驱动的多轮
+
+def test_two_utterances_with_silence_between():
+    """两句话中间隔 2 秒静音：恰好两轮，静音不产生第三轮。状态迁移和迁移表一致。"""
+    hook = Hook()
+
+    async def frames():
+        for _ in range(nf(0.96)):                 # 第一句
+            yield frame(3000)
+        for _ in range(nf(2.0)):                  # 2 秒静音
+            yield frame(0)
+        await hook.wait("play_done", 1)           # 等第一句回复播完，用户才说第二句
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    start2 = (nf(0.96) + nf(2.0)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), hook)
+
+    assert [r["asr_text"] for r in records] == [TEXT1, TEXT2]
+    for r in records:
+        assert "barge_in" not in r["events_ms"] and "play_last" in r["events_ms"]
+        # 一轮里事件的先后：开口 → 第一个 partial → 最后一帧语音 → 判说完 → ASR 收尾 → 出声 → 播完
+        names = list(r["events_ms"])
+        order = ["speech_start", "asr_partial_first", "speech_stop", "endpoint", "asr_final",
+                 "llm_first_token", "sentence_first", "tts_first_audio", "play_first", "play_last", "turn_end"]
+        assert [names.index(a) < names.index(b) for a, b in zip(order, order[1:])]
+    first = records[0]["state_log"]
+    assert [(row[1], row[2], row[3]) for row in first] == [
+        ("听", "speech_start", "用户在说"),
+        ("用户在说", "utterance_end", "思考中"),
+        ("思考中", "play_first", "助手在说"),
+        ("助手在说", "play_done", "听"),
+    ]
+    assert llm.history == [TEXT1, TEXT2]
+
+
+def test_capture_ends_mid_speech_is_treated_as_endpoint():
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook())
+    assert len(records) == 1 and records[0]["asr_text"] == TEXT1
+    assert "endpoint" in records[0]["events_ms"] and "play_last" in records[0]["events_ms"]
+
+
+def test_short_burst_is_not_speech():
+    """短于 min_speech 的响声不开口，也就不会有任何一轮。"""
+    async def frames():
+        for _ in range(3):                        # 96ms < 120ms
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    assert go(frames(), [(0.0, 0.096)], stt, llm, tts, GateSink(), Hook()) == []
+
+
+def test_empty_transcript_does_not_reply():
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services(["   "])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook())
+    assert len(records) == 1 and "play_first" not in records[0]["events_ms"]
+    assert "没识别到内容" in records[0]["note"]
+    assert records[0]["state_log"][-1][1:] == ["用户在说", "utterance_end_empty", "听"]
+    assert llm.history == []
+
+
+def test_sink_is_closed_after_the_session():
+    sink = GateSink()
+
+    async def frames():
+        yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    go(frames(), [], stt, llm, tts, sink, Hook())
+    assert sink.closed
+
+
+# ---------------------------------------------------------------- 打断
+
+def test_barge_in_stops_playback_and_clears_the_queue():
+    """回复播到一半用户插话：旧的停、队列清干净、新回复完整播完、历史只写播出去的部分。"""
+    hook = Hook()
+    sink = GateSink(block_after=1)                # 旧回复播出第一帧之后，播放 worker 卡在这里
+
+    async def frames():
+        for _ in range(nf(0.96)):                 # 第一句
+            yield frame(3000)
+        for _ in range(nf(1.0)):                  # 静音 → 判说完 → 开始回复
+            yield frame(0)
+        await hook.wait("play_first", 1)
+        await asyncio.sleep(0.3)                  # 等旧回复全部合成完、都在下行队列里
+        for _ in range(nf(0.64)):                 # 用户插话
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 2)          # 新回复的第一帧
+        sink.release.set()                        # 放开播放，让新回复播完
+        await hook.wait("play_done", 1)          # 第一个播放 worker 是被取消的，不会发 play_done
+
+    start2 = (nf(0.96) + nf(1.0)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    first, second = go(frames(), [(0.0, 0.96), (start2, start2 + 0.64)], stt, llm, tts, sink, hook)
+
+    # 第一轮：被打断。LLM 已经说完了（被丢掉的是已合成、没播的音频）
+    ev = first["events_ms"]
+    assert ev["play_first"] < ev["barge_in"] <= ev["play_stop"] <= ev["queue_cleared"] <= ev["turn_end"]
+    assert "llm_last_token" in ev and "tts_last_audio" in ev and "llm_stop" not in ev
+    info = first["interrupt"]
+    assert info["stop_ms"] < 50                                  # 置位到两个 worker 都退出
+    total = sum(frames_of(s) for s in first["sentences"])
+    assert info["dropped_frames"] == total - 1                  # 播了 1 帧，其余全清掉
+    assert info["dropped_sec"] == pytest.approx(info["dropped_frames"] * PLAY_FRAME_SEC)
+    assert info["reply_spoken"] == first["sentences"][0]         # 第一句已经开口播了
+    assert info["reply_dropped"] == "".join(first["sentences"][1:])
+    # 第二轮：插话之后的新回复，识别的是新问题，完整播完
+    assert second["asr_text"] == TEXT2 and "barge_in" not in second["events_ms"]
+    assert "play_last" in second["events_ms"] and second["interrupted"] is False
+    # 播放端实际收到的帧：旧回复的第 1 帧，然后全是新回复的，一帧不多一帧不少
+    assert sink.tags[0] == 1
+    assert all(t > len(first["sentences"]) for t in sink.tags[1:])
+    assert len(sink.tags) == 1 + sum(frames_of(s) for s in second["sentences"])
+    # 历史：第一轮记「用户的话 + 实际播出去的那一句」，第二轮是完整的一问一答
+    assert llm.history == [TEXT1, TEXT2]
+    assert sink.closed
+
+
+class ThreadLLM:
+    """模拟真模型：生成跑在线程里，取消不了，只能靠 should_stop 自己退出；每一步 50ms。
+
+    ends 记每次生成结束的时刻，steps 记每次生成了几步。用来检验停止开关是不是真的让线程提前退出了。
+    """
+
+    def __init__(self, reply: str = REPLY):
+        self.reply = reply
+        self.history: list[str] = []
+        self.ends: list[float] = []
+        self.steps: list[int] = []
+
+    def record(self, user_text, reply_text):
+        self.history.append(user_text)
+
+    async def stream(self, user_text, should_stop=None, remember=True):
+        import time
+
+        from rawpipe.tracing import now
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+
+        def run():                               # 这段跑在线程里
+            n = 0
+            for ch in self.reply:
+                if should_stop and should_stop():
+                    break
+                loop.call_soon_threadsafe(q.put_nowait, ch)
+                n += 1
+                time.sleep(0.05)
+            self.steps.append(n)
+            self.ends.append(now())
+            loop.call_soon_threadsafe(q.put_nowait, None)
+
+        worker = asyncio.create_task(asyncio.to_thread(run))
+        try:
+            while True:
+                ch = await q.get()
+                if ch is None:
+                    break
+                yield ch
+        except BaseException:
+            worker.cancel()                      # 和真模型一样：线程取消不了，只能放弃等它
+            raise
+        await worker
+
+
+def test_interrupt_stops_the_generation_thread():
+    """停止开关必须让线程里的生成真正停下。
+
+    标志位如果是一个置位后马上复位的布尔值，线程每一步才看一眼，就会错过：
+    W2 实测时旧的 generate 一直跑到了 token 上限，2.6 秒后才退出，期间一直占着 GPU。
+    """
+    hook = Hook()
+    sink = GateSink(block_after=1)
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 1)
+        for _ in range(nf(0.64)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 2)
+        sink.release.set()
+        await hook.wait("play_done", 1)
+
+    start2 = (nf(0.96) + nf(1.0)) * SEC
+    stt, tts = ScriptedSTT([TEXT1, TEXT2]), TaggedTTS()
+    llm = ThreadLLM()
+    async def main():
+        records = await asyncio.wait_for(
+            run_session(Src(frames()), stt, llm, tts, sink, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]),
+                        on_event=hook, min_silence_sec=0.6), 5)
+        return [r.events for r in records]
+
+    events = asyncio.run(main())
+    barge_at = events[0]["barge_in"]
+    first_end = min(llm.ends)
+    assert first_end - barge_at < 0.2                 # 一步 50ms：置位之后很快就该退出
+    assert llm.steps[0] < len(REPLY)                  # 旧的生成没有跑完就停了
+    assert llm.steps[1] == len(REPLY)                 # 新的生成完整跑完
+
+
+def test_speech_during_thinking_merges_transcripts():
+    """端点判早了，还没出声用户又接着说：取消回复，两段文本拼成一句，LLM 只调用一次。"""
+    async def frames():
+        for _ in range(nf(0.96)):                 # 第一段
+            yield frame(3000)
+        for _ in range(nf(0.7)):                  # 停顿 0.7s > min_silence(0.6)，被判成端点
+            yield frame(0)
+        for _ in range(nf(0.96)):                 # 用户接着说
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+
+    start2 = (nf(0.96) + nf(0.7)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), Hook())
+
+    assert [r["interrupted"] for r in records] == [True, False]
+    assert "play_first" not in records[0]["events_ms"]           # 还没出声就被取消
+    assert "play_stop" not in records[0]["events_ms"]
+    assert records[1]["prompt"] == TEXT1 + TEXT2
+    assert records[1]["merged_prefix"] == TEXT1
+    assert stt.texts == []                                        # 两段都做了收尾
+    assert llm.history == [TEXT1 + TEXT2]                         # LLM 只被调用了一次
+    assert [row[2] for row in records[1]["state_log"]] == ["speech_start", "utterance_end", "play_first", "play_done"]
+
+
+@pytest.mark.parametrize("amp,interrupted", [(50, False), (3000, True)])
+def test_energy_gate_during_playback(amp, interrupted):
+    """播放期间 VAD 说「有声」：帧能量很低（回声残留）不算插话，足够响才算。"""
+    hook = Hook()
+    sink = GateSink(block_after=1)       # 回复播出第一帧就卡住，保证后面的帧是在播放期间到的
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 1)
+        await asyncio.sleep(0.3)                  # 等回复全部合成完
+        for _ in range(nf(1.0)):                  # VAD 的脚本说这 1 秒是「有声」
+            yield frame(amp)
+        await asyncio.sleep(0.2)                   # 这些帧到的时候，回复确实还在播
+        sink.release.set()                        # 放开播放，让回复播完
+        await asyncio.sleep(0.3)
+
+    start = (nf(0.96) + nf(1.0)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    records = go(frames(), [(0.0, 0.96), (start, start + 1.0)], stt, llm, tts, sink, hook)
+    assert ("barge_in" in records[0]["events_ms"]) is interrupted
+    assert len(records) == (2 if interrupted else 1)
+
+
+def test_short_burst_during_playback_is_debounced():
+    """播放期间 0.16 秒的有声：没到防抖门槛（0.3 秒），不算插话。"""
+    hook = Hook()
+    sink = GateSink(block_after=1)       # 回复播出第一帧就卡住，保证后面的帧是在播放期间到的
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 1)
+        await asyncio.sleep(0.3)
+        for _ in range(nf(0.16)):
+            yield frame(3000)
+        await asyncio.sleep(0.2)                   # 这些帧到的时候，回复确实还在播
+        sink.release.set()                        # 放开播放，让回复播完
+        await asyncio.sleep(0.3)
+
+    start = (nf(0.96) + nf(1.0)) * SEC
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.96), (start, start + 0.16)], stt, llm, tts, sink, hook)
+    assert len(records) == 1 and "barge_in" not in records[0]["events_ms"]
+
+
+def test_guard_can_be_disabled():
+    """三层都关掉（None）：播放期间很安静的「有声」也会打断。"""
+    hook = Hook()
+    sink = GateSink(block_after=1)       # 回复播出第一帧就卡住，保证后面的帧是在播放期间到的
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 1)
+        await asyncio.sleep(0.3)
+        for _ in range(nf(0.16)):
+            yield frame(50)
+        await asyncio.sleep(0.2)                   # 这些帧到的时候，回复确实还在播
+        sink.release.set()                        # 放开播放，让回复播完
+        await asyncio.sleep(0.3)
+
+    from rawpipe.session import BargeGuard
+
+    start = (nf(0.96) + nf(1.0)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    guard = BargeGuard(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None)
+    records = go(frames(), [(0.0, 0.96), (start, start + 0.16)], stt, llm, tts, sink, hook, guard)
+    assert len(records) == 2 and "barge_in" in records[0]["events_ms"]
+
+
+# ---------------------------------------------------------------- 出错不吞、不挂死
+
+def test_source_crash_does_not_hang():
+    class BrokenSource:
+        async def frames(self):
+            yield frame(3000)
+            raise RuntimeError("mic lost")
+
+    stt, llm, tts = services([TEXT1])
+    with pytest.raises(RuntimeError, match="mic lost"):
+        go(BrokenSource(), [(0.0, 5.0)], stt, llm, tts, GateSink(), Hook())
+
+
+def test_sink_crash_surfaces():
+    class BrokenSink(GateSink):
+        async def write(self, pcm):
+            raise RuntimeError("speaker gone")
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    with pytest.raises(RuntimeError, match="speaker gone"):
+        go(frames(), [(0.0, 0.96)], stt, llm, tts, BrokenSink(), Hook())
+
+
+def test_llm_crash_surfaces():
+    class BrokenLLM:
+        history = []
+
+        async def stream(self, user_text, should_stop=None, remember=True):
+            raise RuntimeError("llm down")
+            yield ""
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+
+    stt, _, tts = services([TEXT1])
+    with pytest.raises(RuntimeError, match="llm down"):
+        go(frames(), [(0.0, 0.96)], stt, BrokenLLM(), tts, GateSink(), Hook())
+
+
+# ---------------------------------------------------------------- 开口前缓存从哪一帧开始喂
+
+def amps(n: int, values: list[int]) -> list[tuple[int, float, bytes]]:
+    """构造 n 帧的缓存，幅值按 values 给（不够的补最后一个值）。"""
+    values = (values + [values[-1]] * n)[:n]
+    return [(i, 0.0, frame(a)) for i, a in enumerate(values)]
+
+
+def test_utterance_start_walks_back_over_loud_frames():
+    from rawpipe.session import _utterance_start
+
+    # 「等一等」的「等」字有一帧偏轻：判开口的位置落在它后面，往前找要把开头找回来
+    pre = amps(20, [0, 0, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 200, 3000, 3000])
+    assert _utterance_start(pre, at=10, level_db=-35) == 2
+
+    # 开头之前是安静的，不算这句话
+    pre = amps(20, [0, 0, 0, 3000])
+    assert _utterance_start(pre, at=3, level_db=-35) == 3
+
+    # 开头之前是回声（很轻的声音），不能喂给识别
+    pre = amps(20, [100] * 10 + [3000])
+    assert _utterance_start(pre, at=10, level_db=-35) == 10
+
+    # 中间安静了 3 帧以上，才算断开
+    pre = amps(20, [3000, 3000, 3000, 0, 0, 0, 3000])
+    assert _utterance_start(pre, at=6, level_db=-35) == 6

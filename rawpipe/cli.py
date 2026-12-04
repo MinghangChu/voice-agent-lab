@@ -5,8 +5,20 @@
     python -m rawpipe check asr                步骤 3a：单独验证 ASR
     python -m rawpipe check llm                步骤 3b：单独验证 LLM
     python -m rawpipe run                      跑 5 轮，输出耗时表
+    python -m rawpipe --tts-backend torch run   TTS 走 GPU 版 kokoro（默认 auto：有 torch 模型就用）
     python -m rawpipe run --fake               用假服务跑（不需要模型）
     python -m rawpipe report runs/xxx/trace.jsonl   从日志重新出表
+
+W2（端点检测与打断）：
+
+    python -m rawpipe check vad                 单独验证 VAD（W2 步骤 1）
+    python -m rawpipe session <wav>             连续会话：几句话就回复几次，播放中开口就打断
+    python -m rawpipe make-endpoint-set         生成端点测试集（30 句合成音 + 静音）
+    python -m rawpipe make-bargein-set          生成打断测试集（10 例）
+    python -m rawpipe eval-sweep               离线扫参：min_silence × 阈值
+    python -m rawpipe eval-endpoint            端点集跑数：截断率、误断率、端点延迟
+    python -m rawpipe eval-bargein             打断集跑数：10 次主动打断
+    python -m rawpipe eval-echo                回声对照组：会不会自己打断自己
 """
 
 import argparse
@@ -16,11 +28,15 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, checks
+from . import __version__, checks, evals
+from .audio import read_wav_16k_mono
+from .tts import KOKORO_TORCH_MODEL
 from .pipeline import run_turn
+from .session import BargeGuard, run_session
 from .sinks import FileSink
+from .sim import SimMic
 from .sources import FileSource
-from .tracing import TraceWriter, format_table, load_traces
+from .tracing import TraceWriter, format_session_table, format_table, load_traces
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -35,29 +51,57 @@ def require_models(root: Path, *subs: str) -> None:
             sys.exit(f"找不到模型目录 {root / sub}，先运行 python scripts/download_models.py")
 
 
+def resolve_tts_backend(root: Path, requested: str) -> str:
+    """auto：有 torch 版模型和依赖就用 torch（GPU），否则保持 sherpa（CPU）。"""
+    if requested != "auto":
+        return requested
+    d = root / "tts-kokoro-82m-torch"
+    if not (d / "config.json").is_file() or not (d / KOKORO_TORCH_MODEL).is_file():
+        return "sherpa"
+    try:
+        import kokoro  # noqa: F401
+    except ImportError:
+        print("[TTS] 找不到 kokoro 依赖，回退 sherpa；pip install -r requirements.txt", file=sys.stderr)
+        return "sherpa"
+    return "torch"
+
+
 def build_services(args: argparse.Namespace):
     """返回 (stt, llm, tts)。假服务不加载模型；真服务加载一次，所有轮次共用。"""
-    if args.fake:
+    if getattr(args, "fake", False):
         from .llm import FakeLLM
         from .stt import FakeSTT
         from .tts import FakeTTS
         return FakeSTT(), FakeLLM(), FakeTTS()
 
-    from .llm import LocalQwenLLM
+    from .llm import DEFAULT_SYSTEM_PROMPT, LONG_SYSTEM_PROMPT, LocalQwenLLM
     from .stt import SherpaSTT
-    from .tts import SherpaTTS
 
     root = models_dir(args)
-    require_models(root, "asr-zipformer-zh-int8", "tts-kokoro-multi-lang-v1_0", "llm-qwen3-4b-instruct-2507")
+    backend = resolve_tts_backend(root, getattr(args, "tts_backend", "auto"))
+    tts_dir = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
+    require_models(root, "asr-zipformer-zh-int8", tts_dir, "llm-qwen3-4b-instruct-2507")
+
+    def make_tts():
+        if backend == "torch":
+            from .tts import KokoroTorchTTS
+            return KokoroTorchTTS(root / tts_dir, speaker=args.speaker,
+                                  device=getattr(args, "tts_device", "cuda"))
+        from .tts import SherpaTTS
+        return SherpaTTS(root / tts_dir, speaker=args.speaker)
+
     services = []
     for name, fn in (
         ("ASR", lambda: SherpaSTT(root / "asr-zipformer-zh-int8")),
-        ("LLM", lambda: LocalQwenLLM(root / "llm-qwen3-4b-instruct-2507")),
-        ("TTS", lambda: SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=args.speaker)),
+        ("LLM", lambda: LocalQwenLLM(root / "llm-qwen3-4b-instruct-2507",
+                                     system_prompt=LONG_SYSTEM_PROMPT if getattr(args, "long_replies", False) else DEFAULT_SYSTEM_PROMPT)),
+        ("TTS", make_tts),
     ):
         t0 = time.perf_counter()
         obj = fn()
         extra = f"，权重显存 {obj.vram_gb:.2f}GB" if hasattr(obj, "vram_gb") else ""
+        if hasattr(obj, "device"):
+            extra += f"，设备 {obj.device}"
         print(f"[加载] {name} {time.perf_counter() - t0:.1f}s{extra}", flush=True)
         services.append(obj)
     return tuple(services)
@@ -100,11 +144,20 @@ def cmd_report(args: argparse.Namespace) -> None:
 def cmd_check(args: argparse.Namespace) -> None:
     root = models_dir(args)
     if args.what == "tts":
-        require_models(root, "tts-kokoro-multi-lang-v1_0")
-        asyncio.run(checks.check_tts(root, args.speaker, Path(args.out)))
+        backend = resolve_tts_backend(root, args.tts_backend)
+        sub = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
+        require_models(root, sub)
+        asyncio.run(checks.check_tts(root, args.speaker, Path(args.out),
+                                     backend=backend, device=args.tts_device))
     elif args.what == "asr":
         require_models(root, "asr-zipformer-zh-int8")
         asyncio.run(checks.check_asr(root, Path(args.questions), realtime=not args.no_realtime))
+    elif args.what == "vad":
+        require_models(root, "vad-silero")
+        wavs = sorted(Path(args.questions).glob("*.wav"))
+        if not wavs:
+            sys.exit(f"{args.questions} 下没有 WAV 文件")
+        checks.check_vad(root, wavs)
     else:
         require_models(root, "llm-qwen3-4b-instruct-2507")
         asyncio.run(checks.check_llm(root))
@@ -112,15 +165,22 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_make_questions(args: argparse.Namespace) -> None:
     root = models_dir(args)
-    require_models(root, "tts-kokoro-multi-lang-v1_0")
-    checks.make_questions(root, args.speaker, Path(args.out))
+    backend = resolve_tts_backend(root, args.tts_backend)
+    sub = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
+    require_models(root, sub)
+    checks.make_questions(root, args.speaker, Path(args.out),
+                          backend=backend, device=args.tts_device)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="rawpipe", description="W1 裸写最小级联语音链路")
+    ap = argparse.ArgumentParser(prog="rawpipe", description="裸写语音链路：W1 级联闭环，W2 端点检测与打断")
     ap.add_argument("--version", action="version", version=__version__)
     ap.add_argument("--models-dir", help=f"模型目录，默认 $RAWPIPE_MODELS_DIR 或 {DEFAULT_MODELS_DIR}")
     ap.add_argument("--speaker", default="zf_xiaoxiao", help="kokoro 中文音色（默认 zf_xiaoxiao）")
+    ap.add_argument("--tts-backend", choices=["auto", "sherpa", "torch"], default="auto",
+                    help="TTS 后端：auto（有 torch 模型就用 GPU，否则 sherpa）/ sherpa（CPU）/ torch（GPU）")
+    ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"], default="cuda",
+                    help="torch 后端的设备（默认 cuda；不可用时自动回退 CPU）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="跑多轮语音问答")
@@ -137,7 +197,7 @@ def main() -> None:
     p.set_defaults(fn=cmd_report)
 
     p = sub.add_parser("check", help="单独验证一个模块")
-    p.add_argument("what", choices=["asr", "llm", "tts"])
+    p.add_argument("what", choices=["asr", "llm", "tts", "vad"])
     p.add_argument("--questions", default="data/questions")
     p.add_argument("--out", default="runs/tts_check")
     p.add_argument("--no-realtime", action="store_true")
@@ -147,9 +207,335 @@ def main() -> None:
     p.add_argument("--out", default="data/questions")
     p.set_defaults(fn=cmd_make_questions)
 
+    add_w2_parsers(sub)
+
     args = ap.parse_args()
     args.fn(args)
 
 
 if __name__ == "__main__":
     main()
+
+
+# ==================================================================== W2：端点检测与打断
+
+def parse_segments(text: str) -> list[tuple[float, float]]:
+    """'1-3,6-8.5' -> [(1, 3), (6, 8.5)]。FakeVAD 的脚本用。"""
+    if not text:
+        sys.exit("--vad fake 需要用 --vad-script 给出哪几段是语音，比如 '1-3,6-8.5'")
+    out = []
+    for part in text.split(","):
+        a, b = part.split("-")
+        out.append((float(a), float(b)))
+    return out
+
+
+def build_vad(args: argparse.Namespace):
+    if args.vad == "fake":
+        from .vad import FakeVAD
+        return FakeVAD(parse_segments(args.vad_script))
+    if args.vad == "energy":
+        from .vad import EnergyVAD
+        return EnergyVAD()
+    from .vad import SileroVAD
+    root = models_dir(args)
+    require_models(root, "vad-silero")
+    return SileroVAD(root / "vad-silero" / "model.onnx", threshold=args.threshold)
+
+
+def build_guard(args: argparse.Namespace, **override) -> BargeGuard:
+    """防自打断的三层。命令行里的三个 --no-* 各关掉一层。"""
+    kw = {
+        "min_speech_sec": args.guard_min_speech,
+        "vad_threshold": None if args.no_threshold else args.guard_threshold,
+        "min_dbfs": None if args.no_energy else args.guard_db,
+    }
+    kw.update(override)
+    return BargeGuard(**kw)
+
+
+def parse_db(text: str) -> float | None:
+    """'-30' -> -30.0；'off' / 'none' -> None（不放回声）。"""
+    return None if text.lower() in ("off", "none") else float(text)
+
+
+def live_printer(t0: float):
+    """把每一次状态迁移打印出来。"""
+    def on_event(kind: str, trace) -> None:
+        log = trace.text.get("state_log") if trace is not None else None
+        if log and log[-1][2] == kind:                 # 没有引起状态变化的事件不打印
+            _, old, _, new = log[-1]
+            print(f"  [{time.perf_counter() - t0:6.2f}s] {old} ──{kind}──► {new}", flush=True)
+    return on_event
+
+
+def out_dir(base: str, name: str) -> Path:
+    path = Path(base) / name / time.strftime("%m%d-%H%M%S")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cmd_session(args: argparse.Namespace) -> None:
+    """连续会话：输入一个长 WAV（里面有几句话，中间有静音），输出每一轮的日志和耗时表。"""
+    stt, llm, tts = build_services(args)
+    vad = build_vad(args)
+    out = out_dir(args.out, "session")
+    mic = SimMic(read_wav_16k_mono(args.wav), echo_db=parse_db(args.echo_db))
+    sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
+    t0 = time.perf_counter()
+    print(f"VAD={args.vad}  min_silence={args.min_silence}s  回声={args.echo_db}dB  输出：{out}", flush=True)
+
+    records = asyncio.run(run_session(
+        mic, stt, llm, tts, sink, vad, split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min},
+        min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
+        on_event=live_printer(t0)))
+    writer = TraceWriter(out / "trace.jsonl")
+    for r in records:
+        writer.write(r)
+    writer.close()
+    from .evals import write_wav
+    write_wav(out / "mic.wav", mic.heard_pcm)          # 麦克风实际听到的（用户声 + 回声）
+
+    print()
+    for r in records:
+        line = f"第 {r.turn_id} 轮：识别 {r.text.get('asr_text', '')!r}"
+        if r.text.get("interrupted"):
+            info = r.text["interrupt"]
+            line += f"  【被打断】播出去 {info['reply_spoken']!r}，清掉 {info['dropped_sec']}s"
+        elif "note" in r.text:
+            line += f"  （{r.text['note']}）"
+        print(line)
+        if not r.text.get("interrupted") and "play_last" in r.events:
+            print(f"          回复 {r.text.get('reply_raw', '')!r}")
+    print(f"\n日志、回复音频、麦克风听到的音频：{out}\n")
+    print(format_session_table([r.to_dict() for r in records]))
+
+
+def cmd_make_endpoint_set(args: argparse.Namespace) -> None:
+    root = models_dir(args)
+    require_models(root, "tts-kokoro-multi-lang-v1_0", "vad-silero")
+    ds = evals.make_endpoint_set(root, Path(args.out))
+    n_pause = sum(1 for u in ds["utterances"] if u["has_pause"])
+    print(f"{len(ds['utterances'])} 句，其中 {n_pause} 句带句中停顿；整段 {ds['seconds']:.0f}s，"
+          f"oracle 检出 {len(ds['speech'])} 段语音 -> {args.out}")
+
+
+def cmd_make_bargein_set(args: argparse.Namespace) -> None:
+    root = models_dir(args)
+    require_models(root, "tts-kokoro-multi-lang-v1_0")
+    cases = evals.make_bargein_set(root, Path(args.out))
+    print(f"{len(cases)} 例 -> {args.out}")
+    for c in cases:
+        print(f"  {c['id']:2d}  播出 {c['offset']}s 后插话：{c['interrupt']}")
+
+
+def cmd_eval_sweep(args: argparse.Namespace) -> None:
+    """离线扫参，不加载识别、大模型、合成，几秒钟跑完。"""
+    from .vad import SileroVAD
+    root = models_dir(args)
+    require_models(root, "vad-silero")
+    set_dir = Path(args.set)
+    ds = evals.load_endpoint_set(set_dir)
+    pcm = read_wav_16k_mono(set_dir / "session.wav")
+    rows = evals.sweep_endpoint(pcm, root / "vad-silero" / "model.onnx", ds,
+                                silences=[float(x) for x in args.silences.split(",")],
+                                thresholds=[float(x) for x in args.thresholds.split(",")])
+    header = ("阈值", "min_silence", "截断率", "误断率", "端点延迟ms", "开口延迟ms", "截断的句子")
+    print(("%-6s %-12s %-8s %-8s %-11s %-11s %s" % header))
+    for r in rows:
+        lat = "-" if r["ep_latency_ms"] is None else f"{r['ep_latency_ms']:.0f}"
+        on = "-" if r["onset_delay_ms"] is None else f"{r['onset_delay_ms']:.0f}"
+        print("%-6s %-12s %-8s %-8s %-11s %-11s %s" % (
+            r["threshold"], r["min_silence"], f"{r['truncation_rate']:.1%}", f"{r['false_rate']:.1%}",
+            lat, on, " ".join(x[:-4] for x in r["truncated"]) or "-"))
+    print("\n截断率 = 截断的句数 / 30；误断率 = 误触发次数 / 静音区间数（oracle 语音段数 + 1）")
+    out = out_dir(args.out, "sweep")
+    evals.save_json(out / "sweep.json", rows)
+    print(f"结果：{out / 'sweep.json'}")
+
+
+def cmd_eval_endpoint(args: argparse.Namespace) -> None:
+    stt, llm, tts = build_services(args)
+    vad = build_vad(args)
+    out = out_dir(args.out, "endpoint")
+    print(f"min_silence={args.min_silence}s  阈值={args.threshold}  回声={args.echo_db}dB  输出：{out}", flush=True)
+    score = asyncio.run(evals.eval_endpoint(
+        stt, llm, tts, vad, Path(args.set), out, min_silence=args.min_silence, min_speech=args.min_speech,
+        echo_db=parse_db(args.echo_db), guard=build_guard(args),
+        split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min}))
+    print()
+    print(score["table"])
+    print(f"\n共 {score['turns']} 轮，自打断 {score['self_interrupts']} 次")
+    print(f"截断 {len(score['truncated'])}/{score['n']}（{score['truncation_rate']:.1%}）"
+          f"{'：' + ' '.join(score['truncated']) if score['truncated'] else ''}")
+    print(f"误触发 {score['false_triggers']}/{score['n_silence']} 个静音区间（{score['false_rate']:.1%}）")
+    if score["missed"]:
+        print(f"漏检（整句没检出开口）：{score['missed']}")
+    lat = score["ep_latency_ms"]
+    print(f"端点延迟均值 {lat:.0f}ms，开口延迟均值 {score['onset_delay_ms']:.0f}ms" if lat is not None else "没有完整说完的句子")
+    print(f"电平：用户声 {score['user_dbfs']}dBFS，回声 {score['echo_dbfs']}dBFS")
+    print(f"结果：{out / 'score.json'}")
+
+
+def cmd_eval_bargein(args: argparse.Namespace) -> None:
+    args.long_replies = not args.short_replies      # 要在加载模型之前定下来
+    stt, llm, tts = build_services(args)
+    vad = build_vad(args)
+    out = out_dir(args.out, "bargein")
+    cases = evals.load_bargein_set(Path(args.set))
+    ids = [int(x) for x in args.cases.split(",")] if args.cases else [c["id"] for c in cases]
+    print(f"回声={args.echo_db}dB  输出：{out}", flush=True)
+    results = []
+    for case in cases:
+        if case["id"] not in ids:
+            continue
+        r = asyncio.run(evals.run_bargein_case(
+            stt, llm, tts, vad, case, Path(args.set), out, echo_db=parse_db(args.echo_db),
+            guard=build_guard(args), min_silence=args.min_silence, min_speech=args.min_speech,
+            split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min}))
+        results.append(r)
+        print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + _case_line(r), flush=True)
+    evals.save_json(out / "bargein.json", results)
+    print()
+    row_fmt = "%-4s %-7s %-8s %-8s %-7s %-7s %-8s %-8s %-5s %s"
+    print(row_fmt % ("例", "播出s", "判开口", "停播", "清掉s", "字错率", "LLM停", "TTS停", "成功", "说明"))
+    for r in results:
+        print(row_fmt % _case_row(r))
+    print("\n判开口 / 停播 / LLM停 / TTS停 的单位是 ms，从插话进入麦克风的那一刻起算；"
+          "成功要同时满足：停播 ≤500ms、新回复播出的帧数等于产出的帧数、字错误率 ≤20%、新回复播完")
+    n_ok = sum(1 for r in results if r["success"])
+    print(f"\n主动打断成功 {n_ok}/{len(results)}")
+    print(f"结果：{out / 'bargein.json'}")
+
+
+def _opt(x, fmt="{:.0f}"):
+    return "-" if x is None else fmt.format(x)
+
+
+def _case_line(r: dict) -> str:
+    if not r["success"]:
+        return "失败：" + "；".join(r["fail"])
+    return (f"停播 {r['stop_ms']}ms，清掉 {r['dropped_sec']}s，"
+            f"识别 {r['asr_text']!r}（字错误率 {r['cer']:.0%}），新回复 {r['played_sec']}s 播完")
+
+
+def _case_row(r: dict) -> tuple:
+    return (r["id"], r["offset"], _opt(r.get("detect_ms")), _opt(r.get("stop_ms")),
+            _opt(r.get("dropped_sec"), "{:.1f}"), _opt(r.get("cer"), "{:.0%}"),
+            _opt(r.get("llm_stop_ms")), _opt(r.get("tts_stop_ms")),
+            "是" if r["success"] else "否", "；".join(r["fail"]) or "-")
+
+
+def cmd_eval_echo(args: argparse.Namespace) -> None:
+    """对照组：只放回声、不插话。--layers 把关口的几层逐个关掉，看各层的作用。"""
+    asyncio.run(_echo_main(args))
+
+
+async def _echo_main(args: argparse.Namespace) -> None:
+    args.long_replies = not args.short_replies
+    stt, llm, tts = build_services(args)
+    set_dir = Path(args.set)
+    question = read_wav_16k_mono(set_dir / evals.load_bargein_set(set_dir)[0]["question_file"])
+
+    async def run_all(configs: list[tuple[str, float | None, BargeGuard | None]], out: Path) -> list[dict]:
+        results = []
+        for label, echo_db, guard in configs:
+            vad = build_vad(args)
+            r = await evals.run_echo_control(stt, llm, tts, vad, question, out, echo_db=echo_db, guard=guard,
+                                             min_silence=args.min_silence, min_speech=args.min_speech,
+                                             split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min})
+            r["label"] = label
+            results.append(r)
+            print(f"  {label:<22s} 回声电平 {r['echo_dbfs']:6.1f}dBFS  回复 {r['reply_sec']:4.1f}s  "
+                  f"自打断：{'是' if r['self_interrupted'] else '否'}"
+                  f"{'' if r['completed'] or r['self_interrupted'] else '  （没播完）'}", flush=True)
+        return results
+
+    out = out_dir(args.out, "echo")
+    results = []
+    if args.layers:
+        db = parse_db(args.echo_db)
+        base = build_guard(args)
+        configs = [("关口都开", db, base),
+                   ("关掉能量门槛", db, BargeGuard(**{**base.__dict__, "min_dbfs": None})),
+                   ("关掉防抖", db, BargeGuard(**{**base.__dict__, "min_speech_sec": 0.12})),
+                   ("关掉尾音把关", db, BargeGuard(**{**base.__dict__, "tail_sec": 0.0})),
+                   ("全部关掉", db, BargeGuard(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None, tail_sec=0.0))]
+        print(f"回声 {args.echo_db}dB，逐层关闭。输出：{out}", flush=True)
+        results += await run_all(configs, out)
+    else:
+        dbs = [parse_db(x) for x in args.db.split(",")]
+        print(f"回声衰减从 {dbs[0]}dB 到 {dbs[-1]}dB。输出：{out}", flush=True)
+        results += await run_all([(f"回声 {db}dB", db, build_guard(args)) for db in dbs], out)
+    bad = [r for r in results if r["self_interrupted"]]
+    print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
+    print(f"结果：{out / 'echo.json'}")
+    evals.save_json(out / "echo.json", results)
+
+
+def add_session_args(p, vad: bool = True) -> None:
+    if vad:
+        p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
+        p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
+        p.add_argument("--threshold", type=float, default=0.5, help="Silero 的有声阈值（默认 0.5）")
+    p.add_argument("--min-speech", type=float, default=0.12, help="连续有声多久才算开口（默认 0.12s）")
+    p.add_argument("--min-silence", type=float, default=0.7, help="开口后连续无声多久才算说完（默认 0.7s）")
+    p.add_argument("--first-max", type=int, default=24, help="切句器：首句最长多少字（和 W1 相同）")
+    p.add_argument("--soft-min", type=int, default=2, help="切句器：首句在逗号前至少多少字才切（和 W1 相同）")
+    p.add_argument("--guard-min-speech", type=float, default=0.2, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
+    p.add_argument("--guard-threshold", type=float, default=0.5, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
+    p.add_argument("--guard-db", type=float, default=-35.0, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音")
+    p.add_argument("--no-energy", action="store_true", help="关掉能量门槛这一层")
+    p.add_argument("--no-threshold", action="store_true", help="关掉阈值这一层")
+
+
+def add_w2_parsers(sub) -> None:
+    p = sub.add_parser("session", help="连续会话：VAD 端点 + 打断（W2）")
+    p.add_argument("wav", help="输入 WAV，里面有几句话、中间有静音")
+    p.add_argument("--out", default="runs", help="输出目录")
+    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务")
+    p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
+    add_session_args(p)
+    p.set_defaults(fn=cmd_session)
+
+    p = sub.add_parser("make-endpoint-set", help="生成端点测试集（30 句合成音 + 静音）")
+    p.add_argument("--out", default="data/endpoint", help="输出目录")
+    p.set_defaults(fn=cmd_make_endpoint_set)
+
+    p = sub.add_parser("make-bargein-set", help="生成打断测试集（10 例）")
+    p.add_argument("--out", default="data/bargein", help="输出目录")
+    p.set_defaults(fn=cmd_make_bargein_set)
+
+    p = sub.add_parser("eval-sweep", help="离线扫参：min_silence × 阈值（不加载大模型）")
+    p.add_argument("--set", dest="set", default="data/endpoint", help="端点集目录")
+    p.add_argument("--out", default="runs", help="输出目录")
+    p.add_argument("--silences", default="0.3,0.5,0.6,0.7,0.8", help="要试的 min_silence，逗号分隔")
+    p.add_argument("--thresholds", default="0.4,0.5,0.6", help="要试的阈值，逗号分隔")
+    p.set_defaults(fn=cmd_eval_sweep)
+
+    p = sub.add_parser("eval-endpoint", help="端点集跑数：截断率、误断率、端点延迟")
+    p.add_argument("--set", dest="set", default="data/endpoint", help="端点集目录")
+    p.add_argument("--out", default="runs/w2", help="输出目录")
+    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（假的合成不发声，回声测不了）")
+    p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
+    add_session_args(p)
+    p.set_defaults(fn=cmd_eval_endpoint)
+
+    p = sub.add_parser("eval-bargein", help="打断集跑数：10 次主动打断")
+    p.add_argument("--set", dest="set", default="data/bargein", help="打断集目录")
+    p.add_argument("--out", default="runs/w2", help="输出目录")
+    p.add_argument("--cases", default="", help="只跑哪几例，比如 '1,3,5'；默认全部")
+    p.add_argument("--short-replies", action="store_true", help="用平时的提示词（回答不超过两句话）。默认用长回答，否则回答在插话之前就播完了")
+    p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
+    add_session_args(p)
+    p.set_defaults(fn=cmd_eval_bargein)
+
+    p = sub.add_parser("eval-echo", help="回声对照组：会不会自己打断自己")
+    p.add_argument("--set", dest="set", default="data/bargein", help="取第一句提问用的目录")
+    p.add_argument("--out", default="runs/w2", help="输出目录")
+    p.add_argument("--db", default="-60,-54,-48,-42,-36,-30,-24,-18,-12,-6,0", help="要试的回声衰减，逗号分隔")
+    p.add_argument("--layers", action="store_true", help="改成把关口的几层逐个关掉（回声大小用 --echo-db）")
+    p.add_argument("--echo-db", default="-30", help="--layers 时的回声衰减，单位 dB（默认 -30）")
+    p.add_argument("--short-replies", action="store_true", help="用平时的提示词（回答不超过两句话）。默认用长回答，回声暴露得更久")
+    add_session_args(p)
+    p.set_defaults(fn=cmd_eval_echo)

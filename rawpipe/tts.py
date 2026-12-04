@@ -2,21 +2,33 @@
 
 接口：
     sample_rate                 下行音频的采样率
-    synthesize(text) -> AsyncIterator[bytes]
+    synthesize(text, should_stop=None) -> AsyncIterator[bytes]
         传入一句文本，逐帧吐出 PCM16 单声道音频（每帧 PLAY_FRAME_SEC 秒）。
+        should_stop 是 W2 加的停止开关：合成线程取消不了，sherpa-onnx 的 callback 返回 0
+        可以让 generate 提前返回；返回之后是否真的少合成，取决于 callback 被调用的粒度。
+        实测 kokoro 合成一句话只调 1~3 次 callback（一句话 12~33 个字），所以停不到句子中间，
+        正在合成的那一句还是会合成完（0.5~1.8 秒），只是合成完之后的音频会被丢掉。
 
 W1 的「流式」是句子级的：一句话送进来，合成完先把这句的音频吐出去；
 LLM 还在生成后面的句子时，前面的已经在播了。
+
+两个真实现：
+    SherpaTTS       sherpa-onnx 的 kokoro，CPU（W1/W2 原来的默认）
+    KokoroTorchTTS  官方 torch 实现的 Kokoro-82M，默认 GPU；同一份权重，实测快 7~16 倍。
+                    torch 版原始输出前后有约 0.4s / 0.7s 数字静音，合成后要 trim_silence。
 """
 
 import asyncio
+import json
 import re
+import warnings
 from pathlib import Path
 from typing import AsyncIterator, Protocol
 
 import numpy as np
 
 from .audio import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames
+from .tracing import now
 
 # kokoro-multi-lang-v1_0 的中文音色（编号见 sherpa-onnx 文档）
 KOKORO_ZH_SPEAKERS = {
@@ -24,6 +36,11 @@ KOKORO_ZH_SPEAKERS = {
     "zm_yunjian": 49, "zm_yunxi": 50, "zm_yunxia": 51, "zm_yunyang": 52,
 }
 DEFAULT_SPEAKER = "zf_xiaoxiao"
+
+# torch 版 kokoro（GPU）的模型文件，由 scripts/download_models.py 下到 tts-kokoro-82m-torch/
+KOKORO_TORCH_REPO = "hexgrad/Kokoro-82M"
+KOKORO_TORCH_MODEL = "kokoro-v1_0.pth"
+KOKORO_TORCH_SAMPLE_RATE = 24000
 
 # kokoro 读不了、会报警并跳过的符号。LLM 偶尔还是会输出它们，送进 TTS 前先去掉
 UNPRONOUNCEABLE = str.maketrans("", "", "“”‘’\"'《》「」『』【】()（）[]—…~`*#|\\<>")
@@ -38,7 +55,7 @@ def clean_for_tts(text: str) -> str:
 class TTS(Protocol):
     sample_rate: int
 
-    def synthesize(self, text: str) -> AsyncIterator[bytes]: ...
+    def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]: ...
 
 
 class FakeTTS:
@@ -50,11 +67,13 @@ class FakeTTS:
         self.synth_delay = synth_delay
         self.sec_per_char = sec_per_char
 
-    async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
         await asyncio.sleep(self.synth_delay)
         n = int(SAMPLE_RATE * PLAY_FRAME_SEC)
         frame = float_to_pcm(0.1 * np.sin(2 * np.pi * 440 * np.arange(n) / SAMPLE_RATE))
         for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
+            if should_stop and should_stop():
+                return
             yield frame
 
 
@@ -93,14 +112,171 @@ class SherpaTTS:
         self.sample_rate = self._tts.sample_rate
         self.sid = KOKORO_ZH_SPEAKERS[speaker]
         self.speed = speed
+        self.num_threads = num_threads
+        self.callback_calls = 0            # 最近一次合成里 callback 被调用了几次（看停止开关的粒度）
+        self.generate_ends: list[float] = []       # 合成线程每次返回的时刻
+        self.synthesizing = False                  # 合成线程此刻是不是还在跑。由线程自己维护
 
-    def synth_sync(self, text: str) -> bytes:
-        """同步合成整句，返回 PCM16。"""
-        audio = self._tts.generate(clean_for_tts(text), sid=self.sid, speed=self.speed)
+    def set_speaker(self, name: str) -> None:
+        self.sid = KOKORO_ZH_SPEAKERS[name]
+
+    def synth_sync(self, text: str, should_stop=None) -> bytes:
+        """同步合成整句，返回 PCM16。should_stop 返回 True 时让 generate 提前返回。"""
+        calls = [0]
+
+        def callback(samples, progress):
+            calls[0] += 1
+            return 0 if should_stop and should_stop() else 1
+
+        self.synthesizing = True
+        try:
+            audio = self._tts.generate(clean_for_tts(text), sid=self.sid, speed=self.speed,
+                                       callback=callback if should_stop else None)
+        finally:
+            self.callback_calls = calls[0]
+            self.generate_ends.append(now())
+            self.synthesizing = False
         return float_to_pcm(np.asarray(audio.samples, dtype=np.float32))
 
-    async def synthesize(self, text: str) -> AsyncIterator[bytes]:
-        pcm = await asyncio.to_thread(self.synth_sync, text)
+    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
+        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop)
         frame_bytes = int(self.sample_rate * PLAY_FRAME_SEC) * 2
         for frame in iter_frames(pcm, frame_bytes):
+            yield frame
+
+
+def trim_silence(x: np.ndarray, sample_rate: int, threshold_db: float = -45.0,
+                 margin_sec: float = 0.02) -> np.ndarray:
+    """裁掉首尾的数字静音，首尾各保留 margin_sec 的余量。
+
+    torch 版 kokoro 每句会带约 0.4s 前静音 + 0.7s 后静音（实测电平约 -100dB）。
+    不裁的话首字反而比 sherpa 慢；裁完 3 字句从 1.67s 降到约 0.63s。
+    有声/无声按 10ms 一帧的 RMS 判断，阈值默认 -45dB（语音约 -18dB，余量很大）。
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if x.size == 0:
+        return x
+    frame = max(1, int(sample_rate * 0.01))
+    n = x.size // frame
+    if n == 0:
+        return x
+    frames = x[:n * frame].reshape(n, frame).astype(np.float64)
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-12)
+    voiced = np.flatnonzero(db > threshold_db)
+    if voiced.size == 0:
+        return x[:0]                       # 整句都是静音：不吐音频，交给状态机按「没播的音频」处理
+    start = max(0, int(voiced[0] * frame - margin_sec * sample_rate))
+    end = min(x.size, int((voiced[-1] + 1) * frame + margin_sec * sample_rate))
+    return x[start:end]
+
+
+class KokoroTorchTTS:
+    """Kokoro-82M 的官方 torch 实现，默认放在 GPU 上。一句合成完再按帧吐出。
+
+    和 SherpaTTS 用的是同一份 Kokoro-82M 权重、同一套中文音色名（zf_xiaoxiao 等），
+    区别是走 torch + CUDA：
+      - 实测 3~33 字一句 56~109ms（2080 Ti），比 sherpa CPU 快 7~16 倍；
+      - 非自回归，整句一次前向，所以停止开关也只能在一句合成完之后生效；
+        不过一句只要约 0.1s，比 sherpa 的 0.5~1.8s 短很多；
+      - 原始输出前后各有约 0.4s / 0.7s 的数字静音，必须裁掉（trim_silence）；
+      - 和本项目的 Qwen3-4B 共驻约多占 0.6GB 显存，实测并发时 TTS 98→150ms，
+        LLM 首 token 只慢 6ms。
+
+    模型目录（tts-kokoro-82m-torch/）需要包含 kokoro-v1_0.pth、config.json 和
+    voices/<音色>.pt；scripts/download_models.py --only tts-torch 会下齐 8 个中文音色。
+    """
+
+    sample_rate = KOKORO_TORCH_SAMPLE_RATE
+
+    def __init__(self, model_dir: str | Path, speaker: str = DEFAULT_SPEAKER,
+                 device: str = "cuda", speed: float = 1.0,
+                 trim_db: float | None = -45.0, trim_margin: float = 0.02,
+                 warmup: bool = True):
+        import torch
+        from kokoro import KModel, KPipeline
+
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cuda" and not torch.cuda.is_available():
+            print("[TTS] CUDA 不可用，Kokoro 回退到 CPU", flush=True)
+            device = "cpu"
+
+        d = Path(model_dir)
+        config = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        self._torch = torch
+        self._model_dir = d
+        self.device = device
+        self.speed = speed
+        self.trim_db = trim_db
+        self.trim_margin = trim_margin
+        # config 直接传 dict、model 传本地路径：这样构造时不访问 HuggingFace
+        with warnings.catch_warnings():
+            # kokoro 的模型定义在 torch 2.7 上会报这两条已知警告，不影响结果
+            warnings.filterwarnings("ignore", message="dropout option adds dropout after all but last recurrent layer")
+            warnings.filterwarnings("ignore", message="`torch.nn.utils.weight_norm` is deprecated")
+            try:
+                self._model = KModel(repo_id=KOKORO_TORCH_REPO, config=config,
+                                     model=str(d / KOKORO_TORCH_MODEL)).to(device).eval()
+            except torch.cuda.OutOfMemoryError as e:
+                raise RuntimeError(
+                    "Kokoro 上 GPU 时显存不足；用 --tts-device cpu，或先给显存腾位置") from e
+        self._pipeline = KPipeline(lang_code="z", repo_id=KOKORO_TORCH_REPO, model=self._model)
+        self._voice = None
+        self.speaker = ""
+        self.set_speaker(speaker)
+        self.callback_calls = 0     # torch 版没有 callback；这里记最近一次合成被切成几段
+        self.generate_ends: list[float] = []       # 合成线程每次返回的时刻
+        self.synthesizing = False                  # 合成线程此刻是不是还在跑。由线程自己维护
+        if warmup:
+            # 第一次前向要做 CUDA kernel 初始化，jieba 词表也要先建好；
+            # 不预热的话第一轮对话会背这几百毫秒
+            self.synth_sync("你好。")
+
+    def set_speaker(self, name: str) -> None:
+        if name not in KOKORO_ZH_SPEAKERS:
+            raise ValueError(f"未知的 kokoro 中文音色 {name!r}；可选：{', '.join(KOKORO_ZH_SPEAKERS)}")
+        path = self._model_dir / "voices" / f"{name}.pt"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"找不到音色文件 {path}；先运行 python scripts/download_models.py --only tts-torch")
+        voice = self._torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(voice, self._torch.Tensor):
+            raise ValueError(f"音色文件格式不对：{path}")
+        self._voice = voice
+        self.speaker = name
+
+    def synth_sync(self, text: str, should_stop=None) -> bytes:
+        """同步合成整句，返回 PCM16。should_stop 为 True 时丢掉还没吐出的音频。"""
+        text = clean_for_tts(text)
+        if not text:
+            return b""
+        if should_stop and should_stop():
+            return b""
+        chunks = []
+        calls = 0
+        self.synthesizing = True
+        try:
+            for result in self._pipeline(text, voice=self._voice, speed=self.speed):
+                calls += 1
+                if should_stop and should_stop():
+                    break
+                if result.audio is not None:
+                    chunks.append(result.audio.detach().cpu().float().numpy())
+        finally:
+            self.callback_calls = calls
+            self.generate_ends.append(now())
+            self.synthesizing = False
+        if not chunks:
+            return b""
+        x = np.concatenate(chunks)
+        if self.trim_db is not None:
+            x = trim_silence(x, self.sample_rate, self.trim_db, self.trim_margin)
+        return float_to_pcm(x)
+
+    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
+        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop)
+        frame_bytes = int(self.sample_rate * PLAY_FRAME_SEC) * 2
+        for frame in iter_frames(pcm, frame_bytes):
+            if should_stop and should_stop():
+                return
             yield frame

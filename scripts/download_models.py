@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""下载 W1 需要的三个本地模型，并记录 sha256。
+"""下载本地模型，并记录 sha256。
 
-- ASR / TTS：hf-mirror.com（HuggingFace 镜像）
+- ASR / TTS / VAD：hf-mirror.com（HuggingFace 镜像）
 - LLM：ModelScope
 
 用法:
-    python scripts/download_models.py            # 三个都下
-    python scripts/download_models.py --only tts
+    python scripts/download_models.py            # 默认全下（asr / tts / llm / vad / tts-torch）
+    python scripts/download_models.py --only tts-torch
 环境变量 RAWPIPE_MODELS_DIR 可改存放目录（默认 /root/autodl-tmp/voice-agent-models）。
 
 已下载且大小一致的文件会跳过，中断后重跑即可续传。
@@ -31,12 +31,19 @@ MS = "https://www.modelscope.cn"
 ASR_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
 TTS_REPO = "csukuangfj/kokoro-multi-lang-v1_0"
 LLM_REPO = "Qwen/Qwen3-4B-Instruct-2507"
+VAD_REPO = "onnx-community/silero-vad"
+TORCH_TTS_REPO = "hexgrad/Kokoro-82M"       # 官方 torch 版 kokoro（GPU）
+TORCH_TTS_VOICES = ("zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
+                    "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang")
 
 # 名称 -> (存放子目录, [(远端路径, 下载地址)])
 GROUPS = {
     "asr": ("asr-zipformer-zh-int8", lambda p: f"{HF}/{ASR_REPO}/resolve/main/{p}"),
     "tts": ("tts-kokoro-multi-lang-v1_0", lambda p: f"{HF}/{TTS_REPO}/resolve/main/{quote(p)}"),
     "llm": ("llm-qwen3-4b-instruct-2507", lambda p: f"{MS}/models/{LLM_REPO}/resolve/master/{p}"),
+    "vad": ("vad-silero", lambda p: f"{HF}/{VAD_REPO}/resolve/main/onnx/{p}"),   # W2：2.2MB
+    # W3：torch 版 kokoro。权重 327MB + 8 个中文音色（每个约 0.5MB）
+    "tts-torch": ("tts-kokoro-82m-torch", lambda p: f"{HF}/{TORCH_TTS_REPO}/resolve/main/{quote(p)}"),
 }
 
 
@@ -111,7 +118,18 @@ def list_files(name: str) -> list[tuple[str, int]]:
     cache = MODELS_DIR / f".listing-{name}.json"
     if cache.exists():
         return [tuple(x) for x in json.loads(cache.read_text())]
-    listing = hf_files(ASR_REPO if name == "asr" else TTS_REPO) if name != "llm" else ms_files(LLM_REPO)
+    if name == "llm":
+        listing = ms_files(LLM_REPO)
+    elif name == "vad":
+        # 只要 fp32 的 model.onnx，不要 fp16 / 量化版
+        listing = [(Path(p).name, s) for p, s in hf_files(VAD_REPO, "onnx") if p == "onnx/model.onnx"]
+    elif name == "tts-torch":
+        # 只要模型、config 和 8 个中文音色，不要仓库里其他语言的几十个音色
+        wanted = {"config.json", "kokoro-v1_0.pth"}
+        wanted |= {f"voices/{v}.pt" for v in TORCH_TTS_VOICES}
+        listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in wanted]
+    else:
+        listing = hf_files(ASR_REPO if name == "asr" else TTS_REPO)
     # 只下模型需要的文件
     listing = [(p, s) for p, s in listing if not p.startswith("test_wavs") and p != "README.md"]
     cache.parent.mkdir(parents=True, exist_ok=True)

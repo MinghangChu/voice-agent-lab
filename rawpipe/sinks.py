@@ -3,7 +3,6 @@
 接口：sample_rate（下行音频的采样率）、write(pcm)、close()。
 """
 
-import asyncio
 import time
 from pathlib import Path
 from typing import Protocol
@@ -25,25 +24,35 @@ class FileSink:
 
     realtime=True 时按实际播放速度消费帧（读到多少秒音频就花多少秒时间），
     这样下行队列的堆积情况和一个真实的声卡一致。realtime=False 只存文件。
+
+    on_play(pcm, rate)：W2 加的回调，在每一帧「开始播」的时刻被调用（先回调，再睡到播完）。
+    回声模拟靠它知道扬声器此刻在放什么。
     """
 
-    def __init__(self, path: str | Path, sample_rate: int, realtime: bool = True):
+    def __init__(self, path: str | Path, sample_rate: int, realtime: bool = True,
+                 on_play=None):
         self.path = Path(path)
         self.sample_rate = sample_rate
         self.realtime = realtime
+        self.on_play = on_play
         self._writer: WaveWriter | None = None
         self._play_at = 0.0   # 「已播完」的帧在时间轴上走到哪里
+        self.written = 0      # 一共写了多少个采样点
 
     async def write(self, pcm: bytes) -> None:
         if self._writer is None:
             self._writer = WaveWriter(self.path, self.sample_rate)
             self._play_at = time.perf_counter()
         self._writer.write(pcm)
-        duration = len(pcm) / SAMPLE_WIDTH / self.sample_rate
+        self.written += len(pcm) // SAMPLE_WIDTH
         if self.realtime:
             # 新的一帧要等前面的帧播完才开始；如果队列里已经没货了，就立刻开始播
-            self._play_at = max(self._play_at, time.perf_counter()) + duration
-            await sleep_until(self._play_at)
+            self._play_at = max(self._play_at, time.perf_counter())
+            if self.on_play:
+                self.on_play(pcm, self.sample_rate)
+            await sleep_until(self._play_at + len(pcm) / SAMPLE_WIDTH / self.sample_rate)
+        elif self.on_play:
+            self.on_play(pcm, self.sample_rate)
 
     async def close(self) -> None:
         if self._writer is not None:

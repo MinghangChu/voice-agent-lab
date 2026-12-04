@@ -147,3 +147,58 @@ def format_table(traces: list[dict[str, Any]]) -> str:
     widths = [max(disp(s) for s in col) + 2 for col in zip(header, *rows)]
     return "\n".join("".join(s + " " * (w - disp(s)) for s, w in zip(r, widths))
                      for r in [header, *rows])
+
+
+# ---------------------------------------------------------------- W2：连续会话
+# 一轮从用户开口算起。「说完了」由端点检测判定，不再由文件结束决定。
+#
+#   speech_start ... asr_partial_first ... speech_stop ... endpoint ... asr_final ... play_first
+#   用户开口          第一个 partial        最后一帧语音    判说完      ASR 收尾      听到第一个字
+#
+# 「端到端」从 endpoint 起算，和 W1 的 frame_last → play_first 同口径，可以直接和 W1 的 1304ms 比。
+# 「说完起」从真实说完的最后一帧起算 = 端到端 + 端点等待，是用户实际感受到的延迟。
+SESSION_SEGMENTS = [
+    ("首字延迟", "speech_start", "asr_partial_first"),
+    ("端点等待", "speech_stop", "endpoint"),
+    ("ASR最终", "endpoint", "asr_final"),
+    ("LLM首token", "asr_final", "llm_first_token"),
+    ("切句等待", "llm_first_token", "sentence_first"),
+    ("TTS首包", "sentence_first", "tts_first_audio"),
+    ("下行排队", "tts_first_audio", "play_first"),
+]
+SESSION_E2E = ("端到端", "endpoint", "play_first")
+SESSION_FROM_SPEECH = ("说完起", "speech_stop", "play_first")
+SESSION_WHOLE = ("全程", "endpoint", "play_last")
+
+
+def format_session_table(traces: list[dict[str, Any]]) -> str:
+    """连续会话的耗时表，单位 ms。每行是一轮；被打断的轮次标「打断」和停播耗时。"""
+    cols = SESSION_SEGMENTS + [SESSION_E2E, SESSION_FROM_SPEECH, SESSION_WHOLE]
+    header = ["轮次", "提问字数"] + [c[0] for c in cols] + ["打断响应", "清掉音频s"]
+
+    def row(t: dict[str, Any]) -> list[str]:
+        cells = [str(t["turn"]), str(t.get("n_user_chars", "-"))]
+        for _, a, b in cols:
+            v = segment_ms(t, a, b)
+            cells.append("-" if v is None else f"{v:.0f}")
+        info = t.get("interrupt")
+        if info:
+            cells.append(f"{info['stop_ms']:.0f}" if "play_stop" in t.get("events_ms", {}) else "未出声")
+            cells.append(f"{info['dropped_sec']:.1f}")
+        else:
+            cells += ["-", "-"]
+        return cells
+
+    rows = [row(t) for t in traces]
+    means = ["均值", ""]
+    for i in range(2, len(header)):
+        vals = [float(r[i]) for r in rows if r[i] not in ("-", "未出声")]
+        means.append(f"{sum(vals) / len(vals):.0f}" if vals else "-")
+    rows.append(means)
+
+    def disp(s: str) -> int:
+        return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
+
+    widths = [max(disp(s) for s in col) + 2 for col in zip(header, *rows)]
+    return "\n".join("".join(s + " " * (w - disp(s)) for s, w in zip(r, widths))
+                     for r in [header, *rows])

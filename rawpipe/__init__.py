@@ -1,3 +1,7 @@
-"""rawpipe：W1 裸写的最小级联语音链路（采集 -> 流式 STT -> 流式 LLM -> 流式 TTS -> 播放）。"""
+"""rawpipe：裸写的实时语音链路。
 
-__version__ = "0.1.0"
+W1：最小级联闭环（采集 -> 流式 STT -> 流式 LLM -> 流式 TTS -> 播放），见 pipeline.py。
+W2：VAD 端点检测 + 打断状态机（连续会话），见 session.py。
+"""
+
+__version__ = "0.2.0"

@@ -6,3 +6,5 @@ data/questions/
 *.part
 .env
 .ipynb_checkpoints/
+data/endpoint/
+data/bargein/

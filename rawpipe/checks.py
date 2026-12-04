@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from .audio import FRAME_SEC, WaveWriter, iter_frames, read_wav_16k_mono, resample
+from .endpoint import segments_from_flags
 from .questions import QUESTIONS
 from .tracing import now
 
@@ -96,13 +97,18 @@ async def check_llm(root: Path) -> None:
         print(f"\n峰值显存：{torch.cuda.max_memory_allocated() / 1e9:.2f}GB")
 
 
-async def check_tts(root: Path, speaker: str, out: Path) -> None:
+async def check_tts(root: Path, speaker: str, out: Path,
+                    backend: str = "sherpa", device: str = "cuda") -> None:
     """3c：合成几句，测合成耗时和速度；顺便把 8 个中文音色各合成一句供试听。"""
-    from .tts import KOKORO_ZH_SPEAKERS, SherpaTTS
+    from .tts import KOKORO_ZH_SPEAKERS, KokoroTorchTTS, SherpaTTS
 
     t0 = now()
-    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
-    print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，线程数 2")
+    if backend == "torch":
+        tts = KokoroTorchTTS(root / "tts-kokoro-82m-torch", speaker=speaker, device=device)
+        print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，设备 {tts.device}")
+    else:
+        tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
+        print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，线程数 {tts.num_threads}")
     out.mkdir(parents=True, exist_ok=True)
     for text in ["你好，我是一个语音助手。", *QUESTIONS]:
         t0 = now()
@@ -113,7 +119,7 @@ async def check_tts(root: Path, speaker: str, out: Path) -> None:
     print("\n8 个中文音色（同一句话），请试听后选一个：")
     text = "你好，我是一个语音助手，很高兴认识你。"
     for name in KOKORO_ZH_SPEAKERS:
-        tts.sid = KOKORO_ZH_SPEAKERS[name]
+        tts.set_speaker(name)
         pcm = tts.synth_sync(text)
         w = WaveWriter(out / f"voice_{name}.wav", tts.sample_rate)
         w.write(pcm)
@@ -121,11 +127,15 @@ async def check_tts(root: Path, speaker: str, out: Path) -> None:
         print(f"  {out / f'voice_{name}.wav'}")
 
 
-def make_questions(root: Path, speaker: str, out: Path) -> None:
+def make_questions(root: Path, speaker: str, out: Path,
+                   backend: str = "sherpa", device: str = "cuda") -> None:
     """用 kokoro 把 5 个问题合成 16k 单声道 WAV，当作用户说的话。"""
-    from .tts import SherpaTTS
+    from .tts import KokoroTorchTTS, SherpaTTS
 
-    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
+    if backend == "torch":
+        tts = KokoroTorchTTS(root / "tts-kokoro-82m-torch", speaker=speaker, device=device)
+    else:
+        tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
     out.mkdir(parents=True, exist_ok=True)
     manifest = []
     for i, text in enumerate(QUESTIONS, 1):
@@ -140,3 +150,41 @@ def make_questions(root: Path, speaker: str, out: Path) -> None:
         print(f"  {out / f'q{i}.wav'}  {w.seconds:.1f}s  {text}")
     (out / "questions.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def check_vad(root: Path, wavs: list[Path]) -> None:
+    """W2：单独验证 VAD。两个实现各跑一遍，对比检出的语音段；再看静音、噪声、单帧耗时。"""
+    from .vad import EnergyVAD, SileroVAD, vad_cost
+
+    t0 = now()
+    silero = SileroVAD(root / "vad-silero" / "model.onnx")
+    print(f"Silero 加载 {now() - t0:.2f}s（CPU）")
+    for wav in wavs:
+        pcm = read_wav_16k_mono(wav)
+        frames = list(iter_frames(pcm))
+        out = {}
+        for name, vad in (("Silero", silero), ("能量", EnergyVAD())):
+            vad.reset()
+            out[name] = segments_from_flags([vad.feed(f) for f in frames])
+        print(f"\n{wav.name}  {len(pcm) / 32000:.2f}s")
+        print(f"  Silero：{out['Silero']}")
+        print(f"  能量  ：{out['能量']}")
+        a, b = out["Silero"], out["能量"]
+        if a and b:
+            print(f"  起点相差 {abs(a[0][0] - b[0][0]) * 1000:.0f}ms，"
+                  f"终点相差 {abs(a[-1][1] - b[-1][1]) * 1000:.0f}ms")
+
+    print("\n不该检出的：")
+    rng = np.random.default_rng(0)
+    cases = [("纯静音 3s", bytes(16000 * 3 * 2))]
+    for amp in (30, 300, 3000):
+        cases.append((f"白噪声 3s（幅度 ±{amp}）", rng.integers(-amp, amp, 16000 * 3).astype(np.int16).tobytes()))
+    for label, pcm in cases:
+        row = []
+        for name, vad in (("Silero", silero), ("能量", EnergyVAD())):
+            vad.reset()
+            flags = [vad.feed(f) for f in iter_frames(pcm)]
+            row.append(f"{name} 有声 {sum(flags)}/{len(flags)} 帧")
+        print(f"  {label}：" + "，".join(row))
+    pcm = read_wav_16k_mono(wavs[0])
+    print(f"\n单帧耗时：Silero {vad_cost(silero, pcm) * 1000:.2f}ms，能量 {vad_cost(EnergyVAD(), pcm) * 1000:.3f}ms（一帧是 32ms）")

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rawpipe 实时语音</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0; --bg: #fff; --card: #f6f8fa; --user: #0969da; --bot: #1a7f37; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #9198a1; --line: #3d444d; --bg: #0d1117; --card: #151b23; --user: #4493f8; --bot: #3fb950; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  button { font: inherit; padding: 8px 20px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--user); border-color: var(--user); color: #fff; }
+  label { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px; }
+  #state { margin: 20px 0 8px; font-size: 22px; font-weight: 600; min-height: 1.4em; }
+  #state::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 10px; background: var(--muted); vertical-align: middle; }
+  #state.on::before { background: var(--bot); }
+  #meter { height: 6px; background: var(--card); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; margin-bottom: 16px; }
+  #meter i { display: block; height: 100%; width: 0; background: var(--user); transition: width .08s linear; }
+  #log { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  #log li { padding: 10px 0; border-bottom: 1px solid var(--line); white-space: pre-wrap; }
+  #log li::before { font-weight: 600; margin-right: 8px; }
+  #log li.user::before { content: "你"; color: var(--user); }
+  #log li.bot::before { content: "助手"; color: var(--bot); }
+  #log li.sys { color: var(--muted); font-size: 14px; }
+  .hint { color: var(--muted); font-size: 14px; margin-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>rawpipe 实时语音</h1>
+  <div class="row">
+    <button id="start" class="primary">开始对话</button>
+    <button id="stop" disabled>结束</button>
+    <label><input type="checkbox" id="aec" checked> 浏览器降噪 / 回声消除</label>
+  </div>
+  <div id="state">未开始</div>
+  <div id="meter"><i></i></div>
+  <ul id="log"></ul>
+  <p class="hint">助手说话时直接开口就能打断。外放时助手的回声会被麦克风收进去，建议戴耳机。</p>
+</main>
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- 常量
+const UPLINK_RATE = 16000;        // 麦克风的采样率。每帧 512 点 = 32ms，和服务器一致
+const FRAME_SEC = 0.032;
+const PRE_ROLL = 0.08;            // 每段回复先攒这么多再开播（s）。网络抖动大、声音断续就调大
+const STATES = { "听": "在听，请说", "用户在说": "识别中…", "思考中": "思考中…", "助手在说": "助手在说（可以打断）" };
+
+// 麦克风处理：攒够一帧（32ms）就交给主线程。跑在音频线程里，不做重活
+const WORKLET = `
+class MicProc extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.frame = options.processorOptions.frame;
+    this.buf = new Float32Array(this.frame);
+    this.fill = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    let off = 0;
+    while (off < ch.length) {
+      const n = Math.min(this.frame - this.fill, ch.length - off);
+      this.buf.set(ch.subarray(off, off + n), this.fill);
+      this.fill += n;
+      off += n;
+      if (this.fill === this.frame) {
+        this.port.postMessage(this.buf.slice());
+        this.fill = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("mic-proc", MicProc);
+`;
+
+// ---------------------------------------------------------------- 状态
+let ws = null;
+let micCtx = null;               // 采集：16k
+let outCtx = null;               // 播放：24k，和 TTS 一致，不用重采样
+let stream = null;
+let meterTimer = 0;
+let capturing = false;           // 关麦之后不再往服务器发音频
+let playAt = 0;                  // 下一帧从什么时候开始播（outCtx 的时间轴）
+const live = new Set();          // 已经排了播放时间、还没放完的音频
+
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- 界面
+function setState(text, on) {
+  const el = $("state");
+  el.textContent = text;
+  el.classList.toggle("on", !!on);
+}
+
+function logLine(cls, text) {
+  const li = document.createElement("li");
+  li.className = cls;
+  li.textContent = text;
+  $("log").appendChild(li);
+  li.scrollIntoView({ block: "nearest" });
+}
+
+// ---------------------------------------------------------------- 播放
+function playPcm(buf) {
+  const pcm = new Int16Array(buf);
+  const audio = outCtx.createBuffer(1, pcm.length, outCtx.sampleRate);
+  const data = audio.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] / 32768;
+  const src = outCtx.createBufferSource();
+  src.buffer = audio;
+  src.connect(outCtx.destination);
+  // 队列里没货了（一段回复刚开始，或者上一帧已经播完）：先攒一点缓冲再开播
+  const now = outCtx.currentTime;
+  if (playAt < now) playAt = now + PRE_ROLL;
+  src.start(playAt);
+  playAt += audio.duration;
+  live.add(src);
+  src.onended = () => live.delete(src);
+}
+
+function stopPlayback() {
+  for (const src of live) { try { src.stop(); } catch (e) { /* 已经停了 */ } }
+  live.clear();
+  playAt = 0;
+}
+
+// ---------------------------------------------------------------- 服务器的消息
+function onMessage(ev) {
+  if (ev.data instanceof ArrayBuffer) {
+    playPcm(ev.data);
+    return;
+  }
+  const msg = JSON.parse(ev.data);
+  switch (msg.type) {
+    case "state":
+      setState(STATES[msg.to] || msg.to, msg.to !== "听");
+      break;
+    case "asr":
+      logLine("user", msg.text);
+      break;
+    case "reply":
+      logLine("bot", msg.text + (msg.interrupted ? "　（被打断）" : ""));
+      break;
+    case "stop":
+      stopPlayback();
+      break;
+    case "done":
+      setState("会话结束，点「开始对话」再聊", false);
+      break;
+    case "busy":
+      logLine("sys", "服务器正在和另一个浏览器对话，稍后再试");
+      break;
+  }
+}
+
+function cleanup() {
+  capturing = false;
+  clearInterval(meterTimer);
+  stopPlayback();
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (micCtx) micCtx.close();
+  if (outCtx) outCtx.close();
+  ws = stream = micCtx = outCtx = null;
+  $("start").disabled = false;
+  $("stop").disabled = true;
+  $("aec").disabled = false;
+}
+
+function onClose() {
+  if (!ws) return;                // 自己收尾时触发的，不用提示
+  cleanup();
+  if (!$("state").textContent.startsWith("会话结束")) {
+    setState("连接已断开，点「开始对话」重新开始", false);
+    logLine("sys", "和服务器的连接断了");
+  }
+}
+
+// ---------------------------------------------------------------- 开始、结束
+async function start() {
+  const aec = $("aec").checked;
+  $("start").disabled = true;
+  $("stop").disabled = false;
+  $("aec").disabled = true;       // 采样参数在开麦时就定下来了
+  setState("正在连接…", true);
+  try {
+    // 浏览器的降噪 / 回声消除 / 自动增益一起开关。关掉是「原始」麦克风：延迟最低，也最干净
+    const audio = aec
+      ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, ...audio } });
+    micCtx = new AudioContext({ sampleRate: UPLINK_RATE });
+    outCtx = new AudioContext({ sampleRate: 24000 });
+    await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+
+    const src = micCtx.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(micCtx, "mic-proc",
+      { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+        processorOptions: { frame: Math.round(UPLINK_RATE * FRAME_SEC) } });
+    capturing = true;
+    node.port.onmessage = (ev) => {
+      if (capturing && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(floatToInt16(ev.data).buffer);
+      }
+    };
+    // worklet 的输出没人听，但接一个增益为 0 的节点到目的地，保证它会一直被调度
+    const mute = micCtx.createGain();
+    mute.gain.value = 0;
+    src.connect(node);
+    node.connect(mute);
+    mute.connect(micCtx.destination);
+
+    // 电平表：确认麦克风在收声音
+    const analyser = micCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    src.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    const bar = $("meter").firstElementChild;
+    meterTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const db = 10 * Math.log10(sum / buf.length + 1e-12);
+      bar.style.width = Math.max(0, Math.min(1, (db + 60) / 60)) * 100 + "%";
+    }, 100);
+
+    await Promise.all([micCtx.resume(), outCtx.resume()]);
+
+    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = onMessage;
+    ws.onclose = onClose;
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("连不上服务器")); });
+    ws.send(JSON.stringify({ type: "start", sample_rate: UPLINK_RATE }));
+    setState("在听，请说", true);
+  } catch (err) {
+    const why = err && err.name === "NotAllowedError" ? "浏览器没有授权麦克风" : err;
+    cleanup();
+    setState("启动失败", false);
+    logLine("sys", "启动失败：" + why);
+  }
+}
+
+function floatToInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) out[i] = Math.max(-32768, Math.min(32767, f32[i] * 32767));
+  return out;
+}
+
+function stop() {
+  capturing = false;
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
+  if (stream) stream.getTracks().forEach((t) => t.stop());   // 浏览器地址栏的录音标记马上灭掉
+  clearInterval(meterTimer);
+  $("meter").firstElementChild.style.width = "0";
+  $("stop").disabled = true;        // 留着 ws，等服务器把手头的回复播完、发 done
+  setState("等手头的回复播完…", true);
+}
+
+$("start").onclick = start;
+$("stop").onclick = stop;
+</script>
+</body>
+</html>

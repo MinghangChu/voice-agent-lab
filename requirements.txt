@@ -22,4 +22,7 @@ jieba==0.42.1
 ordered-set==4.1.0
 pypinyin==0.55.0
 numpy==2.2.6
+# 浏览器实时对话（python -m rawpipe serve）：一个 WebSocket 服务端，同时把网页发出去。
+# 只在 serve 时用到；其它命令不导入它
+websockets==16.1.1
 pytest==9.2.0

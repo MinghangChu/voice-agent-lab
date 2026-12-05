@@ -1,0 +1,206 @@
+"""用假服务测浏览器通道（server.py）：网页、麦克风输入端、播放中打断、断线。不需要模型。
+
+也不依赖浏览器：客户端就是 websockets 库本身，按网页的协议说话——先发 start，
+再发二进制的麦克风帧，收二进制的回复和 JSON 的控制消息。
+播放是按实时速度的（NetSink 和 FileSink 用同一个时钟），所以打断那一段会真的花零点几秒。
+"""
+
+import asyncio
+import json
+import urllib.error
+import urllib.request
+
+import numpy as np
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosedError
+
+from rawpipe import server
+from rawpipe.audio import FRAME_BYTES
+from rawpipe.llm import FakeLLM
+from rawpipe.session import BargeGuard
+from rawpipe.stt import FakeSTT
+from rawpipe.tts import FakeTTS
+from rawpipe.tracing import load_traces
+from rawpipe.vad import FakeVAD
+
+SEC = 0.032
+LOUD = (5000 * np.ones(FRAME_BYTES // 2, np.int16)).tobytes()
+QUIET = bytes(FRAME_BYTES)
+REPLY = "你好。再见。"
+
+
+def nf(sec: float) -> int:
+    return round(sec / SEC)
+
+
+def fake_services():
+    stt = FakeSTT(cost_per_frame=0)                         # 每次 finish() 都返回同一句
+    llm = FakeLLM(reply=REPLY, first_token_delay=0.01, token_interval=0.01)
+    tts = FakeTTS(synth_delay=0.01, sec_per_char=0.2)       # 6 个字 -> 1.2 秒的哔声
+    vad = FakeVAD([(1, 3), (4, 5)])                         # 按帧号算：第 1-3 秒是第一句，第 4-5 秒是插话
+    return stt, llm, tts, vad
+
+
+def open_server(services, tmp_path):
+    stt, llm, tts, vad = services
+    return server.start("127.0.0.1", 0, stt, llm, tts, vad, out=tmp_path,
+                        guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
+
+
+async def send_frames(ws, frame: bytes, n: int) -> None:
+    """按大约 10 倍实时速度发。一口气全发会超出这台机器的 TCP 接收窗口，后面的帧要等很久才到，
+    测出来的时序就不对了（浏览器是按实时速度发的，不会有这个问题）。"""
+    for _ in range(n):
+        await ws.send(frame)
+        await asyncio.sleep(0.003)
+
+
+async def read_until(ws, pred) -> list:
+    """收到满足条件的消息为止，返回路上收到的全部消息。二进制记成字符串 'audio'。"""
+    got = []
+
+    async def one() -> None:
+        msg = await ws.recv()
+        got.append("audio" if isinstance(msg, bytes) else json.loads(msg))
+
+    while True:                                   # 整个过程限时 10 秒，卡住了就报超时
+        await asyncio.wait_for(one(), 10)
+        if pred(got[-1]):
+            return got
+
+
+def http_get(url: str):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status, r.headers["Content-Type"], r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers["Content-Type"], e.read()
+
+
+def test_mic_source_reframes_odd_chunks():
+    """浏览器送来的块不一定是整帧：攒够一帧才产出，结束时不足一帧的尾巴丢掉。"""
+    async def main():
+        pcm = bytes(range(256)) * 12            # 3072 字节 = 3 帧
+        mic = server.MicSource()
+        at = 0
+        for size in (1000, 100, 1000, 929, 3):  # 零碎的块
+            mic.push(pcm[at:at + size])
+            at += size
+        mic.end()
+        frames = [f async for f in mic.frames()]
+        # 一共 3032 字节：2 个整帧 + 984 字节的尾巴
+        assert frames == [pcm[:FRAME_BYTES], pcm[FRAME_BYTES:2 * FRAME_BYTES]]
+
+    asyncio.run(main())
+
+
+def test_page_is_served(tmp_path):
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            status, ctype, body = await asyncio.to_thread(http_get, f"http://127.0.0.1:{port}/")
+            assert (status, ctype) == (200, "text/html; charset=utf-8")
+            assert body == server.PAGE.read_bytes() and b"AudioWorkletProcessor" in body
+            status, _, _ = await asyncio.to_thread(http_get, f"http://127.0.0.1:{port}/nope")
+            assert status == 404
+    asyncio.run(main())
+
+
+def test_reply_and_barge_in(tmp_path):
+    """一句话 -> 回复 -> 回复还在播的时候插话 -> 收到 stop 和被打断的标记 -> 新回复 -> 关麦 -> done。
+
+    FakeVAD 只看帧号：第 32-93 帧是第一句，第 125-155 帧是插话，其余都是静音。
+    判说完要 0.7 秒静音（22 帧），播放期间要连续 0.2 秒有声（7 帧）才算插话。
+    """
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, QUIET, 32)
+                await send_frames(ws, LOUD, 62)           # 第一句
+                await send_frames(ws, QUIET, 22)          # 到第 115 帧，刚好判说完
+                got = await read_until(ws, lambda m: m == "audio")
+                assert {"type": "asr", "text": FakeSTT().text} in got
+
+                # 回复正在播（哔声 1.2 秒）。把帧号续到第 185 帧：静音、插话、静音
+                await send_frames(ws, QUIET, 9)
+                await send_frames(ws, LOUD, 31)           # 插话：第 125-155 帧
+                await send_frames(ws, QUIET, 30)
+                await ws.send(json.dumps({"type": "end"}))             # 关麦：剩下的回复播完就结束
+                got = await read_until(ws, lambda m: m == {"type": "stop"})
+                states = [(m["event"], m["from"], m["to"]) for m in got if isinstance(m, dict) and m["type"] == "state"]
+                assert ("barge_in", "助手在说", "用户在说") in states
+                cut = next(m for m in got if isinstance(m, dict) and m["type"] == "reply")
+                assert cut["interrupted"] is True and cut["text"].startswith("你好")
+
+                got = await read_until(ws, lambda m: m == {"type": "done"})
+                assert "audio" in got                              # 插话之后的新回复
+                full = next(m for m in got if isinstance(m, dict) and m["type"] == "reply")
+                assert full == {"type": "reply", "text": REPLY, "interrupted": False}
+                await ws.wait_closed()
+                assert ws.close_code == 1000                      # 服务器正常收尾后主动关闭
+
+        (out,) = (tmp_path / "live").iterdir()
+        assert {p.name for p in out.iterdir()} == {"trace.jsonl", "reply.wav", "mic.wav"}
+        traces = load_traces(out / "trace.jsonl")
+        assert len(traces) == 2
+        assert traces[0]["interrupted"] is True and traces[0]["interrupt"]["dropped_frames"] > 0
+        assert traces[1].get("interrupted") is False
+    asyncio.run(main())
+
+
+def test_end_without_speech_closes_cleanly(tmp_path):
+    """开麦之后一句话都没说就关麦：不发回复，但照样发 done 并关掉连接。"""
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, QUIET, 5)
+                await ws.send(json.dumps({"type": "end"}))
+                assert await ws.recv() == json.dumps({"type": "done"})
+                await ws.wait_closed()
+                assert ws.close_code == 1000
+    asyncio.run(main())
+
+
+def test_one_browser_at_a_time_and_release_on_disconnect(tmp_path):
+    """已经有一个浏览器在对话时，第二个收到 busy。第一个直接断线（没有发 end）之后，锁要放开。"""
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as first:
+                await first.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(first, LOUD, 5)
+                msg = None
+                try:
+                    async with connect(f"ws://127.0.0.1:{port}") as second:
+                        msg = json.loads(await second.recv())       # 先收到 busy，接着被服务器关闭
+                except ConnectionClosedError:
+                    pass
+                assert msg == {"type": "busy"}
+
+            async def reopen():
+                """断线到服务器发现之间有一点时间，所以重试几回。"""
+                for _ in range(50):
+                    try:
+                        ws = await connect(f"ws://127.0.0.1:{port}")
+                        await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                        await ws.send(json.dumps({"type": "end"}))         # 开麦、立刻关麦
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), 2))
+                    except ConnectionClosedError as e:  # 收到 busy 之后服务器主动关闭，recv 可能直接抛出来
+                        assert e.rcvd is not None and e.rcvd.code == 1013
+                        msg = {"type": "busy"}
+                        await asyncio.sleep(0.05)
+                        continue
+                    if msg != {"type": "busy"}:
+                        return ws, msg
+                    await ws.close()
+                    await asyncio.sleep(0.05)
+                raise AssertionError("断开之后还一直 busy")
+
+            ws, msg = await reopen()
+            assert msg == {"type": "done"}                       # 开麦、立刻关麦
+            await ws.wait_closed()
+    asyncio.run(main())

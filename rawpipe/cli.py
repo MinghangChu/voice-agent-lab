@@ -32,6 +32,7 @@ from . import __version__, checks, evals
 from .audio import read_wav_16k_mono
 from .tts import KOKORO_TORCH_MODEL
 from .pipeline import run_turn
+from . import server
 from .session import BargeGuard, run_session
 from .sinks import FileSink
 from .sim import SimMic
@@ -231,16 +232,17 @@ def parse_segments(text: str) -> list[tuple[float, float]]:
 
 
 def build_vad(args: argparse.Namespace):
-    if args.vad == "fake":
+    vad = getattr(args, "vad", "silero")          # 没有参数的子命令（serve）用 Silero
+    if vad == "fake":
         from .vad import FakeVAD
         return FakeVAD(parse_segments(args.vad_script))
-    if args.vad == "energy":
+    if vad == "energy":
         from .vad import EnergyVAD
         return EnergyVAD()
     from .vad import SileroVAD
     root = models_dir(args)
     require_models(root, "vad-silero")
-    return SileroVAD(root / "vad-silero" / "model.onnx", threshold=args.threshold)
+    return SileroVAD(root / "vad-silero" / "model.onnx", threshold=getattr(args, "threshold", 0.5))
 
 
 def build_guard(args: argparse.Namespace, **override) -> BargeGuard:
@@ -309,6 +311,19 @@ def cmd_session(args: argparse.Namespace) -> None:
             print(f"          回复 {r.text.get('reply_raw', '')!r}")
     print(f"\n日志、回复音频、麦克风听到的音频：{out}\n")
     print(format_session_table([r.to_dict() for r in records]))
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
+    stt, llm, tts = build_services(args)
+    vad = build_vad(args)
+    kw = dict(out=args.out, split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min},
+              min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args))
+    try:
+        asyncio.run(server.serve_forever(args.host, args.port, stt, llm, tts, vad,
+                                         on_event=live_printer(time.perf_counter()), **kw))
+    except KeyboardInterrupt:
+        print("\n已停止")
 
 
 def cmd_make_endpoint_set(args: argparse.Namespace) -> None:
@@ -497,6 +512,14 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
     add_session_args(p)
     p.set_defaults(fn=cmd_session)
+
+    p = sub.add_parser("serve", help="浏览器实时对话：WebSocket（一条连接 = 一次会话）")
+    p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1，只允许本机 / 隧道访问）")
+    p.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
+    p.add_argument("--out", default="runs", help="输出目录")
+    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（不加载模型，用来试通道）")
+    add_session_args(p, vad=False)
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("make-endpoint-set", help="生成端点测试集（30 句合成音 + 静音）")
     p.add_argument("--out", default="data/endpoint", help="输出目录")

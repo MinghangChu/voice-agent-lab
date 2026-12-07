@@ -36,6 +36,9 @@ KOKORO_ZH_SPEAKERS = {
     "zm_yunjian": 49, "zm_yunxi": 50, "zm_yunxia": 51, "zm_yunyang": 52,
 }
 DEFAULT_SPEAKER = "zf_xiaoxiao"
+# 英语音色（--lang en，只有 torch 版）：美式女声 / 美式男声 / 英式女声。值是 KPipeline 的 lang_code
+KOKORO_EN_SPEAKERS = {"af_heart": "b", "am_adam": "b", "bf_emma": "a"}
+DEFAULT_SPEAKER_EN = "af_heart"
 
 # torch 版 kokoro（GPU）的模型文件，由 scripts/download_models.py 下到 tts-kokoro-82m-torch/
 KOKORO_TORCH_REPO = "hexgrad/Kokoro-82M"
@@ -44,10 +47,19 @@ KOKORO_TORCH_SAMPLE_RATE = 24000
 
 # kokoro 读不了、会报警并跳过的符号。LLM 偶尔还是会输出它们，送进 TTS 前先去掉
 UNPRONOUNCEABLE = str.maketrans("", "", "“”‘’\"'《》「」『』【】()（）[]—…~`*#|\\<>")
+# 英语要留下撇号：删掉的话 don't、I'm 会被读错。其他符号照删
+UNPRONOUNCEABLE_EN = str.maketrans("", "", "“”‘’\"《》「」『』【】()（）[]—…~`*#|\\<>")
 
 
-def clean_for_tts(text: str) -> str:
-    """把 LLM 的文本整理成 kokoro 能读的：去掉读不出来的符号，把 20% 改写成 百分之20。"""
+def default_speaker(lang: str) -> str:
+    return DEFAULT_SPEAKER_EN if lang == "en" else DEFAULT_SPEAKER
+
+
+def clean_for_tts(text: str, lang: str = "zh") -> str:
+    """把 LLM 的文本整理成 kokoro 能读的：去掉读不出来的符号，把 20% 改写成读得出来的写法。"""
+    if lang == "en":
+        text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", text)
+        return text.translate(UNPRONOUNCEABLE_EN).strip()
     text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"百分之\1", text)
     return text.translate(UNPRONOUNCEABLE).strip()
 
@@ -191,7 +203,7 @@ class KokoroTorchTTS:
     def __init__(self, model_dir: str | Path, speaker: str = DEFAULT_SPEAKER,
                  device: str = "cuda", speed: float = 1.0,
                  trim_db: float | None = -45.0, trim_margin: float = 0.02,
-                 warmup: bool = True):
+                 warmup: bool = True, lang: str = "zh"):
         import torch
         from kokoro import KModel, KPipeline
 
@@ -220,6 +232,8 @@ class KokoroTorchTTS:
             except torch.cuda.OutOfMemoryError as e:
                 raise RuntimeError(
                     "Kokoro 上 GPU 时显存不足；用 --tts-device cpu，或先给显存腾位置") from e
+        self.lang = lang
+        # 英语走 misaki 的英语 G2P（美式 b / 英式 a，按音色定），中文走 z
         self._pipeline = KPipeline(lang_code="z", repo_id=KOKORO_TORCH_REPO, model=self._model)
         self._voice = None
         self.speaker = ""
@@ -230,11 +244,18 @@ class KokoroTorchTTS:
         if warmup:
             # 第一次前向要做 CUDA kernel 初始化，jieba 词表也要先建好；
             # 不预热的话第一轮对话会背这几百毫秒
-            self.synth_sync("你好。")
+            self.synth_sync("你好。" if lang == "zh" else "Hello.")
 
     def set_speaker(self, name: str) -> None:
-        if name not in KOKORO_ZH_SPEAKERS:
-            raise ValueError(f"未知的 kokoro 中文音色 {name!r}；可选：{', '.join(KOKORO_ZH_SPEAKERS)}")
+        table = KOKORO_EN_SPEAKERS if self.lang == "en" else KOKORO_ZH_SPEAKERS
+        if name not in table:
+            raise ValueError(f"未知的 kokoro {'英' if self.lang == 'en' else '中'}语音色 {name!r}；"
+                             f"可选：{', '.join(table)}")
+        if self.lang == "en":
+            from kokoro import KPipeline
+
+            # 音色决定口音：美式音色用 b，英式音色用 a
+            self._pipeline = KPipeline(lang_code=table[name], repo_id=KOKORO_TORCH_REPO, model=self._model)
         path = self._model_dir / "voices" / f"{name}.pt"
         if not path.is_file():
             raise FileNotFoundError(
@@ -247,7 +268,7 @@ class KokoroTorchTTS:
 
     def synth_sync(self, text: str, should_stop=None) -> bytes:
         """同步合成整句，返回 PCM16。should_stop 为 True 时丢掉还没吐出的音频。"""
-        text = clean_for_tts(text)
+        text = clean_for_tts(text, self.lang)
         if not text:
             return b""
         if should_stop and should_stop():

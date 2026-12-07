@@ -75,27 +75,33 @@ def build_services(args: argparse.Namespace):
         from .tts import FakeTTS
         return FakeSTT(), FakeLLM(), FakeTTS()
 
-    from .llm import DEFAULT_SYSTEM_PROMPT, LONG_SYSTEM_PROMPT, LocalQwenLLM
+    from .llm import LocalQwenLLM, system_prompt
     from .stt import SherpaSTT
 
     root = models_dir(args)
+    lang = getattr(args, "lang", "zh") or "zh"
     backend = resolve_tts_backend(root, getattr(args, "tts_backend", "auto"))
+    if lang == "en" and backend != "torch":
+        # 英语音色只有 torch 版的音色文件；sherpa 那份是按中文配置的（cmn + 中文数字规则）
+        sys.exit("英语目前只支持 torch 版 kokoro：模型没下齐的话先运行 "
+                 "python scripts/download_models.py --only tts-torch --only tts-en-voices")
     tts_dir = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
-    require_models(root, "asr-zipformer-zh-int8", tts_dir, "llm-qwen3-4b-instruct-2507")
+    asr_dir = "asr-zipformer-en-int8" if lang == "en" else "asr-zipformer-zh-int8"
+    require_models(root, asr_dir, tts_dir, "llm-qwen3-4b-instruct-2507")
 
     def make_tts():
         if backend == "torch":
             from .tts import KokoroTorchTTS
-            return KokoroTorchTTS(root / tts_dir, speaker=args.speaker,
+            return KokoroTorchTTS(root / tts_dir, speaker=args.speaker, lang=lang,
                                   device=getattr(args, "tts_device", "cuda"))
         from .tts import SherpaTTS
         return SherpaTTS(root / tts_dir, speaker=args.speaker)
 
     services = []
     for name, fn in (
-        ("ASR", lambda: SherpaSTT(root / "asr-zipformer-zh-int8")),
+        ("ASR", lambda: SherpaSTT(root / asr_dir, lang=lang)),
         ("LLM", lambda: LocalQwenLLM(root / "llm-qwen3-4b-instruct-2507",
-                                     system_prompt=LONG_SYSTEM_PROMPT if getattr(args, "long_replies", False) else DEFAULT_SYSTEM_PROMPT)),
+                                     system_prompt=system_prompt(lang, getattr(args, "long_replies", False)))),
         ("TTS", make_tts),
     ):
         t0 = time.perf_counter()
@@ -123,7 +129,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             source = FileSource(wav, realtime=realtime)
             sink = FileSink(out / f"reply_{i}.wav", tts.sample_rate, realtime=realtime)
             trace = await run_turn(i, source, stt, llm, tts, sink,
-                                   split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min})
+                                   split_kwargs=splitter_kwargs(args))
             writer.write(trace)
             print(f"  识别：{trace.text.get('asr_text', '')!r}")
             if "partial_first" in trace.text:
@@ -177,7 +183,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="rawpipe", description="裸写语音链路：W1 级联闭环，W2 端点检测与打断")
     ap.add_argument("--version", action="version", version=__version__)
     ap.add_argument("--models-dir", help=f"模型目录，默认 $RAWPIPE_MODELS_DIR 或 {DEFAULT_MODELS_DIR}")
-    ap.add_argument("--speaker", default="zf_xiaoxiao", help="kokoro 中文音色（默认 zf_xiaoxiao）")
+    ap.add_argument("--lang", choices=["zh", "en"], default="zh",
+                    help="对话语言（默认 zh）。en 换成英语流式识别、英语音色和英语提示词，"
+                         "切句器按词切；模型要先下好（见 README「英语模式」）")
+    ap.add_argument("--speaker", help="kokoro 音色（默认：中文 zf_xiaoxiao，英语 af_heart）")
     ap.add_argument("--tts-backend", choices=["auto", "sherpa", "torch"], default="auto",
                     help="TTS 后端：auto（有 torch 模型就用 GPU，否则 sherpa）/ sherpa（CPU）/ torch（GPU）")
     ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"], default="cuda",
@@ -211,6 +220,9 @@ def main() -> None:
     add_w2_parsers(sub)
 
     args = ap.parse_args()
+    if args.speaker is None:
+        from .tts import default_speaker
+        args.speaker = default_speaker(args.lang)
     args.fn(args)
 
 
@@ -281,15 +293,19 @@ def cmd_session(args: argparse.Namespace) -> None:
     """连续会话：输入一个长 WAV（里面有几句话，中间有静音），输出每一轮的日志和耗时表。"""
     stt, llm, tts = build_services(args)
     vad = build_vad(args)
+    eot, eot_policy = build_eot(args)
     out = out_dir(args.out, "session")
     mic = SimMic(read_wav_16k_mono(args.wav), echo_db=parse_db(args.echo_db))
     sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
-    print(f"VAD={args.vad}  min_silence={args.min_silence}s  回声={args.echo_db}dB  输出：{out}", flush=True)
+    print(f"VAD={args.vad}  min_silence={args.min_silence}s  回声={args.echo_db}dB  "
+          f"端点模型={eot_label(args)}  输出：{out}", flush=True)
 
     records = asyncio.run(run_session(
-        mic, stt, llm, tts, sink, vad, split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min},
+        mic, stt, llm, tts, sink, vad, split_kwargs=splitter_kwargs(args),
         min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
+        entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
+        eot=eot, eot_policy=eot_policy, lang=args.lang,
         on_event=live_printer(t0)))
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
@@ -317,8 +333,11 @@ def cmd_serve(args: argparse.Namespace) -> None:
     """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
     stt, llm, tts = build_services(args)
     vad = build_vad(args)
-    kw = dict(out=args.out, split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min},
-              min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args))
+    eot, eot_policy = build_eot(args)
+    kw = dict(out=args.out, split_kwargs=splitter_kwargs(args),
+              min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
+              entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
+              eot=eot, eot_policy=eot_policy, lang=args.lang)
     try:
         asyncio.run(server.serve_forever(args.host, args.port, stt, llm, tts, vad,
                                          on_event=live_printer(time.perf_counter()), **kw))
@@ -373,11 +392,14 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
     stt, llm, tts = build_services(args)
     vad = build_vad(args)
     out = out_dir(args.out, "endpoint")
-    print(f"min_silence={args.min_silence}s  阈值={args.threshold}  回声={args.echo_db}dB  输出：{out}", flush=True)
+    eot, eot_policy = build_eot(args)
+    print(f"min_silence={args.min_silence}s  阈值={args.threshold}  回声={args.echo_db}dB  "
+          f"端点模型={eot_label(args)}  输出：{out}", flush=True)
     score = asyncio.run(evals.eval_endpoint(
         stt, llm, tts, vad, Path(args.set), out, min_silence=args.min_silence, min_speech=args.min_speech,
         echo_db=parse_db(args.echo_db), guard=build_guard(args),
-        split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min}))
+        entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
+        split_kwargs=splitter_kwargs(args), eot=eot, eot_policy=eot_policy, lang=args.lang))
     print()
     print(score["table"])
     print(f"\n共 {score['turns']} 轮，自打断 {score['self_interrupts']} 次")
@@ -407,7 +429,8 @@ def cmd_eval_bargein(args: argparse.Namespace) -> None:
         r = asyncio.run(evals.run_bargein_case(
             stt, llm, tts, vad, case, Path(args.set), out, echo_db=parse_db(args.echo_db),
             guard=build_guard(args), min_silence=args.min_silence, min_speech=args.min_speech,
-            split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min}))
+            entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
+            split_kwargs=splitter_kwargs(args)))
         results.append(r)
         print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + _case_line(r), flush=True)
     evals.save_json(out / "bargein.json", results)
@@ -458,7 +481,9 @@ async def _echo_main(args: argparse.Namespace) -> None:
             vad = build_vad(args)
             r = await evals.run_echo_control(stt, llm, tts, vad, question, out, echo_db=echo_db, guard=guard,
                                              min_silence=args.min_silence, min_speech=args.min_speech,
-                                             split_kwargs={"first_max": args.first_max, "soft_min": args.soft_min})
+                                             entity_hold=args.entity_hold,
+                                             entity_silence_sec=args.entity_silence,
+                                             split_kwargs=splitter_kwargs(args))
             r["label"] = label
             results.append(r)
             print(f"  {label:<22s} 回声电平 {r['echo_dbfs']:6.1f}dBFS  回复 {r['reply_sec']:4.1f}s  "
@@ -488,15 +513,58 @@ async def _echo_main(args: argparse.Namespace) -> None:
     evals.save_json(out / "echo.json", results)
 
 
+def splitter_kwargs(args: argparse.Namespace) -> dict:
+    """切句器的参数，按语言取默认值。命令行给了就以命令行为准。"""
+    lang = getattr(args, "lang", "zh") or "zh"
+    kw = {"first_max": args.first_max if args.first_max is not None else (16 if lang == "en" else 24),
+          "soft_min": args.soft_min if args.soft_min is not None else 2}
+    if lang == "en":
+        kw["by_word"] = True
+    return kw
+
+
+def eot_label(args: argparse.Namespace) -> str:
+    """日志里怎么写当前用的端点模型。"""
+    return "none" if args.eot_model in (None, "none") else (
+        f"{args.eot_model}（静音 {args.eot_pause}s 后开始判断，阈值 {args.eot_threshold}）")
+
+
+def build_eot(args: argparse.Namespace):
+    """按 --eot-model 建语义端点模型。默认不开（None），这时只按静音时长判说完。"""
+    from .eot import EOTPolicy, build_eot as _build
+    policy = EOTPolicy(pause_sec=args.eot_pause, recheck_sec=args.eot_recheck, threshold=args.eot_threshold)
+    if args.eot_model in (None, "none"):
+        return None, policy
+    try:
+        model = _build(args.eot_model, models_dir(args))
+    except FileNotFoundError as e:
+        sys.exit(f"端点模型没下齐：{e}\n"
+                 "需要 <模型目录>/voxturn（hf download AustinXiao/voxturn）和 "
+                 "<模型目录>/qwen3-asr-0.6b-hf（hf download Qwen/Qwen3-ASR-0.6B-hf），"
+                 "下载前先设 HF_ENDPOINT=https://hf-mirror.com")
+    print(f"[加载] 端点模型 {args.eot_model}：权重显存 {model.vram_gb:.2f}GB，设备 {model.device}", flush=True)
+    return model, policy
+
+
 def add_session_args(p, vad: bool = True) -> None:
     if vad:
         p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
         p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
         p.add_argument("--threshold", type=float, default=0.5, help="Silero 的有声阈值（默认 0.5）")
     p.add_argument("--min-speech", type=float, default=0.12, help="连续有声多久才算开口（默认 0.12s）")
-    p.add_argument("--min-silence", type=float, default=0.7, help="开口后连续无声多久才算说完（默认 0.7s）")
-    p.add_argument("--first-max", type=int, default=24, help="切句器：首句最长多少字（和 W1 相同）")
-    p.add_argument("--soft-min", type=int, default=2, help="切句器：首句在逗号前至少多少字才切（和 W1 相同）")
+    p.add_argument("--min-silence", type=float, default=2.0, help="开口后连续无声多久才算说完（默认 2.0s）")
+    p.add_argument("--entity-silence", type=float, default=3.0,
+                   help="句尾像数字/邮箱/地址时，静音放宽到这个上限（默认 3.0s）")
+    p.add_argument("--no-entity-hold", action="store_false", dest="entity_hold", default=True,
+                   help="关掉句尾实体保护")
+    p.add_argument("--eot-model", choices=["none", "voxturn"], default="none",
+                   help="语义端点模型：静音 --eot-pause 秒后由模型判断是否说完，--min-silence 变成兜底的上限。"
+                        "默认 none，只按静音时长判断")
+    p.add_argument("--eot-pause", type=float, default=0.2, help="静音多久后开始问端点模型（默认 0.2s）")
+    p.add_argument("--eot-recheck", type=float, default=0.25, help="模型说「没说完」时，隔多久再问一次（默认 0.25s）")
+    p.add_argument("--eot-threshold", type=float, default=0.8, help="「说完了」的概率达到多少就判说完（默认 0.8）")
+    p.add_argument("--first-max", type=int, help="切句器：首句最长多少字（英语按词计；默认中文 24、英语 16）")
+    p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
     p.add_argument("--guard-min-speech", type=float, default=0.2, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
     p.add_argument("--guard-threshold", type=float, default=0.5, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
     p.add_argument("--guard-db", type=float, default=-35.0, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音")

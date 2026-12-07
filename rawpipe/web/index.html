@@ -16,6 +16,8 @@
   button:disabled { opacity: .5; cursor: default; }
   button.primary { background: var(--user); border-color: var(--user); color: #fff; }
   label { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px; }
+  select { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; max-width: 260px; }
+  select:disabled { opacity: .5; }
   #state { margin: 20px 0 8px; font-size: 22px; font-weight: 600; min-height: 1.4em; }
   #state::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 10px; background: var(--muted); vertical-align: middle; }
   #state.on::before { background: var(--bot); }
@@ -37,6 +39,9 @@
     <button id="start" class="primary">开始对话</button>
     <button id="stop" disabled>结束</button>
     <label><input type="checkbox" id="aec" checked> 浏览器降噪 / 回声消除</label>
+    <label>麦克风
+      <select id="mic"><option value="">系统默认麦克风</option></select>
+    </label>
   </div>
   <div id="state">未开始</div>
   <div id="meter"><i></i></div>
@@ -161,6 +166,18 @@ function onMessage(ev) {
   }
 }
 
+// ---------------------------------------------------------------- 麦克风列表
+// 浏览器在授权之前不给设备的名字，所以开麦之后要再刷一遍。keep 是要保持选中的设备
+async function refreshMics(keep) {
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+  const sel = $("mic");
+  const want = keep !== undefined ? keep : sel.value;
+  sel.innerHTML = "";
+  sel.add(new Option("系统默认麦克风", ""));
+  devices.forEach((d, i) => sel.add(new Option(d.label || `麦克风 ${i + 1}`, d.deviceId)));
+  sel.value = devices.some((d) => d.deviceId === want) ? want : "";
+}
+
 function cleanup() {
   capturing = false;
   clearInterval(meterTimer);
@@ -172,6 +189,7 @@ function cleanup() {
   $("start").disabled = false;
   $("stop").disabled = true;
   $("aec").disabled = false;
+  $("mic").disabled = false;
 }
 
 function onClose() {
@@ -186,16 +204,25 @@ function onClose() {
 // ---------------------------------------------------------------- 开始、结束
 async function start() {
   const aec = $("aec").checked;
+  const micId = $("mic").value;   // 空字符串 = 让浏览器用系统默认的
   $("start").disabled = true;
   $("stop").disabled = false;
   $("aec").disabled = true;       // 采样参数在开麦时就定下来了
+  $("mic").disabled = true;
   setState("正在连接…", true);
   try {
     // 浏览器的降噪 / 回声消除 / 自动增益一起开关。关掉是「原始」麦克风：延迟最低，也最干净
     const audio = aec
       ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    if (micId) audio.deviceId = { exact: micId };
     stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, ...audio } });
+
+    // 现在拿到了权限，设备的名字才拿得到。选的是「系统默认」时，下拉框改成实际用上的那个
+    const used = stream.getAudioTracks()[0].getSettings().deviceId;
+    await refreshMics(used || micId);
+    logLine("sys", "麦克风：" + $("mic").selectedOptions[0].textContent);
+
     micCtx = new AudioContext({ sampleRate: UPLINK_RATE });
     outCtx = new AudioContext({ sampleRate: 24000 });
     await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
@@ -242,7 +269,10 @@ async function start() {
     ws.send(JSON.stringify({ type: "start", sample_rate: UPLINK_RATE }));
     setState("在听，请说", true);
   } catch (err) {
-    const why = err && err.name === "NotAllowedError" ? "浏览器没有授权麦克风" : err;
+    let why = err;
+    if (err && err.name === "NotAllowedError") why = "浏览器没有授权麦克风";
+    else if (err && err.name === "NotFoundError") why = micId ? "选中的麦克风不可用，请重新选择" : "找不到麦克风";
+    else if (err && err.name === "OverconstrainedError") why = "选中的麦克风不可用，请重新选择";
     cleanup();
     setState("启动失败", false);
     logLine("sys", "启动失败：" + why);
@@ -267,6 +297,10 @@ function stop() {
 
 $("start").onclick = start;
 $("stop").onclick = stop;
+if (navigator.mediaDevices) {
+  refreshMics().catch(() => {});
+  navigator.mediaDevices.addEventListener("devicechange", () => refreshMics().catch(() => {}));
+}
 </script>
 </body>
 </html>

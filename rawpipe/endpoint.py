@@ -72,14 +72,33 @@ class Endpointer:
         if is_speech:
             self.silence_run = 0
             if idx - self.start_idx >= self._frames(self.max_utterance_sec):
-                self.in_speech = False
+                self._close()
                 events.append(("speech_end", idx + 1))
         else:
             self.silence_run += 1
             if self.silence_run >= self._frames(self.min_silence_sec):
-                self.in_speech = False
+                self._close()
                 events.append(("speech_end", idx - self.silence_run + 1))
         return events
+
+    def _close(self) -> None:
+        """一句话结束了。开口计数也要清掉：之后又有声是新的一句话，要重新做开口防抖。
+
+        不清的话，判说完之后 2 帧内又开口，会沿用上一句的起点直接判开口
+        （起点还是旧帧号，session._listen 在缓存里已经找不到它）。
+        """
+        self.in_speech = False
+        self.speech_run = 0
+        self.gap_run = 0
+
+    @property
+    def silence_sec(self) -> float:
+        """当前这句话里，已经连续无声了多久（没在说话时为 0）。"""
+        return self.silence_run * FRAME_SEC if self.in_speech else 0.0
+
+    def close(self) -> None:
+        """在外面判定说完时调用（语义端点模型，见 eot.py）：结束当前这句话。"""
+        self._close()
 
     @property
     def speech_sec(self) -> float:

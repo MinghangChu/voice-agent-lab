@@ -25,3 +25,8 @@ def test_clean_for_tts_rewrites_percent():
 def test_clean_for_tts_keeps_normal_text():
     s = "今天是 2026 年 12 月 3 日，一共 135 元。"
     assert clean_for_tts(s) == s
+
+
+def test_clean_for_tts_en_keeps_apostrophes_and_reads_percent():
+    assert clean_for_tts("I don't think it's 20% higher.", lang="en") == "I don't think it's 20 percent higher."
+    assert clean_for_tts('He said "yes" (twice).', lang="en") == "He said yes twice."

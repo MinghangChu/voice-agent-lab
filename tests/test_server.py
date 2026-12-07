@@ -44,6 +44,7 @@ def fake_services():
 def open_server(services, tmp_path):
     stt, llm, tts, vad = services
     return server.start("127.0.0.1", 0, stt, llm, tts, vad, out=tmp_path,
+                        min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
                         guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
 
 

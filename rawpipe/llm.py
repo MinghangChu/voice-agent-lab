@@ -32,6 +32,27 @@ LONG_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT.replace(
 )
 
 
+EN_DEFAULT_SYSTEM_PROMPT = (
+    "You are a voice assistant in a live spoken conversation with the user. "
+    "Everything you say is converted directly to speech. "
+    "Answer in conversational English, in at most two sentences and about 40 words in total. "
+    "Never use numbering, lists, quotation marks, brackets, Markdown, or emojis, "
+    "because the speech synthesizer cannot read them. "
+    "If you need to list a few points, say them in words, for example first this, second that."
+)
+EN_LONG_SYSTEM_PROMPT = EN_DEFAULT_SYSTEM_PROMPT.replace(
+    "in at most two sentences and about 40 words in total.",
+    "in 100 to 150 words, in three or four points, each explained fully.",
+)
+
+
+def system_prompt(lang: str = "zh", long_replies: bool = False) -> str:
+    """按语言取系统提示词。"""
+    if lang == "en":
+        return EN_LONG_SYSTEM_PROMPT if long_replies else EN_DEFAULT_SYSTEM_PROMPT
+    return LONG_SYSTEM_PROMPT if long_replies else DEFAULT_SYSTEM_PROMPT
+
+
 class LLM(Protocol):
     async def stream(self, user_text: str, should_stop=None, remember: bool = True) -> AsyncIterator[str]: ...
 

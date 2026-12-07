@@ -29,16 +29,20 @@ HF = "https://hf-mirror.com"
 MS = "https://www.modelscope.cn"
 
 ASR_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
+ASR_EN_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"   # 英语流式识别（--lang en）
 TTS_REPO = "csukuangfj/kokoro-multi-lang-v1_0"
 LLM_REPO = "Qwen/Qwen3-4B-Instruct-2507"
 VAD_REPO = "onnx-community/silero-vad"
 TORCH_TTS_REPO = "hexgrad/Kokoro-82M"       # 官方 torch 版 kokoro（GPU）
 TORCH_TTS_VOICES = ("zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
                     "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang")
+TORCH_TTS_EN_VOICES = ("af_heart", "am_adam", "bf_emma")     # 美式女声 / 美式男声 / 英式女声
 
 # 名称 -> (存放子目录, [(远端路径, 下载地址)])
 GROUPS = {
     "asr": ("asr-zipformer-zh-int8", lambda p: f"{HF}/{ASR_REPO}/resolve/main/{p}"),
+    "asr-en": ("asr-zipformer-en-int8", lambda p: f"{HF}/{ASR_EN_REPO}/resolve/main/{p}"),
+    "tts-en-voices": ("tts-kokoro-82m-torch", lambda p: f"{HF}/{TORCH_TTS_REPO}/resolve/main/{quote(p)}"),
     "tts": ("tts-kokoro-multi-lang-v1_0", lambda p: f"{HF}/{TTS_REPO}/resolve/main/{quote(p)}"),
     "llm": ("llm-qwen3-4b-instruct-2507", lambda p: f"{MS}/models/{LLM_REPO}/resolve/master/{p}"),
     "vad": ("vad-silero", lambda p: f"{HF}/{VAD_REPO}/resolve/main/onnx/{p}"),   # W2：2.2MB
@@ -128,6 +132,14 @@ def list_files(name: str) -> list[tuple[str, int]]:
         wanted = {"config.json", "kokoro-v1_0.pth"}
         wanted |= {f"voices/{v}.pt" for v in TORCH_TTS_VOICES}
         listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in wanted]
+    elif name == "tts-en-voices":
+        # 和 tts-torch 放在同一个目录，只多下几个英语音色
+        listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in {f"voices/{v}.pt" for v in TORCH_TTS_EN_VOICES}]
+    elif name == "asr-en":
+        # 只要 int8 的流式模型和词表。left-64 / left-128 是两种 lookahead，本机实测准确率相当
+        # （同一测试集词错误率 20.2% 对 19.8%），取延迟更短的 left-64
+        listing = [(p, s) for p, s in hf_files(ASR_EN_REPO)
+                   if p == "tokens.txt" or p.endswith("left-64.int8.onnx")]
     else:
         listing = hf_files(ASR_REPO if name == "asr" else TTS_REPO)
     # 只下模型需要的文件

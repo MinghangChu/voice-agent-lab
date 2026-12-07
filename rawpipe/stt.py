@@ -63,16 +63,27 @@ class SherpaSTT:
     不补的话句尾会丢字（本机实测字错误率 18.2% → 10.3%）。
     """
 
-    def __init__(self, model_dir: str | Path, num_threads: int = 2, tail_sec: float = 0.5):
+    def __init__(self, model_dir: str | Path, num_threads: int = 2, tail_sec: float | None = None,
+                 lang: str = "zh"):
+        if tail_sec is None:
+            # 英语模型要看约 0.6 秒的「后面的音频」才肯出当前这个字，0.5 秒不够：
+            # Full-Duplex-Bench 的英语句子上实测句尾会被截掉（hobby -> hobb、Thursday -> thur）
+            tail_sec = 0.5 if lang == "zh" else 1.0
         self.tail_sec = tail_sec
         import sherpa_onnx  # 延迟导入：用假实现时不需要装它
 
         d = Path(model_dir)
+        if lang == "en":
+            # 英语模型的文件名带 epoch 和 lookahead（left-64），和中文模型不一样
+            p = "epoch-99-avg-1-chunk-16-left-64.int8.onnx"
+            files = {"encoder": f"encoder-{p}", "decoder": f"decoder-{p}", "joiner": f"joiner-{p}"}
+        else:
+            files = {"encoder": "encoder.int8.onnx", "decoder": "decoder.onnx", "joiner": "joiner.int8.onnx"}
         self._rec = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=str(d / "tokens.txt"),
-            encoder=str(d / "encoder.int8.onnx"),
-            decoder=str(d / "decoder.onnx"),
-            joiner=str(d / "joiner.int8.onnx"),
+            encoder=str(d / files["encoder"]),
+            decoder=str(d / files["decoder"]),
+            joiner=str(d / files["joiner"]),
             num_threads=num_threads,
             provider="cpu",
             decoding_method="greedy_search",

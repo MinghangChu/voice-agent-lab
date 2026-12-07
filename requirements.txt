@@ -22,7 +22,14 @@ jieba==0.42.1
 ordered-set==4.1.0
 pypinyin==0.55.0
 numpy==2.2.6
+# 语义端点模型（W11，--eot-model voxturn）：官方推理代码用 peft 加载 LoRA。
+# 只在开了 --eot-model 时导入；不给 --eot-model 的命令不依赖它。
+peft==0.21.3
 # 浏览器实时对话（python -m rawpipe serve）：一个 WebSocket 服务端，同时把网页发出去。
 # 只在 serve 时用到；其它命令不导入它
 websockets==16.1.1
 pytest==9.2.0
+# 英语模式（--lang en）：misaki 的英语 G2P 要用 spaCy 的英语模型 en-core-web-sm==3.8.0。
+# 它不在 PyPI 和阿里云镜像上，不能写进上面的清单，要手动装一次（2026-12-07 已装进 .venv）：
+#   pip install --no-deps https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+# 本机从 GitHub 下载只有约 15KB/s，12.8MB 要十几分钟。不装的话英语合成会在第一次运行时卡住。

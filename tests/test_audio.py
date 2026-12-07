@@ -1,6 +1,8 @@
+import struct
 import wave
 
 import numpy as np
+import pytest
 
 from rawpipe.audio import (FRAME_BYTES, SAMPLE_RATE, WaveWriter, iter_frames, read_wav_16k_mono,
                            resample)
@@ -51,3 +53,35 @@ def test_wave_writer_round_trip(tmp_path):
     w.close()
     assert w.seconds == 10 * FRAME_BYTES / 2 / SAMPLE_RATE
     assert len(read_wav_16k_mono(tmp_path / "o.wav")) == FRAME_BYTES * 10
+
+
+def write_wav_float32(path, samples: np.ndarray, rate: int) -> None:
+    """标准库的 wave 写不了浮点 WAV，手工拼一个 RIFF 文件（格式码 3）。"""
+    data = samples.astype("<f4").tobytes()
+    fmt = struct.pack("<HHIIHH", 3, 1, rate, rate * 4, 4, 32)
+    with open(path, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 4 + (8 + len(fmt)) + (8 + len(data))) + b"WAVE")
+        f.write(b"fmt " + struct.pack("<I", len(fmt)) + fmt)
+        f.write(b"data" + struct.pack("<I", len(data)) + data)
+
+
+def test_read_wav_accepts_float32(tmp_path):
+    # 评测集的音频常是 32bit 浮点、采样率也不是 16k：要能读，并且和同一段 16bit 整数读出来一致
+    t = np.arange(24000) / 24000
+    write_wav_float32(tmp_path / "f.wav", 0.5 * np.sin(2 * np.pi * 440 * t), 24000)
+    write_wav(tmp_path / "i.wav", np.round(16383 * np.sin(2 * np.pi * 440 * t)), 24000)
+    a = np.frombuffer(read_wav_16k_mono(tmp_path / "f.wav"), np.int16)[500:-500]
+    b = np.frombuffer(read_wav_16k_mono(tmp_path / "i.wav"), np.int16)[500:-500]
+    assert len(a) == 16000 - 1000
+    assert np.abs(a.astype(int) - b.astype(int)).max() <= 1
+
+
+def test_read_wav_rejects_other_widths(tmp_path):
+    w = wave.open(str(tmp_path / "x.wav"), "wb")
+    w.setnchannels(1)
+    w.setsampwidth(4)
+    w.setframerate(16000)
+    w.writeframes(np.zeros(160, np.int32).tobytes())
+    w.close()
+    with pytest.raises(ValueError, match="32bit 整数"):
+        read_wav_16k_mono(tmp_path / "x.wav")

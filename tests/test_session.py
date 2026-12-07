@@ -112,15 +112,16 @@ class Src:
         return self._gen
 
 
-def go(source, segments, stt, llm, tts, sink, hook, guard=None):
-    """跑完一个会话，返回每一轮的日志（dict）。5 秒内没结束就当挂死。"""
+def go(source, segments, stt, llm, tts, sink, hook, guard=None, **session_kw):
+    """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。"""
     if not hasattr(source, "frames"):
         source = Src(source)
 
     async def main():
+        kw = dict(min_silence_sec=0.6, guard=guard)
+        kw.update(session_kw)
         records = await asyncio.wait_for(
-            run_session(source, stt, llm, tts, sink, FakeVAD(segments), on_event=hook, guard=guard,
-                        min_silence_sec=0.6), 5)
+            run_session(source, stt, llm, tts, sink, FakeVAD(segments), on_event=hook, **kw), 10)
         return [r.to_dict() for r in records]
 
     return asyncio.run(main())
@@ -533,3 +534,121 @@ def test_utterance_start_walks_back_over_loud_frames():
     # 中间安静了 3 帧以上，才算断开
     pre = amps(20, [3000, 3000, 3000, 0, 0, 0, 3000])
     assert _utterance_start(pre, at=6, level_db=-35) == 6
+
+
+# ---------------------------------------------------------------- 句尾实体保护
+
+def entity_frames():
+    """0.96s 说话 → 2.2s 停顿 → 0.5s 说话 → 3s 静音。"""
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.2)):
+            yield frame(0)
+        for _ in range(nf(0.5)):
+            yield frame(3000)
+        for _ in range(nf(3.0)):
+            yield frame(0)
+    return frames()
+
+
+def test_entity_tail_holds_through_a_two_second_pause():
+    """句尾是数字：2 秒静音不切，等过 2.2 秒停顿，整句只算一轮。"""
+    start2 = (nf(0.96) + nf(2.2)) * SEC
+    stt = FakeSTT(text="13800138000", cost_per_frame=0)
+    llm = FakeLLM(reply=REPLY, first_token_delay=0.05, token_interval=0.005)
+    records = go(entity_frames(), [(0.0, 0.96), (start2, start2 + 0.5)],
+                 stt, llm, TaggedTTS(), GateSink(), Hook(),
+                 min_silence_sec=2.0, entity_hold=True, entity_silence_sec=3.0)
+    assert len(records) == 1
+    assert records[0]["asr_text"] == "13800138000"
+    assert "entity_hold" in records[0]["events_ms"]
+
+
+def test_entity_hold_off_cuts_at_the_normal_threshold():
+    """关掉实体保护：同样 2 秒阈值，2.2 秒停顿处就切了，变成两轮。"""
+    start2 = (nf(0.96) + nf(2.2)) * SEC
+    stt = FakeSTT(text="13800138000", cost_per_frame=0)
+    llm = FakeLLM(reply=REPLY, first_token_delay=0.05, token_interval=0.005)
+    records = go(entity_frames(), [(0.0, 0.96), (start2, start2 + 0.5)],
+                 stt, llm, TaggedTTS(), GateSink(), Hook(),
+                 min_silence_sec=2.0, entity_hold=False, entity_silence_sec=3.0)
+    assert len(records) == 2
+    assert all(r["asr_text"] == "13800138000" for r in records)
+
+
+# ---------------------------------------------------------------- 语义端点模型（eot.py 的接入）
+
+class FakeEOT:
+    """按固定概率回答「说完了」。记录每次判断时拿到的音频长度和语言。"""
+
+    def __init__(self, prob: float):
+        self.prob = prob
+        self.calls: list[tuple[int, str]] = []
+
+    def prob_end_of_turn(self, pcm: bytes, lang: str) -> float:
+        self.calls.append((len(pcm), lang))
+        return self.prob
+
+
+from rawpipe.eot import EOTPolicy  # noqa: E402
+
+
+def eot_frames(pause_sec: float, hook=None):
+    """第一句 0.5 秒，停顿 pause_sec 秒（等第一轮回复播完），第二句 0.5 秒，最后 2 秒静音。"""
+    async def frames():
+        for _ in range(nf(0.5)):
+            yield frame(3000)
+        for _ in range(nf(pause_sec)):
+            yield frame(0)
+        if hook is not None:
+            await hook.wait("play_done", 1)
+        for _ in range(nf(0.5)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+    return frames()
+
+
+def test_eot_model_cuts_at_a_short_pause():
+    """1 秒停顿短于 min_silence 2 秒，但模型说是句末：第一轮在停顿里就结束，后面的语音是第二轮。"""
+    hook = Hook()
+    eot = FakeEOT(0.9)
+    start2 = 0.5 + 1.0
+    stt, llm, tts = services([TEXT1, TEXT2])
+    records = go(eot_frames(1.0, hook), [(0.0, 0.5), (start2, start2 + 0.5)],
+                 stt, llm, tts, GateSink(), hook, min_silence_sec=2.0,
+                 eot=eot, eot_policy=EOTPolicy(pause_sec=0.2, recheck_sec=0.25, threshold=0.5))
+    assert [r["asr_text"] for r in records] == [TEXT1, TEXT2]
+    assert all("eot_check" in r["events_ms"] for r in records)
+    assert all(r["counts"]["eot_check"] >= 1 for r in records)
+    assert all("barge_in" not in r["events_ms"] for r in records)
+    assert eot.calls and eot.calls[0][0] > 0 and eot.calls[0][1] == "zh"
+
+
+def test_eot_model_low_probability_waits_and_merges():
+    """同样的 1 秒停顿，模型一直说没说完：两段语音并成一轮，不会提前切。"""
+    eot = FakeEOT(0.1)
+    start2 = 0.5 + 1.0
+    stt, llm, tts = services([TEXT1])
+    records = go(eot_frames(1.0), [(0.0, 0.5), (start2, start2 + 0.5)],
+                 stt, llm, tts, GateSink(), Hook(), min_silence_sec=2.0,
+                 eot=eot, eot_policy=EOTPolicy(pause_sec=0.2, recheck_sec=0.25, threshold=0.5))
+    assert len(records) == 1
+    assert records[0]["asr_text"] == TEXT1
+    assert records[0]["counts"]["eot_check"] >= 3          # 停顿里反复问过
+    assert len(records[0]["eot_checks"]) == records[0]["counts"]["eot_check"]
+
+
+def test_eot_model_is_not_asked_before_pause_sec():
+    """0.1 秒的短停顿还没到 --eot-pause（0.2 秒），不打扰模型。"""
+    eot = FakeEOT(0.9)
+    start2 = 0.5 + 0.1
+    stt, llm, tts = services([TEXT1])
+    records = go(eot_frames(0.1), [(0.0, 0.5), (start2, start2 + 0.5)],
+                 stt, llm, tts, GateSink(), Hook(), min_silence_sec=2.0,
+                 eot=eot, eot_policy=EOTPolicy(pause_sec=0.2, recheck_sec=0.25, threshold=0.5))
+    assert len(records) == 1
+    assert len(eot.calls) == 1                              # 只有最后那段 2 秒静音里问过；0.1 秒的停顿没触发
+    assert records[0]["eot_checks"][0]["silence_sec"] >= 0.2
+    assert records[0]["counts"]["eot_check"] == 1

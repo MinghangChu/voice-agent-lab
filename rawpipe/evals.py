@@ -283,9 +283,11 @@ def sweep_endpoint(pcm: bytes, model_path: Path, ds: dict, silences=(0.3, 0.5, 0
     return rows
 
 
-async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_silence: float = 0.7,
+async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_silence: float = 2.0,
                         min_speech: float = 0.12, echo_db: float | None = -30.0, guard=None,
-                        split_kwargs: dict | None = None, gap: float = 2.0) -> dict:
+                        entity_hold: bool = True, entity_silence_sec: float = 3.0,
+                        split_kwargs: dict | None = None, gap: float = 2.0,
+                        eot=None, eot_policy=None, lang: str = "zh") -> dict:
     """用真模型跑完 30 句：识别、回复、回声模拟都在，最后按 oracle 打分。
 
     用户不是一口气把 30 句说完的：每一句的回复播完（或者没出声就结束）之后，隔 gap 秒再说下一句。
@@ -327,6 +329,8 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
 
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
+                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
+                                eot=eot, eot_policy=eot_policy, lang=lang,
                                 on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
@@ -377,8 +381,10 @@ def load_bargein_set(set_dir: Path) -> list[dict]:
 
 
 async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: Path, *,
-                           echo_db: float | None = -30.0, guard=None, min_silence: float = 0.7,
-                           min_speech: float = 0.12, split_kwargs: dict | None = None) -> dict:
+                           echo_db: float | None = -30.0, guard=None, min_silence: float = 2.0,
+                           min_speech: float = 0.12, entity_hold: bool = True,
+                           entity_silence_sec: float = 3.0,
+                           split_kwargs: dict | None = None) -> dict:
     """跑一例：用户提问 → 助手回答播出 offset 秒 → 用户插话。
 
     成功要同时满足四条：停得快（≤500ms）、停得干净（新回复播出的帧数等于产出的帧数）、
@@ -406,6 +412,7 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
 
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
+                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
                                 on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
@@ -468,7 +475,8 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
 # ---------------------------------------------------------------- 回声对照组
 
 async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *, echo_db: float | None,
-                           guard=None, min_silence: float = 0.7, min_speech: float = 0.12,
+                           guard=None, min_silence: float = 2.0, min_speech: float = 0.12,
+                           entity_hold: bool = True, entity_silence_sec: float = 3.0,
                            split_kwargs: dict | None = None) -> dict:
     """只放回声、用户不插话。出现 barge_in 就是一次自打断。"""
     out.mkdir(parents=True, exist_ok=True)
@@ -485,6 +493,7 @@ async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *
 
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
+                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
                                 on_event=on_event)
     return {
         "echo_db": echo_db,

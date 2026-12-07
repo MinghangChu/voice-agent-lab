@@ -81,3 +81,28 @@ def test_brief_dip_does_not_break_the_speech_run():
 
 def test_segments_from_flags():
     assert segments_from_flags([False, True, True, False, False, True], frame_sec=0.5) == [(0.5, 1.5), (2.5, 3.0)]
+
+
+def test_speech_resuming_right_after_endpoint_is_a_new_utterance():
+    """判说完之后马上又开口：是新的一句话，要重新做开口防抖，起点记在新的位置。
+
+    2026-12-07 跑 Full-Duplex-Bench 时暴露的问题：说完后没有清掉「连续有声帧数」，
+    紧接着的一帧有声会沿用上一句的起点（at=0）直接判开口。起点太旧，session._listen
+    在缓存里找不到它，整个会话以 StopIteration 崩掉。
+    """
+    for gap in (0, 1, 2):                    # 端点之后隔 0~2 帧又开口（不超过 max_gap，不会被当作断开）
+        ep = Endpointer(min_speech_sec=0.12, min_silence_sec=0.3)
+        frames = [True] * 30 + [False] * (9 + gap) + [True] * 4
+        events = []
+        for f in frames:
+            events += ep.feed(f)
+        assert events == [("speech_start", 0), ("speech_end", 30), ("speech_start", 39 + gap)], f"gap={gap}"
+
+
+def test_forced_end_also_resets_the_speech_run():
+    ep = Endpointer(min_speech_sec=0.12, min_silence_sec=0.3, max_utterance_sec=0.5)   # 0.5s = 16 帧
+    events = []
+    for f in [True] * 16 + [False, True] * 3:
+        events += ep.feed(f)
+    # 第 16 帧强制判说完；之后那一下有声只有隔帧出现，攒不够 0.12s，不该再判开口
+    assert [e[0] for e in events] == ["speech_start", "speech_end"]

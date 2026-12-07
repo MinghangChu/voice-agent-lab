@@ -54,19 +54,57 @@ def resample(x: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
     return np.convolve(upsampled, h, mode="same")[::down]
 
 
+def _read_wav(path: str | Path) -> tuple[int, int, int, int, bytes]:
+    """读 WAV（RIFF）文件，返回 (格式码, 采样率, 声道数, 每个采样的字节数, 采样数据)。
+
+    格式码 1 = 整数 PCM，3 = IEEE 浮点。不用标准库的 wave：它遇到浮点格式直接报
+    unknown format: 3，而评测集的音频大多是 32bit 浮点。
+    """
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if len(head) < 12 or head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
+            raise ValueError(f"{path}: 不是 WAV 文件")
+        fmt = data = None
+        while True:
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            cid, size = h[:4], int.from_bytes(h[4:], "little")
+            body = f.read(size)                         # 块的长度不可信时（RF64），读到文件末尾为止
+            if len(body) < size:
+                break
+            f.seek(size & 1, 1)                         # 块的长度是奇数时后面补一个字节
+            if cid == b"fmt ":
+                fmt = body
+            elif cid == b"data":
+                data = body
+    if fmt is None or len(fmt) < 16 or data is None:
+        raise ValueError(f"{path}: WAV 文件里没有 fmt 块或 data 块")
+    tag = int.from_bytes(fmt[:2], "little")
+    if tag == 0xFFFE and len(fmt) >= 26:                # WAVE_FORMAT_EXTENSIBLE：真正的格式码在 SubFormat 里
+        tag = int.from_bytes(fmt[24:26], "little")
+    rate = int.from_bytes(fmt[4:8], "little")
+    channels = int.from_bytes(fmt[2:4], "little")
+    width = int.from_bytes(fmt[14:16], "little") // 8
+    return tag, rate, channels, width, data
+
+
 def read_wav_16k_mono(path: str | Path) -> bytes:
-    """读任意 WAV，转成 16k 单声道 16bit PCM。"""
-    with wave.open(str(path)) as w:
-        rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
-        raw = w.readframes(w.getnframes())
-    if width != 2:
-        raise ValueError(f"{path}: 只支持 16bit，实际 {width * 8}bit")
-    x = np.frombuffer(raw, np.int16)
+    """读任意 WAV，转成 16k 单声道 16bit PCM。支持 16bit 整数和 32bit 浮点两种采样。"""
+    tag, rate, channels, width, raw = _read_wav(path)
+    if tag == 1 and width == 2:
+        x = np.frombuffer(raw, np.int16).copy()
+    elif tag == 3 and width == 4:
+        # 浮点范围是 [-1, 1)。多数评测集的音频是这种格式
+        x = (np.clip(np.frombuffer(raw, "<f4"), -1.0, 1.0) * 32767).round().astype(np.int16)
+    else:
+        kind = "浮点" if tag == 3 else "整数"
+        raise ValueError(f"{path}: 只支持 16bit 整数或 32bit 浮点，实际是 {width * 8}bit {kind}")
     if channels > 1:
         x = x.reshape(-1, channels).mean(axis=1).round().astype(np.int16)
     if rate != SAMPLE_RATE:
         x = np.round(resample(x, rate, SAMPLE_RATE)).astype(np.int16)
-    return x.tobytes()
+    return x.astype(np.int16, copy=False).tobytes()
 
 
 class WaveWriter:

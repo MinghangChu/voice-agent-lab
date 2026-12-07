@@ -37,6 +37,8 @@ from typing import Callable
 
 from .audio import FRAME_SEC, PLAY_FRAME_SEC
 from .endpoint import Endpointer
+from .entity import looks_like_entity_tail
+from .eot import WINDOW_BYTES, EOTModel, EOTPolicy
 from .pipeline import Item, _sentences
 from .sentence import SentenceSplitter
 from .sinks import AudioSink
@@ -155,11 +157,17 @@ def _utterance_start(preroll, at: int, level_db: float, max_quiet: int = 2) -> i
 
 
 async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
-                  preroll_sec: float, min_speech_sec: float) -> None:
+                  preroll_sec: float, min_speech_sec: float, min_silence_sec: float,
+                  entity_hold: bool, entity_silence_sec: float,
+                  eot: EOTModel | None = None, eot_policy: EOTPolicy | None = None,
+                  lang: str = "zh") -> None:
     """VAD + 端点检测 + STT。整个会话一直在跑，不经过打断标志位。
 
     没开口时只跑 VAD，不喂 ASR（播放期间麦克风收到的回声不会进识别）。
     判开口时 STT 重置，先把「开口前缓存」里属于这句话的那几帧喂进去，再喂后面的。
+
+    eot 不为 None 时（语义端点模型，见 eot.py），静音达到 eot_policy.pause_sec 后每 recheck_sec 问一次模型：
+    概率达到阈值立刻判说完；一直没达到，到 min_silence 照样判说完（兜底，和不开模型时一样）。
     """
     preroll: deque[tuple[int, float, bytes]] = deque(maxlen=_frames(preroll_sec))
     base_threshold = getattr(vad, "threshold", None)
@@ -169,6 +177,22 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
     trace: TurnTrace | None = None
     last_partial = ""
     last_speech_t = 0.0
+    entity_active = False       # 当前这段静音是否因为句尾像实体而放宽过
+    entity_marked = False       # 这一轮是否已经记过 entity_hold
+    policy = eot_policy or EOTPolicy()
+    utt = bytearray()           # 当前这句话的音频（开口以来，含句中静音），语义端点模型的输入
+    check_at = policy.pause_sec  # 静音累计到这么久时问下一次模型（按静音时长计，不按墙钟时间）
+
+    async def finish_utterance() -> None:
+        """判说完：收尾 STT，通知状态机。"""
+        nonlocal in_speech
+        in_speech = False
+        trace.events["speech_stop"] = last_speech_t     # 最后一帧语音被采到的时刻
+        trace.counts["speech_stop"] = 1
+        trace.mark("endpoint")
+        vad.reset()
+        final = await stt.finish()
+        ctx.events.put_nowait(Event("utterance_end", data={"text": final}))
 
     while True:
         item = await ctx.up.get()
@@ -186,6 +210,19 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
         preroll.append((idx, item.t, item.data))
         idx += 1
 
+        # 句尾像数字、邮箱、地址这类没说完的实体时，把这段静音的阈值放宽到更长的上限。
+        # 只在静音期间生效；重新出现语音就恢复。partial 比语音晚一两个解码块到，2 秒阈值有足够余量。
+        if is_speech:
+            entity_active = entity_marked = False
+            check_at = policy.pause_sec
+        elif entity_hold and looks_like_entity_tail(last_partial):
+            entity_active = True
+            if trace is not None and not entity_marked:
+                trace.mark("entity_hold")
+                trace.text["entity_hold_partial"] = last_partial[-40:]
+                entity_marked = True
+        ep.min_silence_sec = entity_silence_sec if entity_active else min_silence_sec
+
         fed_now = False
         for name, at in ep.feed(is_speech):
             if name == "speech_start":
@@ -199,23 +236,36 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
                 in_speech, last_partial = True, ""
                 # 从 at 往前找这句话真正的开头（见 _utterance_start），从那里开始喂
                 first = _utterance_start(preroll, at, level)
+                utt.clear()
                 for i, t, f in preroll:
                     if i >= first:
                         await stt.feed(f)
                         trace.wait("up", t)
+                        utt.extend(f)
                     if i == idx - 1:
                         fed_now = True
                 ctx.events.put_nowait(Event("speech_start", t=onset, data={"trace": trace}))
             else:
-                in_speech = False
-                trace.events["speech_stop"] = last_speech_t     # 最后一帧语音被采到的时刻
-                trace.counts["speech_stop"] = 1
-                trace.mark("endpoint")
-                vad.reset()
-                final = await stt.finish()
-                ctx.events.put_nowait(Event("utterance_end", data={"text": final}))
+                await finish_utterance()
+
+        # 语义端点模型：静音达到 pause_sec 后问「说完了吗」，没达到阈值就隔 recheck_sec 再问。
+        # 模型在线程里跑，等它的这几毫秒里新来的帧留在队列里，不会丢；这期间 ep 的状态也不会变。
+        if eot is not None and ep.in_speech and not is_speech and ep.silence_sec >= check_at:
+            t0 = now()
+            prob = await asyncio.to_thread(eot.prob_end_of_turn, bytes(utt), lang)
+            check_at = ep.silence_sec + policy.recheck_sec
+            trace.mark("eot_check")               # 每问一次记一个
+            trace.text.setdefault("eot_checks", []).append(
+                {"silence_sec": round(ep.silence_sec, 2), "prob": round(prob, 3),
+                 "ms": round((now() - t0) * 1000, 1)})
+            if prob >= policy.threshold:
+                ep.close()
+                await finish_utterance()
 
         if in_speech and not fed_now:
+            utt.extend(item.data)                # 含句中的静音帧：停顿本身也是模型的依据
+            if len(utt) > WINDOW_BYTES:
+                del utt[:len(utt) - WINDOW_BYTES]
             text = await stt.feed(item.data)
             trace.wait("up", item.t)
             if is_speech:
@@ -230,11 +280,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
 
     # 采集结束了。用户还在说的话，按判说完处理
     if in_speech:
-        trace.events["speech_stop"] = last_speech_t
-        trace.counts["speech_stop"] = 1
-        trace.mark("endpoint")
-        final = await stt.finish()
-        ctx.events.put_nowait(Event("utterance_end", data={"text": final}))
+        await finish_utterance()
     ctx.events.put_nowait(Event("capture_eof"))
 
 
@@ -367,10 +413,16 @@ async def _interrupt(ctx: _Ctx, llm, tts) -> None:
 
 async def run_session(source: AudioSource, stt, llm, tts, sink: AudioSink, vad: VAD, *,
                       split_kwargs: dict | None = None, min_speech_sec: float = 0.12,
-                      min_silence_sec: float = 0.7, max_utterance_sec: float = 30.0,
+                      min_silence_sec: float = 2.0, max_utterance_sec: float = 30.0,
                       guard: BargeGuard | None = None, preroll_sec: float = 1.0,
+                      entity_hold: bool = True, entity_silence_sec: float = 3.0,
+                      eot: EOTModel | None = None, eot_policy: EOTPolicy | None = None,
+                      lang: str = "zh",
                       on_event: Callable[[str, TurnTrace | None], None] | None = None) -> list[TurnTrace]:
     """跑完一段连续的音频：里面有几句话就回复几次，播放中用户开口就打断。
+
+    eot 是可选的语义端点模型（见 eot.py）：给了的话，静音 eot_policy.pause_sec 后由模型判断是否说完，
+    min_silence_sec 退为兜底的上限。
 
     返回每一轮的时间线。被打断的那一轮单独算一条记录，interrupted 为 True；
     插话之后的新回复是下一条记录。任何 worker 出错都会抛出来，不会假装成功。
@@ -424,7 +476,9 @@ async def run_session(source: AudioSource, stt, llm, tts, sink: AudioSink, vad: 
         return task
 
     feeder = spawn(_feed(source, ctx))
-    listener = spawn(_listen(ctx, vad, ep, stt, guard, preroll_sec, min_speech_sec))
+    listener = spawn(_listen(ctx, vad, ep, stt, guard, preroll_sec, min_speech_sec,
+                             min_silence_sec, entity_hold, entity_silence_sec,
+                             eot=eot, eot_policy=eot_policy, lang=lang))
 
     try:
         while True:

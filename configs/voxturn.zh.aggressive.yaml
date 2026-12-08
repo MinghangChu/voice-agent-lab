@@ -1,0 +1,25 @@
+# 简单集/短停顿用的激进配置：更快，代价是误切更多。
+# 和默认配置的差别：阈值 0.8→0.6、recheck 0.25→0.2、兜底 2.0→1.5。
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 1.5
+  entity_silence: 3.0
+  entity_hold: true
+
+eot:
+  model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.2
+  threshold: 0.6
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf

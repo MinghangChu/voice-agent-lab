@@ -200,6 +200,15 @@ python -m rawpipe session data/endpoint/e01.wav --eot-model voxturn
 python -m rawpipe eval-endpoint --eot-model voxturn   # 和不开模型的结果对比
 ```
 
+这些参数也可以写在 YAML 里，入口用 `--config` 或 `RAWPIPE_CONFIG` 读，命令行显式参数优先：
+
+```bash
+python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint
+python -m rawpipe eval-endpoint --config configs/voxturn.zh.yaml   # 也可以放在子命令后
+```
+
+示例配置在 `configs/`，字段对照见 `configs/README.md`。保守/激进/固定静音对照组都已经准备好。
+
 - 权重和代码是 **CC BY-NC 4.0，仅限非商业使用**（训练数据里有三个非商业数据集）；骨干 Qwen3-ASR-0.6B 是 Apache-2.0。
 - 显存：与 Qwen3-4B（8.06GB）、torch 版 TTS（约 0.6GB）同机时约多占 1.55GB，2080 Ti 的 11GB 比较紧张。
 - 离线评估、阈值选择和已知问题见 [docs/W11-语义端点接入.md](docs/W11-语义端点接入.md)。

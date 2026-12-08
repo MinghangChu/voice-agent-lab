@@ -93,10 +93,26 @@ class VoxTurnEOT(EOTModel):
         return float(out["eot"]["yes"])
 
 
-def build_eot(model: str | None, models_root: Path, device: str = "cuda") -> EOTModel | None:
-    """按命令行的 --eot-model 建模型。None 或 "none" 表示不用，返回 None。"""
+def build_eot(
+    model: str | None,
+    models_root: Path,
+    device: str = "cuda",
+    *,
+    fast: bool = True,
+    model_dir: str = "voxturn",
+    backbone_dir: str = "qwen3-asr-0.6b-hf",
+) -> EOTModel | None:
+    """按 --eot-model / 配置建模型。None 或 "none" 表示不用，返回 None。
+
+    model_dir / backbone_dir 可以是相对 models_root 的目录，也可以是绝对路径。
+    """
     if not model or model == "none":
         return None
     if model != "voxturn":
         raise ValueError(f"未知的端点模型 {model}")
-    return VoxTurnEOT(models_root / "voxturn", models_root / "qwen3-asr-0.6b-hf", device=device)
+    return VoxTurnEOT(
+        models_root / model_dir,
+        models_root / backbone_dir,
+        device=device,
+        fast=fast,
+    )

@@ -1,0 +1,25 @@
+# VoxTurn 英文默认配置。
+# 用法：python -m rawpipe --config configs/voxturn.en.yaml eval-endpoint
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: en
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.0
+  entity_silence: 3.0
+  entity_hold: true
+
+eot:
+  model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.25
+  threshold: 0.8
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf

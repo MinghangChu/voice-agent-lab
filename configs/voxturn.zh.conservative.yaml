@@ -1,0 +1,25 @@
+# 严苛集/长停顿用的保守配置：少误切，代价是句末更慢。
+# 和默认配置的差别：阈值 0.8→0.9、recheck 0.25→0.5、pause 0.2→0.3、兜底 2.0→2.5。
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.5
+  entity_silence: 3.5
+  entity_hold: true
+
+eot:
+  model: voxturn
+  pause_sec: 0.3
+  recheck_sec: 0.5
+  threshold: 0.9
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf

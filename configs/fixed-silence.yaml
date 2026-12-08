@@ -1,0 +1,18 @@
+# 不用端点模型，只按固定静音判说完（对照组）。
+# 用法：python -m rawpipe --config configs/fixed-silence.yaml eval-endpoint
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.0
+  entity_silence: 3.0
+  entity_hold: true
+
+eot:
+  model: none

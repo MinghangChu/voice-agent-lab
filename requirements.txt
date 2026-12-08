@@ -25,6 +25,9 @@ numpy==2.2.6
 # 语义端点模型（W11，--eot-model voxturn）：官方推理代码用 peft 加载 LoRA。
 # 只在开了 --eot-model 时导入；不给 --eot-model 的命令不依赖它。
 peft==0.21.3
+# YAML 配置（--config / RAWPIPE_CONFIG）和字段校验。
+pyyaml==6.0.4
+pydantic==2.14.4
 # 浏览器实时对话（python -m rawpipe serve）：一个 WebSocket 服务端，同时把网页发出去。
 # 只在 serve 时用到；其它命令不导入它
 websockets==16.1.1

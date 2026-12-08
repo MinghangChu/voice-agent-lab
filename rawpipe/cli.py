@@ -30,6 +30,7 @@ from pathlib import Path
 
 from . import __version__, checks, evals
 from .audio import read_wav_16k_mono
+from .config import RawpipeConfig, find_config_path, load_config
 from .tts import KOKORO_TORCH_MODEL
 from .pipeline import run_turn
 from . import server
@@ -43,7 +44,7 @@ DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
 
 def models_dir(args: argparse.Namespace) -> Path:
-    return Path(args.models_dir or os.environ.get("RAWPIPE_MODELS_DIR", DEFAULT_MODELS_DIR))
+    return Path(getattr(args, "models_dir", None) or os.environ.get("RAWPIPE_MODELS_DIR", DEFAULT_MODELS_DIR))
 
 
 def require_models(root: Path, *subs: str) -> None:
@@ -180,8 +181,15 @@ def cmd_make_questions(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    try:
+        cfg = load_config(find_config_path(sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        sys.exit(f"配置读取失败：{exc}")
+
     ap = argparse.ArgumentParser(prog="rawpipe", description="裸写语音链路：W1 级联闭环，W2 端点检测与打断")
     ap.add_argument("--version", action="version", version=__version__)
+    ap.add_argument("--config",
+                    help="YAML 配置文件；也可用环境变量 RAWPIPE_CONFIG。命令行显式参数优先")
     ap.add_argument("--models-dir", help=f"模型目录，默认 $RAWPIPE_MODELS_DIR 或 {DEFAULT_MODELS_DIR}")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh",
                     help="对话语言（默认 zh）。en 换成英语流式识别、英语音色和英语提示词，"
@@ -191,6 +199,10 @@ def main() -> None:
                     help="TTS 后端：auto（有 torch 模型就用 GPU，否则 sherpa）/ sherpa（CPU）/ torch（GPU）")
     ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"], default="cuda",
                     help="torch 后端的设备（默认 cuda；不可用时自动回退 CPU）")
+    if cfg is not None:
+        ap.set_defaults(lang=cfg.general.lang)
+        if cfg.models.root is not None:
+            ap.set_defaults(models_dir=cfg.models.root)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="跑多轮语音问答")
@@ -217,7 +229,7 @@ def main() -> None:
     p.add_argument("--out", default="data/questions")
     p.set_defaults(fn=cmd_make_questions)
 
-    add_w2_parsers(sub)
+    add_w2_parsers(sub, cfg)
 
     args = ap.parse_args()
     if args.speaker is None:
@@ -530,23 +542,34 @@ def eot_label(args: argparse.Namespace) -> str:
 
 
 def build_eot(args: argparse.Namespace):
-    """按 --eot-model 建语义端点模型。默认不开（None），这时只按静音时长判说完。"""
+    """按 --eot-model / 配置建语义端点模型。默认不开（None），这时只按静音时长判说完。"""
     from .eot import EOTPolicy, build_eot as _build
     policy = EOTPolicy(pause_sec=args.eot_pause, recheck_sec=args.eot_recheck, threshold=args.eot_threshold)
     if args.eot_model in (None, "none"):
         return None, policy
     try:
-        model = _build(args.eot_model, models_dir(args))
+        model = _build(
+            args.eot_model,
+            models_dir(args),
+            device=getattr(args, "eot_device", "cuda"),
+            fast=getattr(args, "eot_fast", True),
+            model_dir=getattr(args, "eot_model_dir", "voxturn"),
+            backbone_dir=getattr(args, "eot_backbone_dir", "qwen3-asr-0.6b-hf"),
+        )
     except FileNotFoundError as e:
+        root = models_dir(args)
+        model_dir = getattr(args, "eot_model_dir", "voxturn")
+        backbone_dir = getattr(args, "eot_backbone_dir", "qwen3-asr-0.6b-hf")
         sys.exit(f"端点模型没下齐：{e}\n"
-                 "需要 <模型目录>/voxturn（hf download AustinXiao/voxturn）和 "
-                 "<模型目录>/qwen3-asr-0.6b-hf（hf download Qwen/Qwen3-ASR-0.6B-hf），"
+                 f"需要 {root / model_dir}（hf download AustinXiao/voxturn）和 "
+                 f"{root / backbone_dir}（hf download Qwen/Qwen3-ASR-0.6B-hf），"
                  "下载前先设 HF_ENDPOINT=https://hf-mirror.com")
     print(f"[加载] 端点模型 {args.eot_model}：权重显存 {model.vram_gb:.2f}GB，设备 {model.device}", flush=True)
     return model, policy
 
 
-def add_session_args(p, vad: bool = True) -> None:
+def add_session_args(p, vad: bool = True, cfg: RawpipeConfig | None = None) -> None:
+    p.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     if vad:
         p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
         p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
@@ -563,6 +586,14 @@ def add_session_args(p, vad: bool = True) -> None:
     p.add_argument("--eot-pause", type=float, default=0.2, help="静音多久后开始问端点模型（默认 0.2s）")
     p.add_argument("--eot-recheck", type=float, default=0.25, help="模型说「没说完」时，隔多久再问一次（默认 0.25s）")
     p.add_argument("--eot-threshold", type=float, default=0.8, help="「说完了」的概率达到多少就判说完（默认 0.8）")
+    p.add_argument("--eot-fast", action=argparse.BooleanOptionalAction, default=True,
+                   help="VoxTurn 服务模式：合并 LoRA + CUDA Graph（默认开；精确评测可关）")
+    p.add_argument("--eot-device", choices=["cuda", "cpu"], default="cuda",
+                   help="VoxTurn 推理设备（默认 cuda）")
+    p.add_argument("--eot-model-dir", default="voxturn",
+                   help="相对 --models-dir 的 VoxTurn 权重目录（默认 voxturn）")
+    p.add_argument("--eot-backbone-dir", default="qwen3-asr-0.6b-hf",
+                   help="相对 --models-dir 的 Qwen3-ASR-0.6B 目录（默认 qwen3-asr-0.6b-hf）")
     p.add_argument("--first-max", type=int, help="切句器：首句最长多少字（英语按词计；默认中文 24、英语 16）")
     p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
     p.add_argument("--guard-min-speech", type=float, default=0.2, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
@@ -570,15 +601,32 @@ def add_session_args(p, vad: bool = True) -> None:
     p.add_argument("--guard-db", type=float, default=-35.0, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音")
     p.add_argument("--no-energy", action="store_true", help="关掉能量门槛这一层")
     p.add_argument("--no-threshold", action="store_true", help="关掉阈值这一层")
+    if cfg is not None:
+        p.set_defaults(
+            vad=cfg.endpoint.vad,
+            threshold=cfg.endpoint.vad_threshold,
+            min_speech=cfg.endpoint.min_speech,
+            min_silence=cfg.endpoint.min_silence,
+            entity_silence=cfg.endpoint.entity_silence,
+            entity_hold=cfg.endpoint.entity_hold,
+            eot_model=cfg.eot.model,
+            eot_pause=cfg.eot.pause_sec,
+            eot_recheck=cfg.eot.recheck_sec,
+            eot_threshold=cfg.eot.threshold,
+            eot_fast=cfg.eot.fast,
+            eot_device=cfg.eot.device,
+            eot_model_dir=cfg.eot.model_dir,
+            eot_backbone_dir=cfg.eot.backbone_dir,
+        )
 
 
-def add_w2_parsers(sub) -> None:
+def add_w2_parsers(sub, cfg: RawpipeConfig | None = None) -> None:
     p = sub.add_parser("session", help="连续会话：VAD 端点 + 打断（W2）")
     p.add_argument("wav", help="输入 WAV，里面有几句话、中间有静音")
     p.add_argument("--out", default="runs", help="输出目录")
     p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
-    add_session_args(p)
+    add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_session)
 
     p = sub.add_parser("serve", help="浏览器实时对话：WebSocket（一条连接 = 一次会话）")
@@ -586,7 +634,7 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
     p.add_argument("--out", default="runs", help="输出目录")
     p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（不加载模型，用来试通道）")
-    add_session_args(p, vad=False)
+    add_session_args(p, vad=False, cfg=cfg)
     p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("make-endpoint-set", help="生成端点测试集（30 句合成音 + 静音）")
@@ -598,6 +646,7 @@ def add_w2_parsers(sub) -> None:
     p.set_defaults(fn=cmd_make_bargein_set)
 
     p = sub.add_parser("eval-sweep", help="离线扫参：min_silence × 阈值（不加载大模型）")
+    p.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     p.add_argument("--set", dest="set", default="data/endpoint", help="端点集目录")
     p.add_argument("--out", default="runs", help="输出目录")
     p.add_argument("--silences", default="0.3,0.5,0.6,0.7,0.8", help="要试的 min_silence，逗号分隔")
@@ -609,7 +658,7 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--out", default="runs/w2", help="输出目录")
     p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（假的合成不发声，回声测不了）")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
-    add_session_args(p)
+    add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_eval_endpoint)
 
     p = sub.add_parser("eval-bargein", help="打断集跑数：10 次主动打断")
@@ -618,7 +667,7 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--cases", default="", help="只跑哪几例，比如 '1,3,5'；默认全部")
     p.add_argument("--short-replies", action="store_true", help="用平时的提示词（回答不超过两句话）。默认用长回答，否则回答在插话之前就播完了")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
-    add_session_args(p)
+    add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_eval_bargein)
 
     p = sub.add_parser("eval-echo", help="回声对照组：会不会自己打断自己")
@@ -628,5 +677,5 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--layers", action="store_true", help="改成把关口的几层逐个关掉（回声大小用 --echo-db）")
     p.add_argument("--echo-db", default="-30", help="--layers 时的回声衰减，单位 dB（默认 -30）")
     p.add_argument("--short-replies", action="store_true", help="用平时的提示词（回答不超过两句话）。默认用长回答，回声暴露得更久")
-    add_session_args(p)
+    add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_eval_echo)

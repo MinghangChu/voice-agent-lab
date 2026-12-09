@@ -1,5 +1,13 @@
-from rawpipe.checks import cer
+from rawpipe.checks import cer, wer
 from rawpipe.tts import clean_for_tts
+
+
+def test_wer_counts_word_errors_after_normalization():
+    assert wer("Hello, world!", "hello world") == 0.0          # 大小写和标点不算错
+    assert wer("one two three", "one three") == 1 / 3          # 删一个词
+    assert wer("one two", "one two three four") == 1.0         # 多两个词
+    assert wer("I don't know", "I dont know") == 1 / 3         # 撇号不同算一个词错
+    assert wer("", "") == 0.0
 
 
 def test_cer_counts_substitutions_deletions_and_insertions():

@@ -5,8 +5,11 @@
 - **W1**：最小级联闭环。上行、下行两个队列，打通「采集 → 流式 STT → 流式 LLM → 流式 TTS → 播放」。
 - **W2**：在链路上加了 VAD 端点检测和打断状态机。「说完了」由静音时长判定，助手说话时用户插话可以打断。
 - **W11（可选）**：接入 VoxTurn 语义端点模型，停顿时由模型判断说完没有；默认关闭，行为与 W2 相同。
+- **二次识别（2-pass，可选）**：流式识别边说边出 partial；判说完后用离线模型把整句话再认一遍，用它去回复。
+  默认关闭（`--asr-2pass none`）。英语真人录音（CANDOR 216 条）词错误率 39.3% → 14.0%，
+  中文真人朗读（FLEURS 400 条）字错误率 11.5% → 7.2%；代价是判说完后多约 100–150ms。
 
-三个模型（另有一个可选的端点模型）全部跑在本机（RTX 2080 Ti + CPU），不需要云 API、不需要 key。
+三个模型（另有可选的端点模型和二次识别模型）全部跑在本机（RTX 2080 Ti + CPU），不需要云 API、不需要 key。
 
 ## 代码仓介绍
 
@@ -14,6 +17,7 @@
 |---|---|
 | 对应计划 | `plan.xlsx` 的 W1、W2（阶段一：搭通实时语音链路） |
 | ASR | sherpa-onnx 流式 Zipformer 中文 int8（167MB，CPU，流式） |
+| ASR 二次识别（可选） | SenseVoice int8（239MB，中英日韩粤）或 Paraformer int8（223MB，中文），CPU 离线识别 |
 | LLM | Qwen3-4B-Instruct-2507（8.06GB，fp16，GPU） |
 | TTS | kokoro（24kHz）。两种后端：sherpa-onnx CPU（W1/W2 原来的默认）或官方 torch 实现 + GPU（`--tts-backend torch`，实测 56–109ms/句；auto 默认优先用它） |
 | VAD（W2） | Silero VAD 的 ONNX 模型（2.2MB，CPU，逐帧推理） |
@@ -29,7 +33,7 @@ voice-agent-lab/
 │   ├── sources.py           音频输入端（文件版，按实时速度）
 │   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
 │   ├── pipeline.py          核心：两个队列 + 四个 worker
-│   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别
+│   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen
 │   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro
 │   ├── checks.py            各模块的单独验证
@@ -39,10 +43,10 @@ voice-agent-lab/
 │   ├── eot.py               W11：语义端点模型接口 + VoxTurn 封装（可选）
 │   ├── session.py           W2：连续会话、状态机、打断
 │   ├── sim.py               W2：回声模拟麦克风（本机没有声卡）
-│   ├── evals.py             W2：端点集、打断集、回声对照组
+│   ├── evals.py             W2：端点集、打断集、回声对照组；ASR 评测集（CER/WER）
 │   ├── server.py            浏览器通道：WebSocket 服务，麦克风和扬声器在自己的电脑上
 │   └── web/index.html       浏览器页面：采集、播放、显示状态和对话
-├── tests/                   单元测试（假服务，87 个用例，不需要模型）
+├── tests/                   单元测试（假服务，105 个用例，不需要模型）
 ├── scripts/download_models.py
 ├── docs/                    实施步骤、问题与解决方案、状态机说明
 ├── data/questions/          W1 的 5 段提问音频
@@ -128,13 +132,14 @@ python -m rawpipe eval-sweep                          # W2：离线扫参（不�
 python -m rawpipe eval-endpoint                       # W2：端点集，约 6 分钟
 python -m rawpipe eval-bargein                        # W2：打断集，约 8 分钟
 python -m rawpipe eval-echo                           # W2：回声对照组
+python -m rawpipe eval-asr --set <数据集目录>          # ASR 评测集：中文 CER / 英语 WER
 
 python -m rawpipe serve                                # 浏览器实时对话：在自己的电脑上说话（见下面「浏览器实时对话」）
 ```
 
 | 命令 | 作用 |
 |---|---|
-| `python -m rawpipe check asr` | 单独验证 ASR：首个 partial、字错误率、解码耗时 |
+| `python -m rawpipe check asr` | 单独验证 ASR：首个 partial、字错误率、解码耗时；加 `--asr-2pass` 对比两遍 |
 | `python -m rawpipe check llm` | 单独验证 LLM：首 token、每秒 token 数、显存 |
 | `python -m rawpipe check tts` | 单独验证 TTS，并生成 8 个中文音色的试听音频 |
 | `python -m rawpipe make-questions` | 用 kokoro 把 5 个问题合成 16k 音频 |
@@ -144,6 +149,7 @@ python -m rawpipe serve                                # 浏览器实时对话�
 | `python -m rawpipe eval-endpoint` | W2：截断率、误断率、端点延迟 |
 | `python -m rawpipe eval-bargein` | W2：10 次主动打断，每次的停播时间、识别结果 |
 | `python -m rawpipe eval-echo` | W2：只放回声不插话，看会不会自己打断自己；`--layers` 逐层关闭 |
+| `python -m rawpipe eval-asr --set <目录>` | 数据集评测：中文算 CER、英语算 WER；加 `--asr-2pass` 两遍对比 |
 | `python -m rawpipe serve` | 浏览器实时对话：一条连接就是一次会话；`--fake` 不加载模型，只试通道 |
 
 常用参数：
@@ -179,6 +185,7 @@ W2 常用参数：
 - `--vad silero|energy|fake`：`fake` 要配合 `--vad-script "1-3,6-8"`，指定哪几段是语音，不加载任何模型
 - `--min-silence`：开口后连续无声多久算说完（默认 2.0 秒）
 - `--eot-model voxturn --eot-threshold 0.8 --eot-pause 0.2`：W11 语义端点模型（默认关闭，需另外下模型，见下）
+- `--asr-2pass sensevoice|paraformer`：二次识别（默认 `none`，需另外下模型，见下；paraformer 只有中文）
 - `--entity-silence`：句尾像数字、邮箱、地址时，静音放宽到这个上限（默认 3.0 秒）；`--no-entity-hold` 关掉
 - `--echo-db`：回声衰减，默认 `-30`；`off` 表示不放回声
 - `--guard-min-speech`、`--guard-db`：播放期间的防抖和能量门槛
@@ -213,6 +220,35 @@ python -m rawpipe eval-endpoint --config configs/voxturn.zh.yaml   # 也可以�
 - 显存：与 Qwen3-4B（8.06GB）、torch 版 TTS（约 0.6GB）同机时约多占 1.55GB，2080 Ti 的 11GB 比较紧张。
 - 离线评估、阈值选择和已知问题见 [docs/W11-语义端点接入.md](docs/W11-语义端点接入.md)。
 
+### 二次识别（可选，2-pass）
+
+流式识别负责边说边出 partial；判说完后，把这句话的完整音频（去掉句尾静音）交给一个离线模型再识别一遍，
+用它返回的文本去回复。流式结果为空时不跑第二遍——离线模型会把纯静音凭空认成「没」「我」。
+
+```bash
+python scripts/download_models.py --only asr-2pass-sensevoice   # 239MB，中英日韩粤
+python scripts/download_models.py --only asr-2pass-paraformer   # 223MB，只有中文
+python -m rawpipe session data/endpoint/e01.wav --asr-2pass sensevoice
+python -m rawpipe check asr --asr-2pass sensevoice               # 对比两遍的字错误率
+```
+
+- 代价：判说完到 LLM 首 token 之间多约 100–150ms（本机 4 线程，10 秒以内的话）。`trace.jsonl` 里
+  `asr_1pass` 记第一遍的文本，`asr_2pass_ms` 和 `busy_ms.stt2` 记第二遍的耗时。
+- 准确率：英语真人录音（CANDOR 216 条）词错误率 39.3% → 14.0%，ICC 55 条 29.0% → 9.1%；
+  中文真人朗读（FLEURS 400 条）字错误率 11.5% → 7.2%；中文合成音（35 条）5.6% → 4.9%（SenseVoice）
+  / 4.4%（Paraformer）。耗时分布和已知问题见 [docs/2-pass二次识别.md](docs/2-pass二次识别.md)。
+- 数据集评测用 `eval-asr`：数据集目录下放一个 `manifest.json`，每项至少要有 `file` 和 `text`
+  （`file` 相对数据集目录）。中文算 CER，英语算 WER；加 `--asr-2pass` 会同时跑两遍。
+  `scripts/make_asr_manifest.py` 可以从 Full-Duplex-Bench 的子集生成清单。
+
+  ```bash
+  python -m rawpipe eval-asr --set <目录> --asr-2pass sensevoice --limit 20 --errors 10
+  python scripts/make_asr_manifest.py <fdb 子集目录>
+  python -m rawpipe --lang en eval-asr --set <fdb 子集目录> --asr-2pass sensevoice
+  ```
+- `--lang en` 时只能用 `sensevoice`；`paraformer` 只有中文模型。
+- 许可：两个模型都来自 FunASR（下载目录里带 LICENSE，指回 FunASR 的许可说明），商用前请再核对模型页。
+
 ### 英语模式（`--lang en`）
 
 对话语言可以换成英语，用来跑英语的评测集（Full-Duplex-Bench 等）。链路不变，只换四处：
@@ -243,33 +279,8 @@ python -m rawpipe --lang en serve                                        # 浏�
 服务器没有声卡，但可以在自己的电脑上用浏览器说话：麦克风和扬声器在本地，三个模型在服务器上跑。
 `session.py` 没有改动，只是把输入、输出换成了 WebSocket（`rawpipe/server.py` 和 `rawpipe/web/index.html`）。
 
-```bash
-# 服务器上：起服务，加载模型约 20 秒。每次会话输出到 runs/live/<时间戳>/
-python -m rawpipe serve                    # 默认监听 127.0.0.1:8000
-python -m rawpipe serve --fake             # 不加载模型，只试通道（回复是一段哔声）
-
-# 自己的电脑上：建 SSH 隧道。在云服务器控制台给的 ssh 命令上加 -L
-ssh -L 8000:127.0.0.1:8000 -p <控制台给的端口> root@<控制台给的主机>
-```
-
-然后在本地浏览器打开 <http://localhost:8000/>，点「开始对话」。助手说话时直接开口就能打断，点「结束」后等手头的回复播完，这次会话才结束。
-
-- **要走隧道**：浏览器只允许 `localhost` 或 `https` 的页面打开麦克风，云服务器自带的 `http` 服务地址不行。
-  服务只监听 `127.0.0.1`，不会暴露到公网。本地 8000 被占用的话，把 `-L` 前面的端口换掉。
-- **同一时刻只服务一个浏览器**：模型只加载一份。别人连上来会收到「服务器正在和另一个浏览器对话」。
-- **一条连接是一次全新对话**：断开再连，LLM 的历史从空开始。
-- **戴耳机**。页面上的「浏览器降噪 / 回声消除」默认开着，关掉就是未经处理的麦克风。
-- **说了话没有回复时，先看「麦克风」下拉框**：默认用系统输入设备，下拉框会显示实际用上的是哪一个，选别的设备再点「开始对话」。
-  每次会话收到的麦克风音频保存在 `runs/live/<时间戳>/mic.wav`，可以下载下来听听录到的是什么。
-  这套链路自己没有回声消除，外放时回声过大会自己打断自己。
-- **耗时表不含网络**：服务器上的「端到端」从判定说完算到把音频发给浏览器。
-  网络传输和浏览器的 80ms 播放缓冲不在里面，实际听到的时刻还要更晚。
-
-每次会话在 `runs/live/<时间戳>/` 下留三样东西：`trace.jsonl`（每轮时间线）、`reply.wav`（发给浏览器的全部音频，
-被打断的部分也在里面）、`mic.wav`（服务器实际收到的麦克风声音，用来查端点和识别的问题）。
-
-目前的验证情况：在服务器本机用无头浏览器、以一段提问录音充当麦克风走通过整条链路（识别正确、回复能播、
-插话能停播、点结束能正常收尾）。经过真实网络的延迟、真人说话时的端点检测、外放时的表现都还没有测。
+服务监听在 `127.0.0.1:8000`，本地电脑通过 SSH 隧道访问。启动步骤、参数、运行约定和常见问题见
+[docs/服务启动与配置.md](docs/服务启动与配置.md)。
 
 ## 文档
 
@@ -281,5 +292,7 @@ ssh -L 8000:127.0.0.1:8000 -p <控制台给的端口> root@<控制台给的主�
 - [docs/W2-问题与解决方案.md](docs/W2-问题与解决方案.md)：W2 遇到的问题、方案、实测数据与遗留问题
 - [docs/W10-端点阈值与实体保护.md](docs/W10-端点阈值与实体保护.md)：为什么把 min_silence 改到 2.0 秒、为什么当时没上语义端点模型、实体保护的规则
 - [docs/W11-语义端点接入.md](docs/W11-语义端点接入.md)：接入 VoxTurn 的方式、本机实测、离线评估与阈值、许可与已知问题
+- [docs/2-pass二次识别.md](docs/2-pass二次识别.md)：二次识别的接入方式、模型对比、实测数据、许可与已知问题
+- [docs/服务启动与配置.md](docs/服务启动与配置.md)：浏览器对话服务的启动步骤、参数与 YAML 配置、运行约定、输出和常见问题
 - [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的实施步骤（计划，尚未开始）：迁移 Pipecat、已核实的事实、对照笔记的骨架、待确认的决定
 - [study/W1-学习路线.md](study/W1-学习路线.md)、[study/W2-学习路线.md](study/W2-学习路线.md)：写完之后自己学一遍的路线

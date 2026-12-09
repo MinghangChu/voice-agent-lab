@@ -19,6 +19,7 @@ W2（端点检测与打断）：
     python -m rawpipe eval-endpoint            端点集跑数：截断率、误断率、端点延迟
     python -m rawpipe eval-bargein             打断集跑数：10 次主动打断
     python -m rawpipe eval-echo                回声对照组：会不会自己打断自己
+    python -m rawpipe eval-asr --set <目录>    ASR 评测集：逐条算 CER（中文）/ WER（英语）
 """
 
 import argparse
@@ -115,6 +116,29 @@ def build_services(args: argparse.Namespace):
     return tuple(services)
 
 
+# 二次识别（--asr-2pass）：模型名 -> 相对 models-dir 的目录
+ASR2_DIRS = {"sensevoice": "asr-sensevoice-int8", "paraformer": "asr-paraformer-zh-int8"}
+
+
+def build_stt2(args: argparse.Namespace):
+    """按 --asr-2pass 建离线识别模型。none 返回 None（只用流式识别）。"""
+    kind = getattr(args, "asr_2pass", "none") or "none"
+    if kind == "none" or getattr(args, "fake", False):
+        return None                     # 假服务模式不加载模型
+    lang = getattr(args, "lang", "zh") or "zh"
+    if kind == "paraformer" and lang != "zh":
+        sys.exit("Paraformer 只有中文模型，英语请用 --asr-2pass sensevoice")
+    root = models_dir(args)
+    require_models(root, ASR2_DIRS[kind])
+    from .stt import SherpaOfflineSTT
+    t0 = time.perf_counter()
+    stt2 = SherpaOfflineSTT(root / ASR2_DIRS[kind], kind=kind, lang=lang,
+                            threads=getattr(args, "asr_2pass_threads", 4),
+                            itn=getattr(args, "asr_2pass_itn", None))
+    print(f"[加载] 二次识别 {kind} {time.perf_counter() - t0:.1f}s", flush=True)
+    return stt2
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     stt, llm, tts = build_services(args)
     out = Path(args.out) / time.strftime("%m%d-%H%M%S")
@@ -159,7 +183,8 @@ def cmd_check(args: argparse.Namespace) -> None:
                                      backend=backend, device=args.tts_device))
     elif args.what == "asr":
         require_models(root, "asr-zipformer-zh-int8")
-        asyncio.run(checks.check_asr(root, Path(args.questions), realtime=not args.no_realtime))
+        asyncio.run(checks.check_asr(root, Path(args.questions), realtime=not args.no_realtime,
+                                     stt2=build_stt2(args)))
     elif args.what == "vad":
         require_models(root, "vad-silero")
         wavs = sorted(Path(args.questions).glob("*.wav"))
@@ -180,12 +205,7 @@ def cmd_make_questions(args: argparse.Namespace) -> None:
                           backend=backend, device=args.tts_device)
 
 
-def main() -> None:
-    try:
-        cfg = load_config(find_config_path(sys.argv[1:]))
-    except (OSError, ValueError) as exc:
-        sys.exit(f"配置读取失败：{exc}")
-
+def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rawpipe", description="裸写语音链路：W1 级联闭环，W2 端点检测与打断")
     ap.add_argument("--version", action="version", version=__version__)
     ap.add_argument("--config",
@@ -200,7 +220,8 @@ def main() -> None:
     ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"], default="cuda",
                     help="torch 后端的设备（默认 cuda；不可用时自动回退 CPU）")
     if cfg is not None:
-        ap.set_defaults(lang=cfg.general.lang)
+        ap.set_defaults(lang=cfg.general.lang, speaker=cfg.tts.speaker,
+                        tts_backend=cfg.tts.backend, tts_device=cfg.tts.device)
         if cfg.models.root is not None:
             ap.set_defaults(models_dir=cfg.models.root)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -208,10 +229,13 @@ def main() -> None:
     p = sub.add_parser("run", help="跑多轮语音问答")
     p.add_argument("--questions", default="data/questions", help="提问 WAV 所在目录")
     p.add_argument("--out", default="runs", help="输出目录")
-    p.add_argument("--fake", action="store_true", help="用假服务跑，不加载模型")
+    p.add_argument("--fake", action=argparse.BooleanOptionalAction, default=False, help="用假服务跑，不加载模型")
     p.add_argument("--no-realtime", action="store_true", help="不按实时速度采集和播放（更快，但排队数据失真）")
     p.add_argument("--first-max", type=int, default=24, help="首句最长多少字，到了还没遇到标点才硬切")
     p.add_argument("--soft-min", type=int, default=2, help="首句在逗号前至少多少字才切（2 = 见逗号就切）")
+    if cfg is not None:
+        p.set_defaults(first_max=cfg.splitter.first_max if cfg.splitter.first_max is not None else 24,
+                       soft_min=cfg.splitter.soft_min)
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("report", help="从 trace.jsonl 重新出耗时表")
@@ -223,6 +247,7 @@ def main() -> None:
     p.add_argument("--questions", default="data/questions")
     p.add_argument("--out", default="runs/tts_check")
     p.add_argument("--no-realtime", action="store_true")
+    add_asr2_args(p, default="none", cfg=cfg)
     p.set_defaults(fn=cmd_check)
 
     p = sub.add_parser("make-questions", help="用 kokoro 生成 5 段提问音频")
@@ -230,8 +255,21 @@ def main() -> None:
     p.set_defaults(fn=cmd_make_questions)
 
     add_w2_parsers(sub, cfg)
+    add_eval_asr_parser(sub, cfg)
+    if cfg is not None:
+        for command in sub.choices.values():
+            if command.get_default("fake") is False:
+                command.set_defaults(fake=cfg.general.fake)
+    return ap
 
-    args = ap.parse_args()
+
+def main() -> None:
+    try:
+        cfg = load_config(find_config_path(sys.argv[1:]))
+    except (OSError, ValueError) as exc:
+        sys.exit(f"配置读取失败：{exc}")
+
+    args = build_parser(cfg).parse_args()
     if args.speaker is None:
         from .tts import default_speaker
         args.speaker = default_speaker(args.lang)
@@ -256,17 +294,16 @@ def parse_segments(text: str) -> list[tuple[float, float]]:
 
 
 def build_vad(args: argparse.Namespace):
-    vad = getattr(args, "vad", "silero")          # 没有参数的子命令（serve）用 Silero
-    if vad == "fake":
+    if args.vad == "fake":
         from .vad import FakeVAD
         return FakeVAD(parse_segments(args.vad_script))
-    if vad == "energy":
+    if args.vad == "energy":
         from .vad import EnergyVAD
         return EnergyVAD()
     from .vad import SileroVAD
     root = models_dir(args)
     require_models(root, "vad-silero")
-    return SileroVAD(root / "vad-silero" / "model.onnx", threshold=getattr(args, "threshold", 0.5))
+    return SileroVAD(root / "vad-silero" / "model.onnx", threshold=args.threshold)
 
 
 def build_guard(args: argparse.Namespace, **override) -> BargeGuard:
@@ -304,6 +341,7 @@ def out_dir(base: str, name: str) -> Path:
 def cmd_session(args: argparse.Namespace) -> None:
     """连续会话：输入一个长 WAV（里面有几句话，中间有静音），输出每一轮的日志和耗时表。"""
     stt, llm, tts = build_services(args)
+    stt2 = build_stt2(args)
     vad = build_vad(args)
     eot, eot_policy = build_eot(args)
     out = out_dir(args.out, "session")
@@ -311,13 +349,13 @@ def cmd_session(args: argparse.Namespace) -> None:
     sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
     print(f"VAD={args.vad}  min_silence={args.min_silence}s  回声={args.echo_db}dB  "
-          f"端点模型={eot_label(args)}  输出：{out}", flush=True)
+          f"端点模型={eot_label(args)}  二次识别={stt2.kind if stt2 else 'none'}  输出：{out}", flush=True)
 
     records = asyncio.run(run_session(
         mic, stt, llm, tts, sink, vad, split_kwargs=splitter_kwargs(args),
         min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
         entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-        eot=eot, eot_policy=eot_policy, lang=args.lang,
+        eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang,
         on_event=live_printer(t0)))
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
@@ -344,12 +382,13 @@ def cmd_session(args: argparse.Namespace) -> None:
 def cmd_serve(args: argparse.Namespace) -> None:
     """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
     stt, llm, tts = build_services(args)
+    stt2 = build_stt2(args)
     vad = build_vad(args)
     eot, eot_policy = build_eot(args)
     kw = dict(out=args.out, split_kwargs=splitter_kwargs(args),
               min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
               entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-              eot=eot, eot_policy=eot_policy, lang=args.lang)
+              eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang)
     try:
         asyncio.run(server.serve_forever(args.host, args.port, stt, llm, tts, vad,
                                          on_event=live_printer(time.perf_counter()), **kw))
@@ -402,16 +441,17 @@ def cmd_eval_sweep(args: argparse.Namespace) -> None:
 
 def cmd_eval_endpoint(args: argparse.Namespace) -> None:
     stt, llm, tts = build_services(args)
+    stt2 = build_stt2(args)
     vad = build_vad(args)
     out = out_dir(args.out, "endpoint")
     eot, eot_policy = build_eot(args)
     print(f"min_silence={args.min_silence}s  阈值={args.threshold}  回声={args.echo_db}dB  "
-          f"端点模型={eot_label(args)}  输出：{out}", flush=True)
+          f"端点模型={eot_label(args)}  二次识别={stt2.kind if stt2 else 'none'}  输出：{out}", flush=True)
     score = asyncio.run(evals.eval_endpoint(
         stt, llm, tts, vad, Path(args.set), out, min_silence=args.min_silence, min_speech=args.min_speech,
         echo_db=parse_db(args.echo_db), guard=build_guard(args),
         entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-        split_kwargs=splitter_kwargs(args), eot=eot, eot_policy=eot_policy, lang=args.lang))
+        split_kwargs=splitter_kwargs(args), eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang))
     print()
     print(score["table"])
     print(f"\n共 {score['turns']} 轮，自打断 {score['self_interrupts']} 次")
@@ -429,6 +469,7 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
 def cmd_eval_bargein(args: argparse.Namespace) -> None:
     args.long_replies = not args.short_replies      # 要在加载模型之前定下来
     stt, llm, tts = build_services(args)
+    stt2 = build_stt2(args)
     vad = build_vad(args)
     out = out_dir(args.out, "bargein")
     cases = evals.load_bargein_set(Path(args.set))
@@ -442,7 +483,7 @@ def cmd_eval_bargein(args: argparse.Namespace) -> None:
             stt, llm, tts, vad, case, Path(args.set), out, echo_db=parse_db(args.echo_db),
             guard=build_guard(args), min_silence=args.min_silence, min_speech=args.min_speech,
             entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-            split_kwargs=splitter_kwargs(args)))
+            split_kwargs=splitter_kwargs(args), two_pass=stt2))
         results.append(r)
         print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + _case_line(r), flush=True)
     evals.save_json(out / "bargein.json", results)
@@ -484,6 +525,7 @@ def cmd_eval_echo(args: argparse.Namespace) -> None:
 async def _echo_main(args: argparse.Namespace) -> None:
     args.long_replies = not args.short_replies
     stt, llm, tts = build_services(args)
+    stt2 = build_stt2(args)
     set_dir = Path(args.set)
     question = read_wav_16k_mono(set_dir / evals.load_bargein_set(set_dir)[0]["question_file"])
 
@@ -495,7 +537,7 @@ async def _echo_main(args: argparse.Namespace) -> None:
                                              min_silence=args.min_silence, min_speech=args.min_speech,
                                              entity_hold=args.entity_hold,
                                              entity_silence_sec=args.entity_silence,
-                                             split_kwargs=splitter_kwargs(args))
+                                             split_kwargs=splitter_kwargs(args), two_pass=stt2)
             r["label"] = label
             results.append(r)
             print(f"  {label:<22s} 回声电平 {r['echo_dbfs']:6.1f}dBFS  回复 {r['reply_sec']:4.1f}s  "
@@ -523,6 +565,88 @@ async def _echo_main(args: argparse.Namespace) -> None:
     print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
     print(f"结果：{out / 'echo.json'}")
     evals.save_json(out / "echo.json", results)
+
+
+def cmd_eval_asr(args: argparse.Namespace) -> None:
+    """ASR 评测集：逐条识别，中文算 CER、英语算 WER；可选同时跑二次识别。"""
+    root = models_dir(args)
+    lang = args.lang or "zh"
+    asr_dir = "asr-zipformer-en-int8" if lang == "en" else "asr-zipformer-zh-int8"
+    require_models(root, asr_dir)
+    set_dir = Path(args.set)
+    if not (set_dir / "manifest.json").is_file():
+        sys.exit(f"{set_dir} 下没有 manifest.json（每项至少要有 file 和 text）")
+    from .stt import SherpaSTT
+    t0 = time.perf_counter()
+    stt = SherpaSTT(root / asr_dir, lang=lang)
+    print(f"[加载] 流式识别 {asr_dir} {time.perf_counter() - t0:.1f}s", flush=True)
+    stt2 = build_stt2(args)
+    out = out_dir(args.out, "asr")
+    metric_label = "词错误率" if lang == "en" else "字错误率"
+    print(f"数据集={set_dir}  语言={lang}  指标={metric_label}  "
+          f"二次识别={stt2.kind if stt2 else 'none'}  输出：{out}", flush=True)
+    result = asyncio.run(evals.eval_asr_set(stt, set_dir, out, stt2=stt2, lang=lang,
+                                            limit=args.limit, stt_name=asr_dir))
+    print()
+    print(_asr_table(result, metric_label))
+    print()
+    print(_asr_summary(result, metric_label))
+    if args.errors:
+        def error_of(row: dict) -> float:
+            return row.get("error2", row["error"])      # 有二次识别时按最终结果排序
+
+        bad = sorted((r for r in result["rows"] if error_of(r) > 0),
+                     key=lambda r: -error_of(r))[:args.errors]
+        if bad:
+            print(f"\n错误最多的 {len(bad)} 条：")
+            for row in bad:
+                print(f"\n{row['file']}  {metric_label} {error_of(row):.1%}")
+                print(f"  参考：{row['ref']}")
+                print(f"  识别：{row['hyp']}")
+                if "hyp2" in row:
+                    print(f"  二次：{row['hyp2']}")
+    print(f"\n结果：{out / 'result.json'}")
+
+
+def _disp_width(s: str) -> int:
+    """中文一个字占两列宽，按显示宽度对齐。"""
+    return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
+
+
+def _show_file(path: str) -> str:
+    """表里只显示路径的最后两段，绝对路径太长会把表撑开（result.json 里保留完整路径）。"""
+    p = Path(path)
+    return "/".join(p.parts[-2:]) if p.is_absolute() else path
+
+
+def _asr_table(result: dict, metric_label: str) -> str:
+    two = result["two_pass"] is not None
+    header = ["序号", "文件", "时长s", f"流式{metric_label}", "流式ms"]
+    if two:
+        header += [f"二次{metric_label}", "二次ms"]
+    body = []
+    for i, row in enumerate(result["rows"], 1):
+        cells = [str(i), _show_file(row["file"]), f"{row['seconds']:.1f}",
+                 f"{row['error']:.1%}", f"{row['ms']:.0f}"]
+        if two:
+            cells += [f"{row['error2']:.1%}", f"{row['ms2']:.0f}"]
+        body.append(cells)
+    widths = [max(_disp_width(s) for s in col) + 2 for col in zip(header, *body)]
+    lines = ["".join(s + " " * (w - _disp_width(s)) for s, w in zip(row, widths))
+             for row in [header, *body]]
+    return "\n".join(lines)
+
+
+def _asr_summary(result: dict, metric_label: str) -> str:
+    lines = []
+    for label, key in (("流式", "stream"), ("二次", "two_pass")):
+        stats = result.get(key)
+        if stats is None:
+            continue
+        lines.append(f"n={result['n']}  {label}{metric_label} 均值 {stats['error_mean']:.1%}  "
+                     f"中位 {stats['error_median']:.1%}  "
+                     f"耗时均值 {stats['ms_mean']:.0f}ms  P95 {stats['ms_p95']:.0f}ms")
+    return "\n".join(lines)
 
 
 def splitter_kwargs(args: argparse.Namespace) -> dict:
@@ -568,12 +692,24 @@ def build_eot(args: argparse.Namespace):
     return model, policy
 
 
-def add_session_args(p, vad: bool = True, cfg: RawpipeConfig | None = None) -> None:
+def add_asr2_args(p, default: str = "none", cfg: RawpipeConfig | None = None) -> None:
+    """二次识别的三个参数。session / serve / eval-* / check asr 共用。"""
+    p.add_argument("--asr-2pass", choices=["none", "sensevoice", "paraformer"], default=default,
+                   help="二次识别：判说完后把整句音频交给离线模型再识别一遍，用它去回复"
+                        "（默认 none，只用流式；paraformer 只有中文）")
+    p.add_argument("--asr-2pass-threads", type=int, default=4, help="二次识别的线程数（默认 4）")
+    p.add_argument("--asr-2pass-itn", action=argparse.BooleanOptionalAction, default=None,
+                   help="二次识别的数字规整（ITN）；默认中文开、英语关")
+    if cfg is not None:
+        p.set_defaults(asr_2pass=cfg.asr.two_pass, asr_2pass_threads=cfg.asr.threads,
+                       asr_2pass_itn=cfg.asr.itn)
+
+
+def add_session_args(p, cfg: RawpipeConfig | None = None) -> None:
     p.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    if vad:
-        p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
-        p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
-        p.add_argument("--threshold", type=float, default=0.5, help="Silero 的有声阈值（默认 0.5）")
+    p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
+    p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
+    p.add_argument("--threshold", type=float, default=0.5, help="Silero 的有声阈值（默认 0.5）")
     p.add_argument("--min-speech", type=float, default=0.12, help="连续有声多久才算开口（默认 0.12s）")
     p.add_argument("--min-silence", type=float, default=2.0, help="开口后连续无声多久才算说完（默认 2.0s）")
     p.add_argument("--entity-silence", type=float, default=3.0,
@@ -596,6 +732,9 @@ def add_session_args(p, vad: bool = True, cfg: RawpipeConfig | None = None) -> N
                    help="相对 --models-dir 的 Qwen3-ASR-0.6B 目录（默认 qwen3-asr-0.6b-hf）")
     p.add_argument("--first-max", type=int, help="切句器：首句最长多少字（英语按词计；默认中文 24、英语 16）")
     p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
+    if cfg is not None:
+        p.set_defaults(first_max=cfg.splitter.first_max, soft_min=cfg.splitter.soft_min)
+    add_asr2_args(p, cfg=cfg)
     p.add_argument("--guard-min-speech", type=float, default=0.2, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
     p.add_argument("--guard-threshold", type=float, default=0.5, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
     p.add_argument("--guard-db", type=float, default=-35.0, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音")
@@ -617,14 +756,29 @@ def add_session_args(p, vad: bool = True, cfg: RawpipeConfig | None = None) -> N
             eot_device=cfg.eot.device,
             eot_model_dir=cfg.eot.model_dir,
             eot_backbone_dir=cfg.eot.backbone_dir,
+            guard_min_speech=cfg.guard.min_speech,
+            guard_threshold=cfg.guard.threshold,
+            guard_db=cfg.guard.db,
         )
+
+
+def add_eval_asr_parser(sub, cfg: RawpipeConfig | None = None) -> None:
+    p = sub.add_parser("eval-asr", help="ASR 评测集：中文算 CER、英语算 WER（可同时跑二次识别）")
+    p.add_argument("--set", dest="set", required=True,
+                   help="数据集目录，里面要有 manifest.json（每项 file + text，file 相对该目录）")
+    p.add_argument("--out", default="runs/asr", help="输出目录")
+    p.add_argument("--limit", type=int, default=0, help="只跑前 N 条（0 = 全部）")
+    p.add_argument("--errors", type=int, default=0,
+                   help="打印错误最多的 N 条（0 = 不打印；有二次识别时按二次识别的结果排序）")
+    add_asr2_args(p, default="none", cfg=cfg)
+    p.set_defaults(fn=cmd_eval_asr)
 
 
 def add_w2_parsers(sub, cfg: RawpipeConfig | None = None) -> None:
     p = sub.add_parser("session", help="连续会话：VAD 端点 + 打断（W2）")
     p.add_argument("wav", help="输入 WAV，里面有几句话、中间有静音")
     p.add_argument("--out", default="runs", help="输出目录")
-    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务")
+    p.add_argument("--fake", action=argparse.BooleanOptionalAction, default=False, help="识别、大模型、合成用假服务")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
     add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_session)
@@ -633,8 +787,11 @@ def add_w2_parsers(sub, cfg: RawpipeConfig | None = None) -> None:
     p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1，只允许本机 / 隧道访问）")
     p.add_argument("--port", type=int, default=8000, help="监听端口（默认 8000）")
     p.add_argument("--out", default="runs", help="输出目录")
-    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（不加载模型，用来试通道）")
-    add_session_args(p, vad=False, cfg=cfg)
+    p.add_argument("--fake", action=argparse.BooleanOptionalAction, default=False,
+                   help="识别、大模型、合成用假服务（不加载模型，用来试通道）")
+    add_session_args(p, cfg=cfg)
+    if cfg is not None:
+        p.set_defaults(host=cfg.server.host, port=cfg.server.port, out=cfg.server.out)
     p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("make-endpoint-set", help="生成端点测试集（30 句合成音 + 静音）")
@@ -656,7 +813,7 @@ def add_w2_parsers(sub, cfg: RawpipeConfig | None = None) -> None:
     p = sub.add_parser("eval-endpoint", help="端点集跑数：截断率、误断率、端点延迟")
     p.add_argument("--set", dest="set", default="data/endpoint", help="端点集目录")
     p.add_argument("--out", default="runs/w2", help="输出目录")
-    p.add_argument("--fake", action="store_true", help="识别、大模型、合成用假服务（假的合成不发声，回声测不了）")
+    p.add_argument("--fake", action=argparse.BooleanOptionalAction, default=False, help="识别、大模型、合成用假服务（假的合成不发声，回声测不了）")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
     add_session_args(p, cfg=cfg)
     p.set_defaults(fn=cmd_eval_endpoint)

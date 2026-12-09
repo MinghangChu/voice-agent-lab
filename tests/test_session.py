@@ -45,6 +45,19 @@ class ScriptedSTT(FakeSTT):
         return self.texts.pop(0)
 
 
+class FakeTwoPass:
+    """假的离线识别（2-pass）：记下收到的音频，返回固定文本。"""
+
+    def __init__(self, text: str = ""):
+        self.text = text
+        self.pcms: list[bytes] = []
+
+    async def recognize(self, pcm: bytes) -> str:
+        await asyncio.sleep(0.005)
+        self.pcms.append(pcm)
+        return self.text
+
+
 class TaggedTTS(FakeTTS):
     """第 N 句的音频用固定幅值 N×100 标记，播放端就能分辨这是第几句的声音。"""
 
@@ -207,6 +220,55 @@ def test_empty_transcript_does_not_reply():
     assert "没识别到内容" in records[0]["note"]
     assert records[0]["state_log"][-1][1:] == ["用户在说", "utterance_end_empty", "听"]
     assert llm.history == []
+
+
+def test_two_pass_replaces_the_final_text():
+    """2-pass：判说完后把整句音频交给离线模型，用它返回的文本回复；流式结果留在 asr_1pass。"""
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    two = FakeTwoPass("你好，请介绍一下你自己！")
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two)
+
+    assert records[0]["asr_text"] == "你好，请介绍一下你自己！"
+    assert records[0]["asr_1pass"] == TEXT1
+    assert "asr_2pass" in records[0]["events_ms"] and "stt2" in records[0]["busy_ms"]
+    assert len(two.pcms) == 1 and len(two.pcms[0]) > nf(0.96) * FRAME_BYTES   # 整句（含句中/句尾静音）
+    assert llm.history == ["你好，请介绍一下你自己！"]
+
+
+def test_two_pass_skipped_when_streaming_found_nothing():
+    """流式结果为空（纯静音）时不跑第二遍：离线模型会把静音凭空认出字。"""
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    two = FakeTwoPass("没。")
+    stt, llm, tts = services(["   "])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two)
+    assert two.pcms == []
+    assert "asr_1pass" not in records[0]
+    assert llm.history == []
+
+
+def test_two_pass_empty_result_keeps_streaming_text():
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    two = FakeTwoPass("")
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two)
+    assert records[0]["asr_text"] == TEXT1
+    assert "第二遍没有结果" in records[0]["asr_2pass_note"]
 
 
 def test_sink_is_closed_after_the_session():

@@ -155,6 +155,9 @@ def format_table(traces: list[dict[str, Any]]) -> str:
 #   speech_start ... asr_partial_first ... speech_stop ... endpoint ... asr_final ... play_first
 #   用户开口          第一个 partial        最后一帧语音    判说完      ASR 收尾      听到第一个字
 #
+# 开了二次识别（--asr-2pass）时，endpoint 和 asr_final 之间多一个 asr_2pass，
+# 「ASR最终」这一列包含第二遍的耗时（trace 里的 asr_2pass_ms 是它单独的耗时）。
+#
 # 「端到端」从 endpoint 起算，和 W1 的 frame_last → play_first 同口径，可以直接和 W1 的 1304ms 比。
 # 「说完起」从真实说完的最后一帧起算 = 端到端 + 端点等待，是用户实际感受到的延迟。
 SESSION_SEGMENTS = [

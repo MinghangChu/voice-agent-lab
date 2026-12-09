@@ -27,12 +27,24 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 |---|---|---|
 | `models.root` | `--models-dir` | `$RAWPIPE_MODELS_DIR` 或 `/root/autodl-tmp/voice-agent-models` |
 | `general.lang` | `--lang` | `zh` |
+| `general.fake` | `--fake` / `--no-fake` | `false` |
+| `server.host` | `serve --host` | `127.0.0.1` |
+| `server.port` | `serve --port` | `8000` |
+| `server.out` | `serve --out` | `runs` |
+| `tts.speaker` | `--speaker` | `null`（中文 `zf_xiaoxiao`，英语 `af_heart`） |
+| `tts.backend` | `--tts-backend` | `auto` |
+| `tts.device` | `--tts-device` | `cuda` |
+| `splitter.first_max` | `--first-max` | `null`（中文 24，英语 16） |
+| `splitter.soft_min` | `--soft-min` | `2` |
 | `endpoint.vad` | `--vad` | `silero` |
 | `endpoint.vad_threshold` | `--threshold` | `0.5` |
 | `endpoint.min_speech` | `--min-speech` | `0.12` |
 | `endpoint.min_silence` | `--min-silence` | `2.0` |
 | `endpoint.entity_silence` | `--entity-silence` | `3.0` |
 | `endpoint.entity_hold` | `--no-entity-hold`（false） | `true` |
+| `guard.min_speech` | `--guard-min-speech` | `0.2` |
+| `guard.threshold` | `--guard-threshold` / `--no-threshold` | `0.5`（`null` 关掉这一层） |
+| `guard.db` | `--guard-db` / `--no-energy` | `-35.0`（`null` 关掉这一层） |
 | `eot.model` | `--eot-model` | `none` |
 | `eot.pause_sec` | `--eot-pause` | `0.2` |
 | `eot.recheck_sec` | `--eot-recheck` | `0.25` |
@@ -41,7 +53,11 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `eot.device` | `--eot-device` | `cuda` |
 | `eot.model_dir` | `--eot-model-dir` | `voxturn` |
 | `eot.backbone_dir` | `--eot-backbone-dir` | `qwen3-asr-0.6b-hf` |
+| `asr.two_pass` | `--asr-2pass` | `none`（可选 `sensevoice` / `paraformer`） |
+| `asr.threads` | `--asr-2pass-threads` | `4` |
+| `asr.itn` | `--asr-2pass-itn` / `--no-asr-2pass-itn` | `null`（中文开、英语关） |
 
+`server` 段只对 `serve` 生效；`general.fake` 对带 `--fake` 的子命令生效（`run`、`session`、`serve`、`eval-endpoint`）。
 `model_dir` / `backbone_dir` 支持相对 `models.root` 或绝对路径；`~` 和 `$VAR` 会展开。
 未知字段、类型错误、超范围（比如 `threshold: 1.5`）会直接报错，不会静默忽略。
 

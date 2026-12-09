@@ -41,10 +41,11 @@ def fake_services():
     return stt, llm, tts, vad
 
 
-def open_server(services, tmp_path):
+def open_server(services, tmp_path, two_pass=None):
     stt, llm, tts, vad = services
     return server.start("127.0.0.1", 0, stt, llm, tts, vad, out=tmp_path,
                         min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
+                        two_pass=two_pass,
                         guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
 
 
@@ -149,6 +150,32 @@ def test_reply_and_barge_in(tmp_path):
         assert traces[0]["interrupted"] is True and traces[0]["interrupt"]["dropped_frames"] > 0
         assert traces[1].get("interrupted") is False
     asyncio.run(main())
+
+
+def test_two_pass_text_is_sent_to_the_page(tmp_path):
+    """--asr-2pass：网页收到的 asr 消息和回复都基于第二遍的文本，trace 里留着第一遍。"""
+    class TwoPass:
+        async def recognize(self, pcm: bytes) -> str:
+            assert pcm
+            return "二遍文本"
+
+    async def main():
+        async with open_server(fake_services(), tmp_path, two_pass=TwoPass()) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, QUIET, 32)
+                await send_frames(ws, LOUD, 62)           # 第一句
+                await send_frames(ws, QUIET, 22)          # 判说完
+                got = await read_until(ws, lambda m: m == "audio")
+                assert {"type": "asr", "text": "二遍文本"} in got
+                await ws.send(json.dumps({"type": "end"}))
+                await read_until(ws, lambda m: m == {"type": "done"})
+    asyncio.run(main())
+
+    (out,) = (tmp_path / "live").iterdir()
+    trace = load_traces(out / "trace.jsonl")[0]
+    assert trace["asr_text"] == "二遍文本" and trace["asr_1pass"] == FakeSTT().text
 
 
 def test_end_without_speech_closes_cleanly(tmp_path):

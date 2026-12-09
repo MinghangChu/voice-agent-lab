@@ -49,6 +49,54 @@ class FakeSTT:
         return self.text
 
 
+class SherpaOfflineSTT:
+    """离线识别：2-pass 的第二遍。整句音频一次性识别，输入是判说完后攒下的那句话。
+
+    和 SherpaSTT 的区别：没有 reset / feed，一句话一次 recognize()；模型看得到完整的一句话，
+    准确率比流式高（英语真人录音实测词错误率 39.3% -> 14.0%，见 docs/2-pass二次识别.md），
+    代价是判说完之后多一次推理（本机 4 线程约 100–150ms）。
+
+    kind="sensevoice"（中英日韩粤，自动加标点，可选 ITN）
+    kind="paraformer"（只有中文，更快一点）
+    两个模型都来自 sherpa-onnx 导出的 ONNX，CPU 推理，和流式模型不抢 GPU。
+    同一个实例同一时刻只跑一次 recognize（会话本身是串行的，server 也限制一次一个浏览器）。
+    """
+
+    def __init__(self, model_dir: str | Path, kind: str = "sensevoice", lang: str = "zh",
+                 threads: int = 4, itn: bool | None = None):
+        import sherpa_onnx  # 延迟导入：用假实现时不需要装它
+
+        d = Path(model_dir)
+        self.kind = kind
+        # 中文默认开 ITN（把「二零二四」写成「2024」，给大模型和实体判断都更好读）；
+        # 英语默认关：实测开 ITN 会把大小写和标点重写一遍，还会多出个别错误（becauseuse）
+        self.itn = (lang == "zh") if itn is None else itn
+        common = dict(tokens=str(d / "tokens.txt"), num_threads=threads, provider="cpu")
+        if kind == "sensevoice":
+            self._rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(d / "model.int8.onnx"),
+                language="zh" if lang == "zh" else "en",
+                use_itn=self.itn,
+                **common,
+            )
+        elif kind == "paraformer":
+            self._rec = sherpa_onnx.OfflineRecognizer.from_paraformer(
+                paraformer=str(d / "model.int8.onnx"), **common)
+        else:
+            raise ValueError(f"未知的离线识别模型 {kind}（可选 sensevoice / paraformer）")
+        # 预热：第一次解码要初始化图，实测比之后每次多 50–100ms
+        self._recognize_sync(b"\x00\x00" * SAMPLE_RATE)
+
+    def _recognize_sync(self, pcm: bytes) -> str:
+        stream = self._rec.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, pcm_to_float(pcm))
+        self._rec.decode_stream(stream)
+        return stream.result.text.strip()
+
+    async def recognize(self, pcm: bytes) -> str:
+        return await asyncio.to_thread(self._recognize_sync, pcm)
+
+
 class SherpaSTT:
     """流式 Zipformer（sherpa-onnx，CPU）。
 

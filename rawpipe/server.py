@@ -172,7 +172,7 @@ async def _receive(ws, mic: MicSource) -> None:
 async def _one_session(ws, stt, llm, tts, vad, out: Path, *, split_kwargs: dict | None,
                        min_speech_sec: float, min_silence_sec: float, guard,
                        entity_hold: bool = True, entity_silence_sec: float = 3.0,
-                       eot=None, eot_policy=None, lang: str = "zh",
+                       eot=None, eot_policy=None, two_pass=None, lang: str = "zh",
                        on_event=None) -> list[TurnTrace]:
     """跑完一次会话：等 start，收音频，回复，发 done。返回每一轮的时间线。"""
     first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
@@ -198,7 +198,7 @@ async def _one_session(ws, stt, llm, tts, vad, out: Path, *, split_kwargs: dict 
         mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
         min_speech_sec=min_speech_sec, min_silence_sec=min_silence_sec, guard=guard,
         entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-        eot=eot, eot_policy=eot_policy, lang=lang, on_event=on_kind))
+        eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang, on_event=on_kind))
     try:
         # 会话先结束是正常走完；接收先结束说明浏览器断线了，这时把会话也收掉
         await asyncio.wait({rx, session}, return_when=asyncio.FIRST_COMPLETED)
@@ -239,12 +239,13 @@ def _page(connection, request):
 def start(host: str, port: int, stt, llm, tts, vad, *, out: str | Path = "runs",
           split_kwargs: dict | None = None, min_speech_sec: float = 0.12,
           min_silence_sec: float = 2.0, guard=None, entity_hold: bool = True,
-          entity_silence_sec: float = 3.0, eot=None, eot_policy=None, lang: str = "zh", on_event=None):
+          entity_silence_sec: float = 3.0, eot=None, eot_policy=None, two_pass=None,
+          lang: str = "zh", on_event=None):
     """启动服务，返回一个 async with 可用的对象。端口传 0 表示随便挑一个空闲的。"""
     kw = dict(split_kwargs=split_kwargs, min_speech_sec=min_speech_sec,
               min_silence_sec=min_silence_sec, guard=guard,
               entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-              eot=eot, eot_policy=eot_policy, lang=lang, on_event=on_event)
+              eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang, on_event=on_event)
     busy = asyncio.Lock()
 
     async def handler(ws) -> None:

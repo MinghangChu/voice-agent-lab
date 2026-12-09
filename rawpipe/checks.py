@@ -32,8 +32,27 @@ def cer(ref: str, hyp: str) -> float:
     return d[len(hyp)] / max(len(ref), 1)
 
 
-async def check_asr(root: Path, questions_dir: Path, realtime: bool) -> None:
-    """3a：按实时速度喂 5 段提问，看 partial 什么时候出来、最终文本对不对。"""
+def wer(ref: str, hyp: str) -> float:
+    """词错误率：小写、去标点、按空白切词后算编辑距离（英语用）。
+
+    保留词内部的撇号（don't 和 dont 算错一个词），和常见的 WER 评分口径一致。
+    """
+    norm = lambda s: re.sub(r"[^a-z0-9' ]+", " ", s.lower()).split()
+    ref, hyp = norm(ref), norm(hyp)
+    d = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        prev, d[0] = d[0], i
+        for j, h in enumerate(hyp, 1):
+            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (r != h))
+    return d[len(hyp)] / max(len(ref), 1)
+
+
+async def check_asr(root: Path, questions_dir: Path, realtime: bool, stt2=None) -> None:
+    """3a：按实时速度喂 5 段提问，看 partial 什么时候出来、最终文本对不对。
+
+    给了 stt2（--asr-2pass）时，再用离线模型把同一段音频识别一遍，打印两遍的字错误率和耗时对比。
+    这里喂的是整个文件（含首尾静音），和会话里只喂这一句话相比会略慢一点。
+    """
     from .stt import SherpaSTT
 
     t0 = now()
@@ -41,6 +60,7 @@ async def check_asr(root: Path, questions_dir: Path, realtime: bool) -> None:
     print(f"ASR 加载 {now() - t0:.2f}s（CPU，2 线程）")
     manifest = json.loads((questions_dir / "questions.json").read_text(encoding="utf-8"))
     errors = []
+    errors2 = []
     for item in manifest:
         pcm = read_wav_16k_mono(questions_dir / item["file"])
         duration = len(pcm) / 2 / 16000
@@ -61,12 +81,25 @@ async def check_asr(root: Path, questions_dir: Path, realtime: bool) -> None:
         final = await stt.finish()
         busy += now() - s
         errors.append(cer(item["text"], final))
+        second, second_ms = None, None
+        if stt2 is not None:
+            s = now()
+            second = await stt2.recognize(pcm)
+            second_ms = (now() - s) * 1000
+            errors2.append(cer(item["text"], second))
         print(f"\n{item['file']}  {duration:.1f}s")
         print(f"  参考：{item['text']}")
         print(f"  识别：{final}")
+        if second is not None:
+            print(f"  二次：{second}")
         print(f"  首个 partial @{first_partial if first_partial is None else round(first_partial, 2)}s"
               f"｜partial 更新 {updates} 次｜解码总耗时 {busy:.2f}s（RTF {busy / duration:.3f}）")
-    print(f"\n5 段平均字错误率：{np.mean(errors):.1%}")
+        if second_ms is not None:
+            print(f"  二次识别耗时 {second_ms:.0f}ms｜字错误率 {errors2[-1]:.1%}")
+    if errors2:
+        print(f"\n5 段平均字错误率：流式 {np.mean(errors):.1%}，二次识别 {np.mean(errors2):.1%}")
+    else:
+        print(f"\n5 段平均字错误率：{np.mean(errors):.1%}")
 
 
 async def check_llm(root: Path) -> None:

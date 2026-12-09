@@ -27,6 +27,11 @@ W1 的 pipeline.py 里一轮 = 一个文件：文件放完就是「说完了」�
     （清队列只要几毫秒），线程大概率根本没看到，会接着把整句回复生成完，和新一轮抢 GPU。
     这个竞态在单元测试里用模拟线程复现了（test_interrupt_stops_the_generation_thread）。
     所以给每次回复配一个自己的 Event：被打断的那一次置位之后就永远是 True，下一次回复用新的。
+
+2-pass（--asr-2pass）：
+    流式识别负责「边说边出 partial」；判说完后，再把这句话的完整音频交给一个离线模型识别一遍，
+    用第二遍的文本去回复。流式结果非空才跑第二遍（纯静音时离线模型会凭空认出「没」「我」），
+    第二遍没有结果时保留流式结果。耗时记在 trace 的 stt2 里，asr_final 标记在它之后。
 """
 
 import asyncio
@@ -35,7 +40,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .audio import FRAME_SEC, PLAY_FRAME_SEC
+from .audio import FRAME_BYTES, FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE
 from .endpoint import Endpointer
 from .entity import looks_like_entity_tail
 from .eot import WINDOW_BYTES, EOTModel, EOTPolicy
@@ -45,6 +50,9 @@ from .sinks import AudioSink
 from .sources import AudioSource
 from .tracing import TurnTrace, now
 from .vad import VAD, rms_db
+
+
+TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
 
 
 class State(enum.Enum):
@@ -160,11 +168,14 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
                   preroll_sec: float, min_speech_sec: float, min_silence_sec: float,
                   entity_hold: bool, entity_silence_sec: float,
                   eot: EOTModel | None = None, eot_policy: EOTPolicy | None = None,
-                  lang: str = "zh") -> None:
+                  lang: str = "zh", two_pass=None) -> None:
     """VAD + 端点检测 + STT。整个会话一直在跑，不经过打断标志位。
 
     没开口时只跑 VAD，不喂 ASR（播放期间麦克风收到的回声不会进识别）。
     判开口时 STT 重置，先把「开口前缓存」里属于这句话的那几帧喂进去，再喂后面的。
+
+    two_pass 不为 None 时，另外攒一份整句音频（utt_full，不像 utt 那样截断到 8 秒），
+    跟着 utterance_end 一起交给状态机，由它调离线模型识别第二遍。
 
     eot 不为 None 时（语义端点模型，见 eot.py），静音达到 eot_policy.pause_sec 后每 recheck_sec 问一次模型：
     概率达到阈值立刻判说完；一直没达到，到 min_silence 照样判说完（兜底，和不开模型时一样）。
@@ -181,6 +192,8 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
     entity_marked = False       # 这一轮是否已经记过 entity_hold
     policy = eot_policy or EOTPolicy()
     utt = bytearray()           # 当前这句话的音频（开口以来，含句中静音），语义端点模型的输入
+    utt_full = bytearray()      # 2-pass 的输入：整句音频，不截断（最多一句话的 max_utterance 秒）
+    utt_trail = 0               # utt_full 末尾已经积累了多少帧静音（判说完后去掉，见 finish_utterance）
     check_at = policy.pause_sec  # 静音累计到这么久时问下一次模型（按静音时长计，不按墙钟时间）
 
     async def finish_utterance() -> None:
@@ -192,7 +205,15 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
         trace.mark("endpoint")
         vad.reset()
         final = await stt.finish()
-        ctx.events.put_nowait(Event("utterance_end", data={"text": final}))
+        data = {"text": final}
+        if two_pass is not None:
+            # 句尾静音最多留 0.3 秒。真人数据（FLEURS 200 条）上保留 0.3 秒比只留 64ms 字错误率更低
+            # （7.48% 对 8.95%），而 min_silence 可能是 2 秒，全喂进去又慢又可能让离线模型补字。
+            trail_bytes = utt_trail * FRAME_BYTES
+            trim = max(0, trail_bytes - int(TAIL_KEEP_SEC * SAMPLE_RATE) * 2)
+            data["pcm"] = bytes(utt_full[:len(utt_full) - trim])
+            utt_full.clear()
+        ctx.events.put_nowait(Event("utterance_end", data=data))
 
     while True:
         item = await ctx.up.get()
@@ -237,11 +258,15 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
                 # 从 at 往前找这句话真正的开头（见 _utterance_start），从那里开始喂
                 first = _utterance_start(preroll, at, level)
                 utt.clear()
+                utt_full.clear()
+                utt_trail = 0
                 for i, t, f in preroll:
                     if i >= first:
                         await stt.feed(f)
                         trace.wait("up", t)
                         utt.extend(f)
+                        if two_pass is not None:
+                            utt_full.extend(f)
                     if i == idx - 1:
                         fed_now = True
                 ctx.events.put_nowait(Event("speech_start", t=onset, data={"trace": trace}))
@@ -266,6 +291,9 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
             utt.extend(item.data)                # 含句中的静音帧：停顿本身也是模型的依据
             if len(utt) > WINDOW_BYTES:
                 del utt[:len(utt) - WINDOW_BYTES]
+            if two_pass is not None:
+                utt_full.extend(item.data)
+                utt_trail = 0 if is_speech else utt_trail + 1
             text = await stt.feed(item.data)
             trace.wait("up", item.t)
             if is_speech:
@@ -417,12 +445,15 @@ async def run_session(source: AudioSource, stt, llm, tts, sink: AudioSink, vad: 
                       guard: BargeGuard | None = None, preroll_sec: float = 1.0,
                       entity_hold: bool = True, entity_silence_sec: float = 3.0,
                       eot: EOTModel | None = None, eot_policy: EOTPolicy | None = None,
-                      lang: str = "zh",
+                      two_pass=None, lang: str = "zh",
                       on_event: Callable[[str, TurnTrace | None], None] | None = None) -> list[TurnTrace]:
     """跑完一段连续的音频：里面有几句话就回复几次，播放中用户开口就打断。
 
     eot 是可选的语义端点模型（见 eot.py）：给了的话，静音 eot_policy.pause_sec 后由模型判断是否说完，
     min_silence_sec 退为兜底的上限。
+
+    two_pass 是可选的离线识别模型（见 stt.SherpaOfflineSTT）：判说完后把整句音频再识别一遍，
+    用它返回的文本去回复。只替换文本，不参与端点判断；流式结果为空时不跑（避免静音被认出字）。
 
     返回每一轮的时间线。被打断的那一轮单独算一条记录，interrupted 为 True；
     插话之后的新回复是下一条记录。任何 worker 出错都会抛出来，不会假装成功。
@@ -478,7 +509,7 @@ async def run_session(source: AudioSource, stt, llm, tts, sink: AudioSink, vad: 
     feeder = spawn(_feed(source, ctx))
     listener = spawn(_listen(ctx, vad, ep, stt, guard, preroll_sec, min_speech_sec,
                              min_silence_sec, entity_hold, entity_silence_sec,
-                             eot=eot, eot_policy=eot_policy, lang=lang))
+                             eot=eot, eot_policy=eot_policy, lang=lang, two_pass=two_pass))
 
     try:
         while True:
@@ -506,6 +537,20 @@ async def run_session(source: AudioSource, stt, llm, tts, sink: AudioSink, vad: 
             elif kind == "utterance_end":
                 text = ev.data["text"]
                 trace = ctx.trace
+                pcm = ev.data.get("pcm") or b""
+                if two_pass is not None and text.strip() and pcm:
+                    # 第二遍：离线模型看完整句话。放在状态机里跑而不是 _listen 里，
+                    # 这样等它的这 100ms 里 VAD 照样在判开口，新的 speech_start 只是排队等着
+                    t0 = now()
+                    alt = await two_pass.recognize(pcm)
+                    trace.busy("stt2", now() - t0)
+                    trace.mark("asr_2pass")
+                    trace.text["asr_2pass_ms"] = round((now() - t0) * 1000, 1)
+                    trace.text["asr_1pass"] = text
+                    if alt.strip():
+                        text = alt
+                    else:
+                        trace.text["asr_2pass_note"] = "第二遍没有结果，保留流式结果"
                 trace.text["asr_text"] = text
                 trace.text["n_user_chars"] = len(text)
                 prompt = ctx.pending_text + text

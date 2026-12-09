@@ -42,6 +42,36 @@ class ModelsConfig(_Section):
 
 class GeneralConfig(_Section):
     lang: Literal["zh", "en"] = Field(default="zh", description="等价于 --lang")
+    fake: bool = Field(default=False, description="等价于 --fake：用假服务，不加载模型")
+
+
+class ServerConfig(_Section):
+    host: str = Field(default="127.0.0.1", description="serve 的监听地址，等价于 --host")
+    port: int = Field(default=8000, ge=1, le=65535, description="serve 的监听端口，等价于 --port")
+    out: str = Field(default="runs", description="serve 的会话记录输出目录，等价于 --out")
+
+
+class TTSConfig(_Section):
+    speaker: str | None = Field(default=None, description="kokoro 音色，等价于 --speaker；null 表示按语言取默认")
+    backend: Literal["auto", "sherpa", "torch"] = Field(
+        default="auto", description="等价于 --tts-backend：auto 有 torch 模型就用 GPU，否则 sherpa（CPU）")
+    device: Literal["cuda", "cpu", "auto"] = Field(
+        default="cuda", description="torch 后端的设备，等价于 --tts-device；cuda 不可用时自动回退 CPU")
+
+
+class GuardConfig(_Section):
+    min_speech: float = Field(default=0.2, gt=0.0, description="播放期间连续有声多久才算插话，等价于 --guard-min-speech")
+    threshold: float | None = Field(
+        default=0.5, ge=0.0, le=1.0, description="播放期间的 VAD 阈值，等价于 --guard-threshold；null 等价于 --no-threshold")
+    db: float | None = Field(
+        default=-35.0, description="播放期间的能量门槛（dBFS），等价于 --guard-db；null 等价于 --no-energy")
+
+
+class SplitterConfig(_Section):
+    first_max: int | None = Field(
+        default=None, ge=1, description="首句最长多少字（英语按词计），等价于 --first-max；null 表示按语言取默认")
+    soft_min: int = Field(
+        default=2, ge=0, description="首句在逗号前至少多少字才切（英语按词计），等价于 --soft-min")
 
 
 class EndpointConfig(_Section):
@@ -74,11 +104,28 @@ class EOTConfig(_Section):
         return expanded
 
 
+class ASRConfig(_Section):
+    two_pass: Literal["none", "sensevoice", "paraformer"] = Field(
+        default="none",
+        description="等价于 --asr-2pass：判说完后用离线模型再识别一遍（none 表示只用流式）",
+    )
+    threads: int = Field(default=4, ge=1, le=16, description="等价于 --asr-2pass-threads")
+    itn: bool | None = Field(
+        default=None,
+        description="等价于 --asr-2pass-itn / --no-asr-2pass-itn；null 表示按语言取默认（中文开、英语关）",
+    )
+
+
 class RawpipeConfig(_Section):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     general: GeneralConfig = Field(default_factory=GeneralConfig)
     endpoint: EndpointConfig = Field(default_factory=EndpointConfig)
     eot: EOTConfig = Field(default_factory=EOTConfig)
+    asr: ASRConfig = Field(default_factory=ASRConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+    guard: GuardConfig = Field(default_factory=GuardConfig)
+    splitter: SplitterConfig = Field(default_factory=SplitterConfig)
 
 
 def _expand_path(value: str | None) -> str | None:

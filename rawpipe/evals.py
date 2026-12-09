@@ -1,4 +1,4 @@
-"""W2 的测试集与跑数：端点集、打断集、回声对照组。
+"""评测集与跑数：W2 的端点集、打断集、回声对照组，以及 ASR 评测集（CER / WER）。
 
 全部是脚本模拟（本机没有声卡）：
 
@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from .audio import FRAME_SEC, SAMPLE_RATE, WaveWriter, iter_frames, read_wav_16k_mono, resample
-from .checks import cer
+from .checks import cer, wer
 from .endpoint import Endpointer, segments_from_flags
 from .session import BargeGuard, run_session
 from .sinks import FileSink
@@ -287,7 +287,7 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
                         min_speech: float = 0.12, echo_db: float | None = -30.0, guard=None,
                         entity_hold: bool = True, entity_silence_sec: float = 3.0,
                         split_kwargs: dict | None = None, gap: float = 2.0,
-                        eot=None, eot_policy=None, lang: str = "zh") -> dict:
+                        eot=None, eot_policy=None, two_pass=None, lang: str = "zh") -> dict:
     """用真模型跑完 30 句：识别、回复、回声模拟都在，最后按 oracle 打分。
 
     用户不是一口气把 30 句说完的：每一句的回复播完（或者没出声就结束）之后，隔 gap 秒再说下一句。
@@ -330,7 +330,7 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
                                 entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                eot=eot, eot_policy=eot_policy, lang=lang,
+                                eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang,
                                 on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
@@ -384,7 +384,7 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
                            echo_db: float | None = -30.0, guard=None, min_silence: float = 2.0,
                            min_speech: float = 0.12, entity_hold: bool = True,
                            entity_silence_sec: float = 3.0,
-                           split_kwargs: dict | None = None) -> dict:
+                           split_kwargs: dict | None = None, two_pass=None) -> dict:
     """跑一例：用户提问 → 助手回答播出 offset 秒 → 用户插话。
 
     成功要同时满足四条：停得快（≤500ms）、停得干净（新回复播出的帧数等于产出的帧数）、
@@ -413,7 +413,7 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
                                 entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                on_event=on_event)
+                                two_pass=two_pass, on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
         writer.write(r)
@@ -477,7 +477,7 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
 async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *, echo_db: float | None,
                            guard=None, min_silence: float = 2.0, min_speech: float = 0.12,
                            entity_hold: bool = True, entity_silence_sec: float = 3.0,
-                           split_kwargs: dict | None = None) -> dict:
+                           split_kwargs: dict | None = None, two_pass=None) -> dict:
     """只放回声、用户不插话。出现 barge_in 就是一次自打断。"""
     out.mkdir(parents=True, exist_ok=True)
     if hasattr(llm, "history"):
@@ -494,7 +494,7 @@ async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *
     records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
                                 min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
                                 entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                on_event=on_event)
+                                two_pass=two_pass, on_event=on_event)
     return {
         "echo_db": echo_db,
         "self_interrupted": any("barge_in" in r.events for r in records),
@@ -505,3 +505,81 @@ async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
         "guard": guard.__dict__ if guard is not None else BargeGuard().__dict__,
     }
+
+
+# ---------------------------------------------------------------- ASR 评测集
+
+def load_asr_set(set_dir: Path) -> list[dict]:
+    """读数据集目录下的 manifest.json。
+
+    格式是一个列表（或 {"items": [...]}），每条至少要有 file 和 text：
+        [{"file": "test/0000.wav", "text": "参考文本", "seconds": 10.4}]
+    file 相对数据集目录（也可以写绝对路径）；seconds 可有可无，缺了按音频长度算。
+    """
+    path = set_dir / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    items = data["items"] if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError(f"{path} 应该是列表，或包含 items 列表的对象")
+    out = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict) or "file" not in item or "text" not in item:
+            raise ValueError(f"{path} 第 {i} 条缺少 file 或 text：{item!r}")
+        out.append({"file": item["file"], "text": item["text"], "seconds": item.get("seconds")})
+    return out
+
+
+async def eval_asr_set(stt, set_dir: Path, out: Path, *, stt2=None, lang: str = "zh",
+                       limit: int = 0, stt_name: str = "") -> dict:
+    """逐条跑识别，和参考文本比较：中文算 CER，英语算 WER。
+
+    stt 是流式模型（SherpaSTT），stt2 是可选的离线模型（2-pass）。两边都按整段音频喂，
+    不跑 VAD——和会话里 VAD 截出一句话的口径不同，这里的数字用来比较模型本身。
+    结果（含每条的参考和识别文本）写到 out/result.json。
+    """
+    items = load_asr_set(set_dir)
+    if limit > 0:
+        items = items[:limit]
+    if not items:
+        raise ValueError(f"{set_dir}/manifest.json 里没有样本")
+    metric = wer if lang == "en" else cer
+    rows = []
+    for i, item in enumerate(items):
+        pcm = read_wav_16k_mono(set_dir / item["file"])
+        seconds = item["seconds"] if item["seconds"] is not None else len(pcm) / 2 / SAMPLE_RATE
+        stt.reset()
+        t0 = now()
+        for frame in iter_frames(pcm):
+            await stt.feed(frame)
+        hyp = await stt.finish()
+        ms = (now() - t0) * 1000
+        row = {"file": item["file"], "seconds": round(seconds, 2), "ref": item["text"],
+               "hyp": hyp, "error": round(metric(item["text"], hyp), 4), "ms": round(ms, 1)}
+        if stt2 is not None:
+            t0 = now()
+            hyp2 = await stt2.recognize(pcm)
+            ms2 = (now() - t0) * 1000
+            row.update({"hyp2": hyp2, "error2": round(metric(item["text"], hyp2), 4),
+                        "ms2": round(ms2, 1)})
+        rows.append(row)
+        if (i + 1) % 20 == 0 or i + 1 == len(items):
+            print(f"  {i + 1}/{len(items)}", flush=True)
+
+    def summary(error_key: str, ms_key: str) -> dict:
+        errors = [r[error_key] for r in rows]
+        times = [r[ms_key] for r in rows]
+        return {
+            "error_mean": float(np.mean(errors)), "error_median": float(np.median(errors)),
+            "ms_mean": float(np.mean(times)), "ms_p95": float(np.percentile(times, 95)),
+        }
+
+    result = {
+        "set": str(set_dir), "lang": lang, "metric": "wer" if lang == "en" else "cer",
+        "n": len(rows),
+        "models": {"stream": stt_name or None, "two_pass": getattr(stt2, "kind", None)},
+        "stream": summary("error", "ms"),
+        "two_pass": summary("error2", "ms2") if stt2 is not None else None,
+        "rows": rows,
+    }
+    save_json(out / "result.json", result)
+    return result

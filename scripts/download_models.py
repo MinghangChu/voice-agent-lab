@@ -30,6 +30,9 @@ MS = "https://www.modelscope.cn"
 
 ASR_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
 ASR_EN_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"   # 英语流式识别（--lang en）
+# 二次识别（2-pass）：判说完之后，把这句话的音频整个交给离线模型重新识别（--asr-2pass）
+ASR2_SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+ASR2_PARAFORMER_REPO = "csukuangfj/sherpa-onnx-paraformer-zh-2023-03-28"
 TTS_REPO = "csukuangfj/kokoro-multi-lang-v1_0"
 LLM_REPO = "Qwen/Qwen3-4B-Instruct-2507"
 VAD_REPO = "onnx-community/silero-vad"
@@ -42,6 +45,8 @@ TORCH_TTS_EN_VOICES = ("af_heart", "am_adam", "bf_emma")     # 美式女声 / �
 GROUPS = {
     "asr": ("asr-zipformer-zh-int8", lambda p: f"{HF}/{ASR_REPO}/resolve/main/{p}"),
     "asr-en": ("asr-zipformer-en-int8", lambda p: f"{HF}/{ASR_EN_REPO}/resolve/main/{p}"),
+    "asr-2pass-sensevoice": ("asr-sensevoice-int8", lambda p: f"{HF}/{ASR2_SENSEVOICE_REPO}/resolve/main/{quote(p)}"),
+    "asr-2pass-paraformer": ("asr-paraformer-zh-int8", lambda p: f"{HF}/{ASR2_PARAFORMER_REPO}/resolve/main/{quote(p)}"),
     "tts-en-voices": ("tts-kokoro-82m-torch", lambda p: f"{HF}/{TORCH_TTS_REPO}/resolve/main/{quote(p)}"),
     "tts": ("tts-kokoro-multi-lang-v1_0", lambda p: f"{HF}/{TTS_REPO}/resolve/main/{quote(p)}"),
     "llm": ("llm-qwen3-4b-instruct-2507", lambda p: f"{MS}/models/{LLM_REPO}/resolve/master/{p}"),
@@ -135,6 +140,10 @@ def list_files(name: str) -> list[tuple[str, int]]:
     elif name == "tts-en-voices":
         # 和 tts-torch 放在同一个目录，只多下几个英语音色
         listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in {f"voices/{v}.pt" for v in TORCH_TTS_EN_VOICES}]
+    elif name in ("asr-2pass-sensevoice", "asr-2pass-paraformer"):
+        # 只要 int8 的离线模型、词表和许可证，不要 fp32 的 model.onnx（860MB 以上）
+        repo = ASR2_SENSEVOICE_REPO if name == "asr-2pass-sensevoice" else ASR2_PARAFORMER_REPO
+        listing = [(p, s) for p, s in hf_files(repo) if p in ("model.int8.onnx", "tokens.txt", "LICENSE")]
     elif name == "asr-en":
         # 只要 int8 的流式模型和词表。left-64 / left-128 是两种 lookahead，本机实测准确率相当
         # （同一测试集词错误率 20.2% 对 19.8%），取延迟更短的 left-64

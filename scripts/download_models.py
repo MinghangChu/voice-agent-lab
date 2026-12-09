@@ -5,8 +5,9 @@
 - LLM：ModelScope
 
 用法:
-    python scripts/download_models.py            # 默认全下（asr / tts / llm / vad / tts-torch）
+    python scripts/download_models.py            # 默认全下（asr / tts / llm / vad / tts-torch / tts-torch-v11-zh）
     python scripts/download_models.py --only tts-torch
+    python scripts/download_models.py --only tts-torch-v11-zh
 环境变量 RAWPIPE_MODELS_DIR 可改存放目录（默认 /root/autodl-tmp/voice-agent-models）。
 
 已下载且大小一致的文件会跳过，中断后重跑即可续传。
@@ -40,6 +41,7 @@ TORCH_TTS_REPO = "hexgrad/Kokoro-82M"       # 官方 torch 版 kokoro（GPU）
 TORCH_TTS_VOICES = ("zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
                     "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang")
 TORCH_TTS_EN_VOICES = ("af_heart", "am_adam", "bf_emma")     # 美式女声 / 美式男声 / 英式女声
+TORCH_TTS_V11_REPO = "hexgrad/Kokoro-82M-v1.1-zh"   # 中文专项：100 个中文音色 + 3 个英语女声
 
 # 名称 -> (存放子目录, [(远端路径, 下载地址)])
 GROUPS = {
@@ -53,6 +55,8 @@ GROUPS = {
     "vad": ("vad-silero", lambda p: f"{HF}/{VAD_REPO}/resolve/main/onnx/{p}"),   # W2：2.2MB
     # W3：torch 版 kokoro。权重 327MB + 8 个中文音色（每个约 0.5MB）
     "tts-torch": ("tts-kokoro-82m-torch", lambda p: f"{HF}/{TORCH_TTS_REPO}/resolve/main/{quote(p)}"),
+    # 中文默认音色（v1.1-zh）：权重 327MB + 100 个中文音色，共约 394MB
+    "tts-torch-v11-zh": ("tts-kokoro-v1_1-zh", lambda p: f"{HF}/{TORCH_TTS_V11_REPO}/resolve/main/{quote(p)}"),
 }
 
 
@@ -137,6 +141,11 @@ def list_files(name: str) -> list[tuple[str, int]]:
         wanted = {"config.json", "kokoro-v1_0.pth"}
         wanted |= {f"voices/{v}.pt" for v in TORCH_TTS_VOICES}
         listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in wanted]
+    elif name == "tts-torch-v11-zh":
+        # 只要模型、config 和 voices/ 下的音色（100 个中文 + 3 个英语），不要 samples 和 README
+        listing = [(p, s) for p, s in hf_files(TORCH_TTS_V11_REPO)
+                   if p in ("config.json", "kokoro-v1_1-zh.pth")
+                   or (p.startswith("voices/") and p.endswith(".pt"))]
     elif name == "tts-en-voices":
         # 和 tts-torch 放在同一个目录，只多下几个英语音色
         listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in {f"voices/{v}.pt" for v in TORCH_TTS_EN_VOICES}]

@@ -137,7 +137,7 @@ python -m rawpipe serve                                # 浏览器实时对话�
 常用参数：
 
 - `--first-max N --soft-min N`：调切句器的首句长度
-- `--speaker zm_yunxi`：换 kokoro 音色
+- `--speaker zm_010`：换 kokoro 音色（中文默认 v1.1-zh 的 `zf_001`，共 100 个中文音色）
 - `--tts-backend auto|sherpa|torch`：TTS 后端（默认 auto；全局参数，写在子命令前面）
 - `--tts-device cuda|cpu|auto`：torch 后端的设备（默认 cuda，不可用时自动回退 CPU）
 - `RAWPIPE_MODELS_DIR`：换模型目录
@@ -147,16 +147,24 @@ python -m rawpipe serve                                # 浏览器实时对话�
 默认 `--tts-backend auto`：如果下过 torch 版模型，`session` / `serve` / `check tts` 会自动用 GPU；
 模型目录不存在时保持 sherpa CPU。
 
+中文默认用 **Kokoro-82M v1.1-zh**（100 个中文音色，默认 `zf_001`）；英语仍用 v1.0（`af_heart` 等）。
+v1.1-zh 没下时会自动退回 v1.0 的 `zf_xiaoxiao`。100 个音色的试听音频归档在
+`docs/tts-voices/v1_1_zh/`（浏览器打开 `index.html`）；CosyVoice3 对照实验见
+`docs/CosyVoice3-0.5B-本地试跑.md`。
+
 ```bash
-python scripts/download_models.py --only tts-torch   # 327MB 权重 + 8 个中文音色
+python scripts/download_models.py --only tts-torch-v11-zh   # 327MB 权重 + 100 个中文音色（394MB）
+python scripts/download_models.py --only tts-torch --only tts-en-voices   # 英语模式用的 v1.0 权重和音色
+python -m rawpipe check tts                                 # 生成全部音色试听，挑一个用 --speaker 固定
 python -m rawpipe --tts-backend torch session data/endpoint/e01.wav            # 强制 GPU
 python -m rawpipe --tts-backend torch --tts-device cpu session data/endpoint/e01.wav   # 强制 torch CPU（对照用）
 ```
 
-torch 版用的是同一份 Kokoro-82M、同一套音色名。它每句原始输出前后有约 0.4s / 0.7s 的数字静音，
-`KokoroTorchTTS` 会用 `trim_silence` 裁掉；不裁的话首字反而比 sherpa 慢。
-实测（2080 Ti）：3~33 字一句 56~109ms，sherpa CPU 是 383~1694ms；和 Qwen3-4B 共驻多占约 0.6GB 显存，
-并发时 TTS 98→150ms、LLM 首 token 只慢 6ms。逐项数据见 `docs/GPU-TTS实测与接入.md`。
+torch 版每句原始输出前后有约 0.4s / 0.7s 的数字静音，`KokoroTorchTTS` 会用 `trim_silence` 裁掉；
+不裁的话首字反而比 sherpa 慢。实测（2080 Ti）：3~33 字一句 56~109ms，sherpa CPU 是 383~1694ms；
+和 Qwen3-4B 共驻多占约 0.6GB 显存，并发时 TTS 98→150ms、LLM 首 token 只慢 6ms。
+v1.1-zh 的中英混排会额外接一个英语 G2P（`OK` 能读对，`Python` 仍不完美）；逐项数据见
+`docs/GPU-TTS实测与接入.md`。
 
 W1 每次运行输出到 `runs/<月日-时分秒>/`：`trace.jsonl`（每轮时间线）和 `reply_1.wav`…`reply_5.wav`。
 W2 的会话输出到 `runs/session/<时间戳>/`，多一个 `mic.wav`（模拟麦克风听到的声音，含回声）。
@@ -237,7 +245,7 @@ python -m rawpipe check asr --asr-2pass sensevoice               # 对比两遍�
 | 环节 | 中文（默认） | 英语 |
 |---|---|---|
 | ASR | 流式 Zipformer 中文 int8 | 流式 Zipformer 英语 int8（2023-06-26，lookahead 64 帧） |
-| TTS | kokoro 中文音色，默认 `zf_xiaoxiao` | kokoro 英语音色，默认 `af_heart`；可选 `am_adam`、`bf_emma` |
+| TTS | kokoro v1.1-zh 中文音色，默认 `zf_001`（没下 v1.1 时 v1.0 的 `zf_xiaoxiao`） | kokoro 英语音色，默认 `af_heart`；可选 `am_adam`、`bf_emma` |
 | 提示词 | 中文，不超过两句话 60 个字 | 英文，不超过两句话约 40 个词 |
 | 切句器 | 按字数切，首句最长 24 字 | 按词数切，首句最长 16 个词，不会把一个词切开 |
 

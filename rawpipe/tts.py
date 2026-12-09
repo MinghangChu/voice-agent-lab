@@ -14,7 +14,8 @@ LLM 还在生成后面的句子时，前面的已经在播了。
 
 两个真实现：
     SherpaTTS       sherpa-onnx 的 kokoro，CPU（W1/W2 原来的默认）
-    KokoroTorchTTS  官方 torch 实现的 Kokoro-82M，默认 GPU；同一份权重，实测快 7~16 倍。
+    KokoroTorchTTS  官方 torch 实现的 Kokoro-82M，默认 GPU；比 sherpa 快 7~16 倍。
+                    中文默认用 v1.1-zh（100 个音色），英语仍用 v1.0。
                     torch 版原始输出前后有约 0.4s / 0.7s 数字静音，合成后要 trim_silence。
 """
 
@@ -45,6 +46,13 @@ KOKORO_TORCH_REPO = "hexgrad/Kokoro-82M"
 KOKORO_TORCH_MODEL = "kokoro-v1_0.pth"
 KOKORO_TORCH_SAMPLE_RATE = 24000
 
+# Kokoro-82M v1.1-zh：中文专项（100 个中文音色 + 3 个英语女声）。模型文件名和 repo 名都不同；
+# misaki 的 ZHG2P 靠 repo_id 选 1.1 版分词，传错 repo 会整句乱码。英语仍用 v1.0（v1.1 只有女声）。
+KOKORO_V11_REPO = "hexgrad/Kokoro-82M-v1.1-zh"
+KOKORO_V11_MODEL = "kokoro-v1_1-zh.pth"
+KOKORO_V11_DIR = "tts-kokoro-v1_1-zh"
+DEFAULT_SPEAKER_V11 = "zf_001"
+
 # kokoro 读不了、会报警并跳过的符号。LLM 偶尔还是会输出它们，送进 TTS 前先去掉
 UNPRONOUNCEABLE = str.maketrans("", "", "“”‘’\"'《》「」『』【】()（）[]—…~`*#|\\<>")
 # 英语要留下撇号：删掉的话 don't、I'm 会被读错。其他符号照删
@@ -53,6 +61,40 @@ UNPRONOUNCEABLE_EN = str.maketrans("", "", "“”‘’\"《》「」『』【�
 
 def default_speaker(lang: str) -> str:
     return DEFAULT_SPEAKER_EN if lang == "en" else DEFAULT_SPEAKER
+
+
+def default_speaker_for(lang: str, v11_zh: bool = False) -> str:
+    """按语言和模型版本取默认音色：中文 v1.1 用 zf_001，v1.0 用 zf_xiaoxiao。"""
+    if lang == "en":
+        return DEFAULT_SPEAKER_EN
+    return DEFAULT_SPEAKER_V11 if v11_zh else DEFAULT_SPEAKER
+
+
+def has_v11_zh(model_dir: str | Path) -> bool:
+    """模型目录里是不是一份完整的 v1.1-zh 权重（config + kokoro-v1_1-zh.pth）。"""
+    d = Path(model_dir)
+    return (d / "config.json").is_file() and (d / KOKORO_V11_MODEL).is_file()
+
+
+def v11_zh_speakers(model_dir: str | Path) -> list[str]:
+    """v1.1-zh 的中文音色名（voices/ 下 zf_/zm_ 开头的 .pt）。"""
+    voices = Path(model_dir) / "voices"
+    return sorted(p.stem for p in voices.glob("*.pt") if p.stem.startswith(("zf_", "zm_")))
+
+
+def pick_torch_tts_dir(root: str | Path, lang: str = "zh", speaker: str | None = None) -> str:
+    """torch 后端用哪个模型目录。
+
+    中文默认 v1.1-zh（音色更多、中文 CER 略好）；以下情况用 v1.0：
+      - 英语（v1.1-zh 只有 3 个英语女声，项目现有的 af_heart 等音色都在 v1.0）；
+      - 显式指定的音色只在 v1.0 里存在（比如旧配置里的 zf_xiaoxiao）；
+      - v1.1-zh 权重没下齐。
+    """
+    if lang != "en":
+        v11 = Path(root) / KOKORO_V11_DIR
+        if has_v11_zh(v11) and (speaker is None or speaker in v11_zh_speakers(v11)):
+            return KOKORO_V11_DIR
+    return "tts-kokoro-82m-torch"
 
 
 def clean_for_tts(text: str, lang: str = "zh") -> str:
@@ -132,6 +174,9 @@ class SherpaTTS:
     def set_speaker(self, name: str) -> None:
         self.sid = KOKORO_ZH_SPEAKERS[name]
 
+    def list_speakers(self) -> list[str]:
+        return list(KOKORO_ZH_SPEAKERS)
+
     def synth_sync(self, text: str, should_stop=None) -> bytes:
         """同步合成整句，返回 PCM16。should_stop 返回 True 时让 generate 提前返回。"""
         calls = [0]
@@ -185,8 +230,12 @@ def trim_silence(x: np.ndarray, sample_rate: int, threshold_db: float = -45.0,
 class KokoroTorchTTS:
     """Kokoro-82M 的官方 torch 实现，默认放在 GPU 上。一句合成完再按帧吐出。
 
-    和 SherpaTTS 用的是同一份 Kokoro-82M 权重、同一套中文音色名（zf_xiaoxiao 等），
-    区别是走 torch + CUDA：
+    支持两份权重，按目录里的文件自动识别：
+      - v1.0（tts-kokoro-82m-torch/）：8 个中文音色（zf_xiaoxiao 等）。英语模式用这份。
+      - v1.1-zh（tts-kokoro-v1_1-zh/）：100 个中文音色（zf_001 等）。中文默认用这份；
+        中英混排会额外接一个英语 G2P，否则 ZHG2P 会把英文词删掉。
+
+    两份权重都走 torch + CUDA：
       - 实测 3~33 字一句 56~109ms（2080 Ti），比 sherpa CPU 快 7~16 倍；
       - 非自回归，整句一次前向，所以停止开关也只能在一句合成完之后生效；
         不过一句只要约 0.1s，比 sherpa 的 0.5~1.8s 短很多；
@@ -194,8 +243,9 @@ class KokoroTorchTTS:
       - 和本项目的 Qwen3-4B 共驻约多占 0.6GB 显存，实测并发时 TTS 98→150ms，
         LLM 首 token 只慢 6ms。
 
-    模型目录（tts-kokoro-82m-torch/）需要包含 kokoro-v1_0.pth、config.json 和
-    voices/<音色>.pt；scripts/download_models.py --only tts-torch 会下齐 8 个中文音色。
+    模型目录需要包含 weights、config.json 和 voices/<音色>.pt：
+      scripts/download_models.py --only tts-torch        # v1.0，8 个中文音色
+      scripts/download_models.py --only tts-torch-v11-zh # v1.1-zh，100 个中文音色
     """
 
     sample_rate = KOKORO_TORCH_SAMPLE_RATE
@@ -217,6 +267,11 @@ class KokoroTorchTTS:
         config = json.loads((d / "config.json").read_text(encoding="utf-8"))
         self._torch = torch
         self._model_dir = d
+        self.lang = lang
+        self.v11_zh = lang != "en" and has_v11_zh(d)
+        repo_id = KOKORO_V11_REPO if self.v11_zh else KOKORO_TORCH_REPO
+        model_file = KOKORO_V11_MODEL if self.v11_zh else KOKORO_TORCH_MODEL
+        self._repo_id = repo_id
         self.device = device
         self.speed = speed
         self.trim_db = trim_db
@@ -227,14 +282,22 @@ class KokoroTorchTTS:
             warnings.filterwarnings("ignore", message="dropout option adds dropout after all but last recurrent layer")
             warnings.filterwarnings("ignore", message="`torch.nn.utils.weight_norm` is deprecated")
             try:
-                self._model = KModel(repo_id=KOKORO_TORCH_REPO, config=config,
-                                     model=str(d / KOKORO_TORCH_MODEL)).to(device).eval()
+                self._model = KModel(repo_id=repo_id, config=config,
+                                     model=str(d / model_file)).to(device).eval()
             except torch.cuda.OutOfMemoryError as e:
                 raise RuntimeError(
                     "Kokoro 上 GPU 时显存不足；用 --tts-device cpu，或先给显存腾位置") from e
-        self.lang = lang
+        # v1.1-zh 的 ZHG2P 会把英文词删掉，除非给一个英语 G2P。英语音色走 v1.0，不需要
+        en_callable = None
+        if self.v11_zh:
+            try:
+                en_pipeline = KPipeline(lang_code="a", repo_id=repo_id, model=False)
+                en_callable = lambda text: next(en_pipeline(text)).phonemes  # noqa: E731
+            except Exception as exc:  # 缺 spacy 英语模型时不影响纯中文
+                print(f"[TTS] 英语 G2P 不可用（{exc}）；中英混排里的英文会被跳过", flush=True)
         # 英语走 misaki 的英语 G2P（美式 b / 英式 a，按音色定），中文走 z
-        self._pipeline = KPipeline(lang_code="z", repo_id=KOKORO_TORCH_REPO, model=self._model)
+        self._pipeline = KPipeline(lang_code="z", repo_id=repo_id, model=self._model,
+                                   en_callable=en_callable)
         self._voice = None
         self.speaker = ""
         self.set_speaker(speaker)
@@ -247,15 +310,22 @@ class KokoroTorchTTS:
             self.synth_sync("你好。" if lang == "zh" else "Hello.")
 
     def set_speaker(self, name: str) -> None:
-        table = KOKORO_EN_SPEAKERS if self.lang == "en" else KOKORO_ZH_SPEAKERS
-        if name not in table:
-            raise ValueError(f"未知的 kokoro {'英' if self.lang == 'en' else '中'}语音色 {name!r}；"
-                             f"可选：{', '.join(table)}")
         if self.lang == "en":
+            if name not in KOKORO_EN_SPEAKERS:
+                raise ValueError(f"未知的 kokoro 英语音色 {name!r}；"
+                                 f"可选：{', '.join(KOKORO_EN_SPEAKERS)}")
             from kokoro import KPipeline
 
             # 音色决定口音：美式音色用 b，英式音色用 a
-            self._pipeline = KPipeline(lang_code=table[name], repo_id=KOKORO_TORCH_REPO, model=self._model)
+            self._pipeline = KPipeline(lang_code=KOKORO_EN_SPEAKERS[name], repo_id=self._repo_id,
+                                       model=self._model)
+        elif self.v11_zh:
+            names = v11_zh_speakers(self._model_dir)
+            if name not in names:
+                raise ValueError(f"未知的 v1.1-zh 音色 {name!r}；可选：{', '.join(names)}")
+        elif name not in KOKORO_ZH_SPEAKERS:
+            raise ValueError(f"未知的 kokoro 中文音色 {name!r}；v1.1-zh 的音色（zf_001 等）需要先下 "
+                             f"--only tts-torch-v11-zh 的模型。可选：{', '.join(KOKORO_ZH_SPEAKERS)}")
         path = self._model_dir / "voices" / f"{name}.pt"
         if not path.is_file():
             raise FileNotFoundError(
@@ -265,6 +335,14 @@ class KokoroTorchTTS:
             raise ValueError(f"音色文件格式不对：{path}")
         self._voice = voice
         self.speaker = name
+
+    def list_speakers(self) -> list[str]:
+        """当前这份权重可用的音色名（check tts 用来生成试听）。"""
+        if self.lang == "en":
+            return list(KOKORO_EN_SPEAKERS)
+        if self.v11_zh:
+            return v11_zh_speakers(self._model_dir)
+        return list(KOKORO_ZH_SPEAKERS)
 
     def synth_sync(self, text: str, should_stop=None) -> bytes:
         """同步合成整句，返回 PCM16。should_stop 为 True 时丢掉还没吐出的音频。"""

@@ -13,14 +13,18 @@ sherpa_onnx==2.0.3
 onnxruntime==1.23.2
 # GPU 版 TTS：官方 torch 实现的 Kokoro-82M（--tts-backend torch）。
 # kokoro 依赖 misaki[en]，会带上 spacy / phonemizer 等；中文路径不直接用它们，
-# 但 kokoro/pipeline.py 顶层会 import misaki.en。模型权重用 scripts/download_models.py --only tts-torch 下。
+# 但 kokoro/pipeline.py 顶层会 import misaki.en。模型权重用 scripts/download_models.py 下：
+#   --only tts-torch        v1.0（英语模式用）
+#   --only tts-torch-v11-zh v1.1-zh（中文默认，100 个音色）
 kokoro==0.9.4
 misaki==0.9.4
-# misaki.zh 的中文 G2P 依赖。没装 pypinyin-dict：v1.0 走 legacy G2P，用不到它那份 734MB 的词表。
+# misaki.zh 的中文 G2P 依赖。pypinyin-dict 是 v1.1-zh 的 ZHG2P(version='1.1') 词表（wheel 9MB，
+# 运行时加载的是 large_pinyin）；v1.0 的 legacy G2P 不需要它。
 cn2an==0.5.24
 jieba==0.42.1
 ordered-set==4.1.0
 pypinyin==0.55.0
+pypinyin-dict==0.9.0
 numpy==2.2.6
 # 语义端点模型（W11，--eot-model voxturn）：官方推理代码用 peft 加载 LoRA。
 # 只在开了 --eot-model 时导入；不给 --eot-model 的命令不依赖它。

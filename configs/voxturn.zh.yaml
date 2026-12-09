@@ -31,10 +31,12 @@ server:
 tts:
   # ---------------------------------------------------------------- 语音合成
   # kokoro 的音色，等价于 --speaker。
-  # 不写或写 null：按语言取默认，中文是 zf_xiaoxiao，英语是 af_heart。
-  # 中文可选：zf_xiaobei、zf_xiaoni、zf_xiaoxiao、zf_xiaoyi、zm_yunjian、zm_yunxi、zm_yunxia、zm_yunyang；
+  # 不写或写 null：按语言取默认，中文是 zf_001（v1.1-zh），英语是 af_heart（v1.0）。
+  # 中文 v1.1-zh 可选 zf_001~zf_099、zm_009~zm_100（共 100 个，运行 check tts 生成全部试听）；
+  # 中文 v1.0（没下 v1.1-zh 时）：zf_xiaobei、zf_xiaoni、zf_xiaoxiao、zf_xiaoyi、
+  #   zm_yunjian、zm_yunxi、zm_yunxia、zm_yunyang；
   # 英语可选：af_heart、am_adam、bf_emma。
-  speaker: zf_xiaoxiao
+  speaker: zf_001
   # 用哪种实现来合成，等价于 --tts-backend。
   #   auto：有 GPU 版模型就用 GPU，没有就用 CPU 版（默认）；
   #   sherpa：CPU 版，较慢；

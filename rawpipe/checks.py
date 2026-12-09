@@ -131,13 +131,14 @@ async def check_llm(root: Path) -> None:
 
 
 async def check_tts(root: Path, speaker: str, out: Path,
-                    backend: str = "sherpa", device: str = "cuda") -> None:
-    """3c：合成几句，测合成耗时和速度；顺便把 8 个中文音色各合成一句供试听。"""
-    from .tts import KOKORO_ZH_SPEAKERS, KokoroTorchTTS, SherpaTTS
+                    backend: str = "sherpa", device: str = "cuda",
+                    tts_dir: str = "tts-kokoro-82m-torch") -> None:
+    """3c：合成几句，测合成耗时和速度；顺便把当前模型的全部音色各合成一句供试听。"""
+    from .tts import KokoroTorchTTS, SherpaTTS
 
     t0 = now()
     if backend == "torch":
-        tts = KokoroTorchTTS(root / "tts-kokoro-82m-torch", speaker=speaker, device=device)
+        tts = KokoroTorchTTS(root / tts_dir, speaker=speaker, device=device)
         print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，设备 {tts.device}")
     else:
         tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
@@ -149,9 +150,10 @@ async def check_tts(root: Path, speaker: str, out: Path,
         sec = now() - t0
         audio = len(pcm) / 2 / tts.sample_rate
         print(f"  {len(text):2d}字 合成 {sec * 1000:6.0f}ms → 音频 {audio:4.1f}s（RTF {sec / audio:.3f}） {text[:14]}…")
-    print("\n8 个中文音色（同一句话），请试听后选一个：")
+    names = tts.list_speakers()
+    print(f"\n{len(names)} 个音色（同一句话），请试听后选一个：")
     text = "你好，我是一个语音助手，很高兴认识你。"
-    for name in KOKORO_ZH_SPEAKERS:
+    for name in names:
         tts.set_speaker(name)
         pcm = tts.synth_sync(text)
         w = WaveWriter(out / f"voice_{name}.wav", tts.sample_rate)
@@ -161,12 +163,13 @@ async def check_tts(root: Path, speaker: str, out: Path,
 
 
 def make_questions(root: Path, speaker: str, out: Path,
-                   backend: str = "sherpa", device: str = "cuda") -> None:
+                   backend: str = "sherpa", device: str = "cuda",
+                   tts_dir: str = "tts-kokoro-82m-torch") -> None:
     """用 kokoro 把 5 个问题合成 16k 单声道 WAV，当作用户说的话。"""
     from .tts import KokoroTorchTTS, SherpaTTS
 
     if backend == "torch":
-        tts = KokoroTorchTTS(root / "tts-kokoro-82m-torch", speaker=speaker, device=device)
+        tts = KokoroTorchTTS(root / tts_dir, speaker=speaker, device=device)
     else:
         tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
     out.mkdir(parents=True, exist_ok=True)

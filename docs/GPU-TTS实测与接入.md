@@ -62,8 +62,9 @@ torch 版原始输出每句带约 **0.39~0.41s 前静音 + 0.69~0.81s 后静音*
 ### 中英混排
 
 v1.0 的 legacy G2P 会把 `Python` / `OK` / `AI` 原样留在音素串里，不会转成英文 IPA，
-发音可能不对；纯中文回复不受影响。要处理可以换 `Kokoro-82M-v1.1-zh`（音色名会变成
-`zf_001` 这类），或额外做英文 G2P。
+发音可能不对；纯中文回复不受影响。2026-12-09 起中文默认换成了 `Kokoro-82M-v1.1-zh`
+（音色名 `zf_001` 这类），并按官方 `make_zh.py` 接了英语 G2P：`OK` 能读对，`Python` 仍不完美。
+细节见文末「2026-12-09：中文默认切到 v1.1-zh」。
 
 ## 接入
 
@@ -94,3 +95,22 @@ python -m rawpipe --tts-backend torch run
   pypinyin、jieba、cn2an。
 - 非自回归，停止开关只能在整句合成完后生效；单句 0.06~0.11s，实际影响很小。
 - 音质还没有经过人耳判断。试听文件可用 `python -m rawpipe --tts-backend torch check tts` 生成。
+
+## 2026-12-09：中文默认切到 v1.1-zh
+
+- 模型换成 `hexgrad/Kokoro-82M-v1.1-zh`（Apache 2.0，394MB）：100 个中文音色 + 3 个英语女声。
+  同一批 5 句用 SenseVoice 转写算 CER：中文 8.3~12.7%（v1.0 `zf_xiaoxiao` 11.8%），
+  耗时和显存与 v1.0 持平（75~124ms/句，共驻多占约 0.6GB）。
+- 两个坑：`KPipeline` 必须传 `repo_id=hexgrad/Kokoro-82M-v1.1-zh`（misaki 的 ZHG2P 靠它选 1.1 版分词，
+  传错整句乱码），并给 `en_callable`（英语 G2P），否则中英混排里的英文会被删掉。补上后 `OK` 能读对，
+  `Python` 仍不完美。v1.1 还需要 `pypinyin-dict`（9MB wheel）。
+- 英语仍用 v1.0：v1.1 只有 `af_maple` / `af_sol` / `bf_vale` 三个英语女声，项目现有的
+  `af_heart` / `am_adam` / `bf_emma` 都在 v1.0。
+- 接入：`--speaker` 不传时中文取 `zf_001`；显式指定 v1.0 音色（如 `zf_xiaoxiao`）会自动用 v1.0 权重；
+  `make-questions` 仍固定用 v1.0，避免已有提问音频随实现变化。
+- 100 个中文音色的试听音频已归档到 [docs/tts-voices/v1_1_zh/](tts-voices/v1_1_zh/README.md)
+  （浏览器打开 `index.html` 可逐个试听并按名称过滤），避免 `runs/` 清理后丢失。
+- 同日还测了 CosyVoice3-0.5B 作对照：CER 中文 2.2%、纯英文 0%、混排 13.6%，内容准确率最好；
+  但 2080 Ti 上 RTF 0.72~0.99、流式首块 1.8~3.6s、峰值显存 5.23GB，和 Qwen3-4B 无法共驻，暂不接入。
+  权重和运行环境**保留**（后续用它离线构造测试集），路径与复现步骤见
+  [CosyVoice3-0.5B 本地试跑](CosyVoice3-0.5B-本地试跑.md)。

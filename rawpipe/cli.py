@@ -1,6 +1,6 @@
 """命令行入口。
 
-    python -m rawpipe check tts                步骤 3c：单独验证 TTS（并生成 8 个音色的试听音频）
+    python -m rawpipe check tts                步骤 3c：单独验证 TTS（并生成全部音色的试听音频）
     python -m rawpipe make-questions           用 kokoro 生成 5 段提问音频
     python -m rawpipe check asr                步骤 3a：单独验证 ASR
     python -m rawpipe check llm                步骤 3b：单独验证 LLM
@@ -28,7 +28,8 @@ from pathlib import Path
 from . import __version__, checks, evals
 from .audio import read_wav_16k_mono
 from .config import EOTPolicy, RawpipeConfig, SessionConfig, find_config_path, load_config
-from .tts import KOKORO_TORCH_MODEL
+from .tts import (KOKORO_TORCH_MODEL, KOKORO_V11_DIR, KOKORO_V11_MODEL,
+                  default_speaker_for, pick_torch_tts_dir)
 from . import server
 from .services import Services
 from .session import run_session
@@ -49,12 +50,15 @@ def require_models(root: Path, *subs: str) -> None:
             sys.exit(f"找不到模型目录 {root / sub}，先运行 python scripts/download_models.py")
 
 
-def resolve_tts_backend(root: Path, requested: str) -> str:
+def resolve_tts_backend(root: Path, requested: str, lang: str = "zh",
+                        speaker: str | None = None) -> str:
     """auto：有 torch 版模型和依赖就用 torch（GPU），否则保持 sherpa（CPU）。"""
     if requested != "auto":
         return requested
-    d = root / "tts-kokoro-82m-torch"
-    if not (d / "config.json").is_file() or not (d / KOKORO_TORCH_MODEL).is_file():
+    d = root / pick_torch_tts_dir(root, lang, speaker)
+    model_ok = (d / "config.json").is_file() and (
+        (d / KOKORO_TORCH_MODEL).is_file() or (d / KOKORO_V11_MODEL).is_file())
+    if not model_ok:
         return "sherpa"
     try:
         import kokoro  # noqa: F401
@@ -77,22 +81,26 @@ def build_services(args: argparse.Namespace):
 
     root = models_dir(args)
     lang = getattr(args, "lang", "zh") or "zh"
-    backend = resolve_tts_backend(root, getattr(args, "tts_backend", "auto"))
+    backend = resolve_tts_backend(root, getattr(args, "tts_backend", "auto"), lang, args.speaker)
     if lang == "en" and backend != "torch":
         # 英语音色只有 torch 版的音色文件；sherpa 那份是按中文配置的（cmn + 中文数字规则）
         sys.exit("英语目前只支持 torch 版 kokoro：模型没下齐的话先运行 "
                  "python scripts/download_models.py --only tts-torch --only tts-en-voices")
-    tts_dir = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
+    if backend == "torch":
+        tts_dir = pick_torch_tts_dir(root, lang, args.speaker)
+    else:
+        tts_dir = "tts-kokoro-multi-lang-v1_0"
+    speaker = args.speaker or default_speaker_for(lang, tts_dir == KOKORO_V11_DIR)
     asr_dir = "asr-zipformer-en-int8" if lang == "en" else "asr-zipformer-zh-int8"
     require_models(root, asr_dir, tts_dir, "llm-qwen3-4b-instruct-2507")
 
     def make_tts():
         if backend == "torch":
             from .tts import KokoroTorchTTS
-            return KokoroTorchTTS(root / tts_dir, speaker=args.speaker, lang=lang,
+            return KokoroTorchTTS(root / tts_dir, speaker=speaker, lang=lang,
                                   device=getattr(args, "tts_device", "cuda"))
         from .tts import SherpaTTS
-        return SherpaTTS(root / tts_dir, speaker=args.speaker)
+        return SherpaTTS(root / tts_dir, speaker=speaker)
 
     services = []
     for name, fn in (
@@ -137,11 +145,14 @@ def build_stt2(args: argparse.Namespace):
 def cmd_check(args: argparse.Namespace) -> None:
     root = models_dir(args)
     if args.what == "tts":
-        backend = resolve_tts_backend(root, args.tts_backend)
-        sub = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
-        require_models(root, sub)
-        asyncio.run(checks.check_tts(root, args.speaker, Path(args.out),
-                                     backend=backend, device=args.tts_device))
+        lang = getattr(args, "lang", "zh") or "zh"
+        backend = resolve_tts_backend(root, args.tts_backend, lang, args.speaker)
+        tts_dir = (pick_torch_tts_dir(root, lang, args.speaker) if backend == "torch"
+                   else "tts-kokoro-multi-lang-v1_0")
+        speaker = args.speaker or default_speaker_for(lang, tts_dir == KOKORO_V11_DIR)
+        require_models(root, tts_dir)
+        asyncio.run(checks.check_tts(root, speaker, Path(args.out), backend=backend,
+                                     device=args.tts_device, tts_dir=tts_dir))
     elif args.what == "asr":
         require_models(root, "asr-zipformer-zh-int8")
         asyncio.run(checks.check_asr(root, Path(args.questions), realtime=not args.no_realtime,
@@ -159,11 +170,19 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_make_questions(args: argparse.Namespace) -> None:
     root = models_dir(args)
-    backend = resolve_tts_backend(root, args.tts_backend)
-    sub = "tts-kokoro-82m-torch" if backend == "torch" else "tts-kokoro-multi-lang-v1_0"
-    require_models(root, sub)
-    checks.make_questions(root, args.speaker, Path(args.out),
-                          backend=backend, device=args.tts_device)
+    lang = getattr(args, "lang", "zh") or "zh"
+    backend = resolve_tts_backend(root, args.tts_backend, lang, args.speaker)
+    # 已有 W1 测试音频是按 v1.0 音色生成的：v1.0 可用时继续用它，避免测试集随实现变化；
+    # 只下了 v1.1-zh 的新环境则用 v1.1 的默认音色，不要白白退回 sherpa
+    speaker = args.speaker
+    if speaker is None:
+        v10_ok = (root / "tts-kokoro-82m-torch" / KOKORO_TORCH_MODEL).is_file()
+        speaker = default_speaker_for(lang, v11_zh=not (backend != "torch" or v10_ok))
+    tts_dir = (pick_torch_tts_dir(root, lang, speaker) if backend == "torch"
+               else "tts-kokoro-multi-lang-v1_0")
+    require_models(root, tts_dir)
+    checks.make_questions(root, speaker, Path(args.out),
+                          backend=backend, device=args.tts_device, tts_dir=tts_dir)
 
 
 def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
@@ -176,7 +195,8 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap.add_argument("--lang", choices=["zh", "en"], default="zh",
                     help="对话语言（默认 zh）。en 换成英语流式识别、英语音色和英语提示词，"
                          "切句器按词切；模型要先下好（见 README「英语模式」）")
-    ap.add_argument("--speaker", help="kokoro 音色（默认：中文 zf_xiaoxiao，英语 af_heart）")
+    ap.add_argument("--speaker", help="kokoro 音色（默认：中文 zf_001，没下 v1.1-zh 时 zf_xiaoxiao；"
+                                      "英语 af_heart。v1.1-zh 可选 zf_001~、zm_00x，见 check tts）")
     ap.add_argument("--tts-backend", choices=["auto", "sherpa", "torch"], default="auto",
                     help="TTS 后端：auto（有 torch 模型就用 GPU，否则 sherpa）/ sherpa（CPU）/ torch（GPU）")
     ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"], default="cuda",
@@ -216,9 +236,7 @@ def main() -> None:
         sys.exit(f"配置读取失败：{exc}")
 
     args = build_parser(cfg).parse_args()
-    if args.speaker is None:
-        from .tts import default_speaker
-        args.speaker = default_speaker(args.lang)
+    # --speaker 保持 None：由各命令按后端/模型版本决定默认值（v1.1-zh 与 v1.0 音色名不通用）
     args.fn(args)
 
 

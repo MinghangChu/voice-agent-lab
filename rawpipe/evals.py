@@ -18,6 +18,7 @@ import numpy as np
 
 from .audio import FRAME_SEC, SAMPLE_RATE, WaveWriter, iter_frames, read_wav_16k_mono, resample
 from .checks import cer, wer
+from . import model_dirs
 from .config import SessionConfig
 from .endpoint import Endpointer, segments_from_flags
 from .services import Services
@@ -189,7 +190,7 @@ def make_endpoint_set(root: Path, out: Path) -> dict:
     """生成端点集：30 个单句 WAV、一条拼好的长音频 session.wav、oracle。"""
     from .tts import SherpaTTS
 
-    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=ASSISTANT_VOICE)
+    tts = SherpaTTS(root / model_dirs.TTS_SHERPA, speaker=ASSISTANT_VOICE)
     out.mkdir(parents=True, exist_ok=True)
     lead = gap = 2.0                       # 句首留 2 秒，句间隔 2 秒
     session = bytearray(silence(lead))
@@ -204,7 +205,7 @@ def make_endpoint_set(root: Path, out: Path) -> dict:
             "file": f"e{i:02d}.wav", "text": text.replace("|", ""), "has_pause": pause is not None,
             "pause_sec": pause, "speaker": USER_VOICES[(i - 1) % len(USER_VOICES)],
             "start": round(t, 3), "end": round(t + dur, 3),
-            "clip_speech": oracle_segments(root / "vad-silero" / "model.onnx", pcm),   # 这一句自己里面的语音段
+            "clip_speech": oracle_segments(root / model_dirs.VAD / "model.onnx", pcm),   # 这一句自己里面的语音段
         })
         session += pcm
         t += dur
@@ -213,7 +214,7 @@ def make_endpoint_set(root: Path, out: Path) -> dict:
     write_wav(out / "session.wav", bytes(session))
 
     ds = {"utterances": utterances, "seconds": round(t, 3),
-          "speech": oracle_segments(root / "vad-silero" / "model.onnx", bytes(session))}
+          "speech": oracle_segments(root / model_dirs.VAD / "model.onnx", bytes(session))}
     for u in ds["utterances"]:             # 每一句真实的开口、说完时刻
         segs = [s for s in ds["speech"] if s[1] > u["start"] - 0.05 and s[0] < u["end"] + 0.3]
         u["speech_start"], u["speech_end"] = (round(segs[0][0], 3), round(segs[-1][1], 3)) if segs else (None, None)
@@ -356,7 +357,7 @@ def make_bargein_set(root: Path, out: Path) -> list[dict]:
     """生成打断集：每例一句提问、一句插话。同一个例子里两句话是同一个音色（都是用户说的）。"""
     from .tts import SherpaTTS
 
-    tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=ASSISTANT_VOICE)
+    tts = SherpaTTS(root / model_dirs.TTS_SHERPA, speaker=ASSISTANT_VOICE)
     out.mkdir(parents=True, exist_ok=True)
     cases = []
     for i, (question, interrupt, offset) in enumerate(BARGEIN_SET, 1):

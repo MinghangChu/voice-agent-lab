@@ -29,6 +29,7 @@ from typing import AsyncIterator, Protocol
 import numpy as np
 
 from .audio import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames
+from .model_dirs import TTS_TORCH, TTS_TORCH_ZH
 from .tracing import now
 
 # kokoro-multi-lang-v1_0 的中文音色（编号见 sherpa-onnx 文档）
@@ -50,7 +51,7 @@ KOKORO_TORCH_SAMPLE_RATE = 24000
 # misaki 的 ZHG2P 靠 repo_id 选 1.1 版分词，传错 repo 会整句乱码。英语仍用 v1.0（v1.1 只有女声）。
 KOKORO_V11_REPO = "hexgrad/Kokoro-82M-v1.1-zh"
 KOKORO_V11_MODEL = "kokoro-v1_1-zh.pth"
-KOKORO_V11_DIR = "tts-kokoro-v1_1-zh"
+KOKORO_V11_DIR = TTS_TORCH_ZH
 DEFAULT_SPEAKER_V11 = "zf_001"
 
 # kokoro 读不了、会报警并跳过的符号。LLM 偶尔还是会输出它们，送进 TTS 前先去掉
@@ -94,7 +95,7 @@ def pick_torch_tts_dir(root: str | Path, lang: str = "zh", speaker: str | None =
         v11 = Path(root) / KOKORO_V11_DIR
         if has_v11_zh(v11) and (speaker is None or speaker in v11_zh_speakers(v11)):
             return KOKORO_V11_DIR
-    return "tts-kokoro-82m-torch"
+    return TTS_TORCH
 
 
 def clean_for_tts(text: str, lang: str = "zh") -> str:

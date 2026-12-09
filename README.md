@@ -28,11 +28,12 @@
 voice-agent-lab/
 ├── rawpipe/                 管道实现
 │   ├── audio.py             音频格式、定长帧、WAV 读写、重采样
-│   ├── config.py            会话参数的类型定义；YAML 配置文件
+│   ├── config.py            会话参数和服务的构造参数；YAML 配置文件
 │   ├── tracing.py           埋点与耗时表
 │   ├── sentence.py          流式切句器
 │   ├── sources.py           音频输入端接口
-│   ├── services.py          一次会话用到的全部服务
+│   ├── services.py          服务的构造工厂：按参数建出识别、生成、合成、端点检测等服务
+│   ├── model_dirs.py        模型目录名
 │   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
 │   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen
@@ -245,7 +246,7 @@ python -m rawpipe check asr --asr-2pass sensevoice               # 对比两遍�
 | 环节 | 中文（默认） | 英语 |
 |---|---|---|
 | ASR | 流式 Zipformer 中文 int8 | 流式 Zipformer 英语 int8（2023-06-26，lookahead 64 帧） |
-| TTS | kokoro v1.1-zh 中文音色，默认 `zf_001`（没下 v1.1 时 v1.0 的 `zf_xiaoxiao`） | kokoro 英语音色，默认 `af_heart`；可选 `am_adam`、`bf_emma` |
+| TTS | kokoro v1.1-zh 中文音色，默认 `zf_001`（没下 v1.1 时 v1.0 的 `zf_xiaoxiao`） | kokoro v1.0 英语音色，默认 `af_heart`；可选 `am_adam`、`bf_emma` |
 | 提示词 | 中文，不超过两句话 60 个字 | 英文，不超过两句话约 40 个词 |
 | 切句器 | 按字数切，首句最长 24 字 | 按词数切，首句最长 16 个词，不会把一个词切开 |
 

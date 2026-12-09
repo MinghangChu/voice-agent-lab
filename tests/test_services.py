@@ -1,0 +1,110 @@
+"""服务工厂：按构造参数建出各项服务。不需要任何模型，也不导入 torch。"""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+from rawpipe import model_dirs
+from rawpipe.config import ServicesConfig
+from rawpipe.llm import FakeLLM
+from rawpipe.services import (
+    ServiceSetupError,
+    build_services,
+    build_stt,
+    build_tts,
+    build_two_pass,
+    build_vad,
+    resolve_tts_backend,
+)
+from rawpipe.stt import FakeSTT
+from rawpipe.tts import FakeTTS, KOKORO_TORCH_MODEL
+from rawpipe.vad import EnergyVAD, FakeVAD, SileroVAD
+
+
+def torch_model(root: Path, name: str = "tts-kokoro-82m-torch") -> None:
+    (root / name).mkdir(parents=True)
+    (root / name / "config.json").write_text("{}")
+    (root / name / KOKORO_TORCH_MODEL).write_bytes(b"")
+
+
+@pytest.fixture
+def kokoro_module(monkeypatch):
+    """让「装了 kokoro 依赖」成立，不真的导入 torch。"""
+    monkeypatch.setitem(sys.modules, "kokoro", object())
+
+
+def test_fake_services_load_no_model(tmp_path):
+    services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy"))
+    assert isinstance(services.stt, FakeSTT) and isinstance(services.llm, FakeLLM) and isinstance(services.tts, FakeTTS)
+    assert isinstance(services.vad, EnergyVAD)
+    assert services.two_pass is None and services.eot is None
+
+
+def test_vad_kinds(tmp_path, monkeypatch):
+    config = ServicesConfig(models_root=tmp_path, vad="energy")
+    assert isinstance(build_vad(config), EnergyVAD)
+
+    config = ServicesConfig(models_root=tmp_path, vad="fake", vad_script="1-3,6-8.5")
+    fake = build_vad(config)
+    assert isinstance(fake, FakeVAD) and fake.segments == [(1.0, 3.0), (6.0, 8.5)]
+
+    with pytest.raises(ServiceSetupError, match="vad-silero"):
+        build_vad(ServicesConfig(models_root=tmp_path))
+
+    import onnxruntime as ort
+
+    class Session:
+        def __init__(self, path, opts, providers):
+            self.path = path
+
+    monkeypatch.setattr(ort, "InferenceSession", Session)
+    (tmp_path / "vad-silero").mkdir()
+    (tmp_path / "vad-silero" / "model.onnx").write_bytes(b"")
+    silero = build_vad(ServicesConfig(models_root=tmp_path, vad_threshold=0.7))
+    assert isinstance(silero, SileroVAD) and silero.threshold == 0.7
+    assert silero._sess.path == str(tmp_path / "vad-silero" / "model.onnx")
+
+
+def test_fake_vad_needs_a_script(tmp_path):
+    with pytest.raises(ServiceSetupError, match="vad-script"):
+        build_vad(ServicesConfig(models_root=tmp_path, vad="fake"))
+
+
+def test_auto_backend_uses_torch_only_when_the_model_and_dependency_exist(tmp_path, kokoro_module):
+    config = ServicesConfig(models_root=tmp_path)
+    assert resolve_tts_backend(config) == "sherpa"
+    torch_model(tmp_path)
+    assert resolve_tts_backend(config) == "torch"
+    assert resolve_tts_backend(ServicesConfig(models_root=tmp_path, tts_backend="sherpa")) == "sherpa"
+
+
+def test_auto_backend_without_the_kokoro_dependency(tmp_path, capsys, monkeypatch):
+    torch_model(tmp_path)
+    monkeypatch.setitem(sys.modules, "kokoro", None)      # 没装这个依赖
+    assert resolve_tts_backend(ServicesConfig(models_root=tmp_path)) == "sherpa"
+    assert "找不到 kokoro 依赖" in capsys.readouterr().err
+
+
+def test_english_needs_the_torch_backend(tmp_path):
+    with pytest.raises(ServiceSetupError, match="英语"):
+        build_tts(ServicesConfig(models_root=tmp_path, lang="en", tts_backend="sherpa"))
+
+
+def test_paraformer_is_chinese_only(tmp_path):
+    with pytest.raises(ServiceSetupError, match="Paraformer"):
+        build_two_pass(ServicesConfig(models_root=tmp_path, lang="en", asr_two_pass="paraformer"))
+
+
+def test_missing_model_directory_is_named(tmp_path):
+    with pytest.raises(ServiceSetupError, match="asr-zipformer-zh-int8"):
+        build_stt(ServicesConfig(models_root=tmp_path))
+
+
+def test_model_directories_match_the_download_script():
+    spec = importlib.util.spec_from_file_location("download_models", Path(__file__).parents[1] / "scripts" / "download_models.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    downloaded = {subdir for subdir, _ in script.GROUPS.values()}
+    assert downloaded == set(model_dirs.all_directories())

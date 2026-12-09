@@ -1,7 +1,8 @@
 # rawpipe 配置
 
-入口在 `rawpipe.cli.main()`：先扫 `--config` 或环境变量 `RAWPIPE_CONFIG`，读 YAML，再作为
-argparse 默认值。优先级：
+入口在 `rawpipe.cli.main()`：先扫 `--config` 或环境变量 `RAWPIPE_CONFIG`，读 YAML，再和命令行合并
+（`rawpipe/cli.py` 的 `session_config`、`services_config`）。YAML 只写要改的项，默认值在
+`rawpipe/config.py` 的 `SessionConfig` 和 `ServicesConfig` 里。优先级：
 
 ```
 命令行显式参数  >  --config / RAWPIPE_CONFIG  >  代码默认值

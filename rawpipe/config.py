@@ -1,11 +1,12 @@
 """配置：会话参数的类型定义，以及 YAML 配置文件。
 
-会话参数只有一个定义处：`SessionConfig`，默认值和取值范围都写在它里面。
+参数各有一个定义处：`SessionConfig`（会话参数）和 `ServicesConfig`（服务的构造参数），
+默认值和取值范围都写在它们里面。
 
 YAML 配置只表示「改了哪几项」，本身不带默认值。入口在 `rawpipe.cli.main()`：先扫描
-`--config` / RAWPIPE_CONFIG，读入配置，再和命令行合并（`cli.session_config`）。优先级：
+`--config` / RAWPIPE_CONFIG，读入配置，再和命令行合并（`cli.session_config`、`cli.services_config`）。优先级：
 
-    命令行显式参数  >  --config / RAWPIPE_CONFIG  >  SessionConfig 的默认值
+    命令行显式参数  >  --config / RAWPIPE_CONFIG  >  类型定义里的默认值
 
 示例：
 
@@ -19,6 +20,7 @@ YAML 配置只表示「改了哪几项」，本身不带默认值。入口在 `r
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from pathlib import Path
 from typing import Literal
 
@@ -105,6 +107,56 @@ class SessionConfig(_Model):
         return self
 
 
+# ---------------------------------------------------------------- 服务的构造参数
+
+class ServicesConfig(_Model):
+    """构造一次会话的各项服务要用到的参数。
+
+    models_root      模型根目录
+    lang             对话语言：决定识别模型、音色和提示词
+    fake             用假服务，不加载任何模型
+    vad              语音活动检测的实现；fake 按脚本返回结果，只用于测试
+    vad_threshold    Silero 判「有声」的概率门槛
+    vad_script       vad 为 fake 时哪几段时间是语音，比如 "1-3,6-8.5"
+    tts_backend      合成后端：auto 表示有 torch 版模型和依赖就用 GPU，否则用 sherpa（CPU）
+    tts_device       torch 后端跑在哪里；cuda 不可用时自动回退 CPU
+    speaker          音色；None 表示按语言和模型版本取默认
+    long_replies     用长回答的提示词（打断评测需要）
+    asr_two_pass     二次识别的离线模型；none 表示只用流式识别
+    asr_threads      二次识别的线程数
+    asr_itn          二次识别是否做数字规整；None 表示按语言取默认（中文开、英语关）
+    eot_model        语义端点模型；none 表示只按静音时长判断
+    eot_fast         VoxTurn 服务模式：合并 LoRA、启用 CUDA Graph
+    eot_device       语义端点模型的推理设备
+    eot_model_dir    VoxTurn 权重目录，相对模型根目录，也可以写绝对路径
+    eot_backbone_dir VoxTurn 的骨干模型目录，相对模型根目录
+    """
+
+    models_root: Path
+    lang: Literal["zh", "en"] = "zh"
+    fake: bool = False
+    vad: Literal["silero", "energy", "fake"] = "silero"
+    vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    vad_script: str = ""
+    tts_backend: Literal["auto", "sherpa", "torch"] = "auto"
+    tts_device: Literal["cuda", "cpu", "auto"] = "cuda"
+    speaker: str | None = None
+    long_replies: bool = False
+    asr_two_pass: Literal["none", "sensevoice", "paraformer"] = "none"
+    asr_threads: int = Field(default=4, ge=1, le=16)
+    asr_itn: bool | None = None
+    eot_model: Literal["none", "voxturn"] = "none"
+    eot_fast: bool = True
+    eot_device: Literal["cuda", "cpu"] = "cuda"
+    eot_model_dir: str = "voxturn"
+    eot_backbone_dir: str = "qwen3-asr-0.6b-hf"
+
+    @field_validator("eot_model_dir", "eot_backbone_dir")
+    @classmethod
+    def _expand(cls, value: str) -> str:
+        return os.path.expandvars(os.path.expanduser(value))
+
+
 # ---------------------------------------------------------------- YAML 配置文件
 
 class _Section(BaseModel):
@@ -124,8 +176,8 @@ class ModelsConfig(_Section):
 
 
 class GeneralConfig(_Section):
-    lang: Literal["zh", "en"] = Field(default="zh", description="等价于 --lang")
-    fake: bool = Field(default=False, description="等价于 --fake：用假服务，不加载模型")
+    lang: Literal["zh", "en"] | None = Field(default=None, description="等价于 --lang")
+    fake: bool | None = Field(default=None, description="等价于 --fake：用假服务，不加载模型")
 
 
 class ServerConfig(_Section):
@@ -135,11 +187,11 @@ class ServerConfig(_Section):
 
 
 class TTSConfig(_Section):
-    speaker: str | None = Field(default=None, description="kokoro 音色，等价于 --speaker；null 表示按语言取默认")
-    backend: Literal["auto", "sherpa", "torch"] = Field(
-        default="auto", description="等价于 --tts-backend：auto 有 torch 模型就用 GPU，否则 sherpa（CPU）")
-    device: Literal["cuda", "cpu", "auto"] = Field(
-        default="cuda", description="torch 后端的设备，等价于 --tts-device；cuda 不可用时自动回退 CPU")
+    speaker: str | None = Field(default=None, description="kokoro 音色，等价于 --speaker；不写表示按语言取默认")
+    backend: Literal["auto", "sherpa", "torch"] | None = Field(
+        default=None, description="等价于 --tts-backend：auto 有 torch 模型就用 GPU，否则 sherpa（CPU）")
+    device: Literal["cuda", "cpu", "auto"] | None = Field(
+        default=None, description="torch 后端的设备，等价于 --tts-device；cuda 不可用时自动回退 CPU")
 
 
 class GuardConfig(_Section):
@@ -158,8 +210,8 @@ class SplitterConfig(_Section):
 
 
 class EndpointConfig(_Section):
-    vad: Literal["silero", "energy", "fake"] = "silero"
-    vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    vad: Literal["silero", "energy", "fake"] | None = None
+    vad_threshold: float | None = Field(default=None, description="Silero 判「有声」的概率门槛，等价于 --threshold")
     min_speech: float | None = Field(default=None, description="连续有声多久才算开口，等价于 --min-speech")
     min_silence: float | None = Field(default=None, description="开口后连续无声多久才算说完，等价于 --min-silence")
     entity_silence: float | None = Field(
@@ -168,32 +220,25 @@ class EndpointConfig(_Section):
 
 
 class EOTConfig(_Section):
-    model: Literal["none", "voxturn"] = Field(default="none", description="等价于 --eot-model")
+    model: Literal["none", "voxturn"] | None = Field(default=None, description="等价于 --eot-model")
     pause_sec: float | None = Field(default=None, description="静音多久后开始问模型，等价于 --eot-pause")
     recheck_sec: float | None = Field(default=None, description="模型说「没说完」时，隔多久再问一次，等价于 --eot-recheck")
     threshold: float | None = Field(default=None, description="「说完了」的概率达到多少就判说完，等价于 --eot-threshold")
-    fast: bool = Field(default=True, description="VoxTurn 服务模式（合并 LoRA + CUDA Graph）")
-    device: Literal["cuda", "cpu"] = "cuda"
-    model_dir: str = Field(default="voxturn", description="相对 models.root 的 VoxTurn 权重目录")
-    backbone_dir: str = Field(
-        default="qwen3-asr-0.6b-hf",
-        description="相对 models.root 的 Qwen3-ASR-0.6B 骨干目录",
+    fast: bool | None = Field(default=None, description="VoxTurn 服务模式（合并 LoRA + CUDA Graph），等价于 --eot-fast")
+    device: Literal["cuda", "cpu"] | None = Field(default=None, description="等价于 --eot-device")
+    model_dir: str | None = Field(default=None, description="相对 models.root 的 VoxTurn 权重目录，等价于 --eot-model-dir")
+    backbone_dir: str | None = Field(
+        default=None,
+        description="相对 models.root 的 Qwen3-ASR-0.6B 骨干目录，等价于 --eot-backbone-dir",
     )
-
-    @field_validator("model_dir", "backbone_dir")
-    @classmethod
-    def _expand(cls, value: str) -> str:
-        expanded = _expand_path(value)
-        assert expanded is not None
-        return expanded
 
 
 class ASRConfig(_Section):
-    two_pass: Literal["none", "sensevoice", "paraformer"] = Field(
-        default="none",
+    two_pass: Literal["none", "sensevoice", "paraformer"] | None = Field(
+        default=None,
         description="等价于 --asr-2pass：判说完后用离线模型再识别一遍（none 表示只用流式）",
     )
-    threads: int = Field(default=4, ge=1, le=16, description="等价于 --asr-2pass-threads")
+    threads: int | None = Field(default=None, description="等价于 --asr-2pass-threads")
     itn: bool | None = Field(
         default=None,
         description="等价于 --asr-2pass-itn / --no-asr-2pass-itn；null 表示按语言取默认（中文开、英语关）",
@@ -223,6 +268,20 @@ class RawpipeConfig(_Section):
             part = _renamed(section, names)
             if part:
                 overrides[key] = part
+        return overrides
+
+    def services_overrides(self) -> dict:
+        """YAML 里写出来的服务构造参数，按 ServicesConfig 的结构返回。没写的项不在返回值里。"""
+        overrides = _renamed(self.models, {"root": "models_root"})
+        overrides.update(_renamed(self.endpoint, {"vad": "vad", "vad_threshold": "vad_threshold"}))
+        for section, names in (
+            (self.general, {"lang": "lang", "fake": "fake"}),
+            (self.tts, {"speaker": "speaker", "backend": "tts_backend", "device": "tts_device"}),
+            (self.asr, {"two_pass": "asr_two_pass", "threads": "asr_threads", "itn": "asr_itn"}),
+            (self.eot, {"model": "eot_model", "fast": "eot_fast", "device": "eot_device",
+                        "model_dir": "eot_model_dir", "backbone_dir": "eot_backbone_dir"}),
+        ):
+            overrides.update(_renamed(section, names))
         return overrides
 
 
@@ -265,7 +324,8 @@ def load_config(path: str | Path | None) -> RawpipeConfig | None:
         raise ValueError(f"配置文件顶层必须是映射（key: value）：{config_path}")
     try:
         config = RawpipeConfig.model_validate(data)
-        SessionConfig.model_validate(config.session_overrides())     # 会话参数的取值范围在这里一并检查
+        SessionConfig.model_validate(config.session_overrides())     # 取值范围在这里一并检查
+        ServicesConfig.model_validate({"models_root": ".", **config.services_overrides()})
         return config
     except ValidationError as exc:
         raise ValueError(f"配置文件不合法：{config_path}\n{exc}") from exc

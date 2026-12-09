@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from .audio import FRAME_SEC, WaveWriter, iter_frames, read_wav_16k_mono, resample
+from . import model_dirs
 from .endpoint import segments_from_flags
 from .questions import QUESTIONS
 from .tracing import now
@@ -47,17 +48,12 @@ def wer(ref: str, hyp: str) -> float:
     return d[len(hyp)] / max(len(ref), 1)
 
 
-async def check_asr(root: Path, questions_dir: Path, realtime: bool, stt2=None) -> None:
+async def check_asr(stt, questions_dir: Path, realtime: bool, stt2=None) -> None:
     """3a：按实时速度喂 5 段提问，看 partial 什么时候出来、最终文本对不对。
 
     给了 stt2（--asr-2pass）时，再用离线模型把同一段音频识别一遍，打印两遍的字错误率和耗时对比。
     这里喂的是整个文件（含首尾静音），和会话里只喂这一句话相比会略慢一点。
     """
-    from .stt import SherpaSTT
-
-    t0 = now()
-    stt = SherpaSTT(root / "asr-zipformer-zh-int8")
-    print(f"ASR 加载 {now() - t0:.2f}s（CPU，2 线程）")
     manifest = json.loads((questions_dir / "questions.json").read_text(encoding="utf-8"))
     errors = []
     errors2 = []
@@ -102,13 +98,8 @@ async def check_asr(root: Path, questions_dir: Path, realtime: bool, stt2=None) 
         print(f"\n5 段平均字错误率：{np.mean(errors):.1%}")
 
 
-async def check_llm(root: Path) -> None:
+async def check_llm(llm) -> None:
     """3b：流式生成，测首 token 延迟和每秒 token 数。"""
-    from .llm import LocalQwenLLM
-
-    t0 = now()
-    llm = LocalQwenLLM(root / "llm-qwen3-4b-instruct-2507")
-    print(f"LLM 加载 {now() - t0:.1f}s，权重显存 {llm.vram_gb:.2f}GB")
     try:
         import torch
         torch.cuda.reset_peak_memory_stats()
@@ -130,19 +121,10 @@ async def check_llm(root: Path) -> None:
         print(f"\n峰值显存：{torch.cuda.max_memory_allocated() / 1e9:.2f}GB")
 
 
-async def check_tts(root: Path, speaker: str, out: Path,
-                    backend: str = "sherpa", device: str = "cuda",
-                    tts_dir: str = "tts-kokoro-82m-torch") -> None:
+async def check_tts(tts, out: Path) -> None:
     """3c：合成几句，测合成耗时和速度；顺便把当前模型的全部音色各合成一句供试听。"""
-    from .tts import KokoroTorchTTS, SherpaTTS
-
-    t0 = now()
-    if backend == "torch":
-        tts = KokoroTorchTTS(root / tts_dir, speaker=speaker, device=device)
-        print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，设备 {tts.device}")
-    else:
-        tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
-        print(f"TTS 加载 {now() - t0:.1f}s，采样率 {tts.sample_rate}Hz，线程数 {tts.num_threads}")
+    where = f"设备 {tts.device}" if hasattr(tts, "device") else f"线程数 {tts.num_threads}"
+    print(f"TTS 采样率 {tts.sample_rate}Hz，{where}")
     out.mkdir(parents=True, exist_ok=True)
     for text in ["你好，我是一个语音助手。", *QUESTIONS]:
         t0 = now()
@@ -162,16 +144,8 @@ async def check_tts(root: Path, speaker: str, out: Path,
         print(f"  {out / f'voice_{name}.wav'}")
 
 
-def make_questions(root: Path, speaker: str, out: Path,
-                   backend: str = "sherpa", device: str = "cuda",
-                   tts_dir: str = "tts-kokoro-82m-torch") -> None:
+def make_questions(tts, out: Path) -> None:
     """用 kokoro 把 5 个问题合成 16k 单声道 WAV，当作用户说的话。"""
-    from .tts import KokoroTorchTTS, SherpaTTS
-
-    if backend == "torch":
-        tts = KokoroTorchTTS(root / tts_dir, speaker=speaker, device=device)
-    else:
-        tts = SherpaTTS(root / "tts-kokoro-multi-lang-v1_0", speaker=speaker)
     out.mkdir(parents=True, exist_ok=True)
     manifest = []
     for i, text in enumerate(QUESTIONS, 1):
@@ -193,7 +167,7 @@ def check_vad(root: Path, wavs: list[Path]) -> None:
     from .vad import EnergyVAD, SileroVAD, vad_cost
 
     t0 = now()
-    silero = SileroVAD(root / "vad-silero" / "model.onnx")
+    silero = SileroVAD(root / model_dirs.VAD / "model.onnx")
     print(f"Silero 加载 {now() - t0:.2f}s（CPU）")
     for wav in wavs:
         pcm = read_wav_16k_mono(wav)

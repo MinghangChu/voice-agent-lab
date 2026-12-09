@@ -1,11 +1,12 @@
 import argparse
+import os
+from pathlib import Path
 
 import pytest
 import yaml
 
-from rawpipe.cli import add_session_args, build_parser, build_vad, session_config
-from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig, find_config_path, load_config
-from rawpipe.vad import EnergyVAD, FakeVAD, SileroVAD
+from rawpipe.cli import build_parser, serve_address, services_config, session_config
+from rawpipe.config import BargeGuard, EOTPolicy, ServicesConfig, SessionConfig, find_config_path, load_config
 
 
 def write_config(tmp_path, data: dict):
@@ -20,14 +21,13 @@ def test_defaults_without_config():
 
 def test_empty_config_uses_defaults(tmp_path):
     cfg = load_config(write_config(tmp_path, {}))
-    assert cfg.eot.model == "none"
+    assert cfg.eot.model is None
     assert cfg.eot.threshold is None
-    assert cfg.eot.fast is True
+    assert cfg.eot.fast is None
     assert cfg.endpoint.min_silence is None            # 没写的项不带默认值
-    assert cfg.general.lang == "zh"
-    assert cfg.asr.two_pass == "none"
-    assert cfg.asr.threads == 4
-    assert cfg.asr.itn is None
+    assert cfg.general.lang is None
+    assert cfg.asr.two_pass is None
+    assert cfg.asr.threads is None
 
 
 def test_values_and_env_expansion(tmp_path, monkeypatch):
@@ -75,10 +75,14 @@ def serve(cfg=None, *extra: str) -> argparse.Namespace:
     return build_parser(cfg).parse_args(["serve", *extra])
 
 
+def session_of(args: argparse.Namespace, cfg) -> SessionConfig:
+    return session_config(args, cfg, "zh")
+
+
 def test_session_defaults(tmp_path):
-    assert session_config(serve(), None) == SessionConfig()
+    assert session_of(serve(), None) == SessionConfig()
     cfg = load_config(write_config(tmp_path, {}))
-    assert session_config(serve(cfg), cfg) == SessionConfig()
+    assert session_of(serve(cfg), cfg) == SessionConfig()
 
 
 def test_yaml_overrides_session_defaults(tmp_path):
@@ -88,7 +92,7 @@ def test_yaml_overrides_session_defaults(tmp_path):
         "eot": {"pause_sec": 0.3, "recheck_sec": 0.5, "threshold": 0.9},
         "splitter": {"first_max": 12, "soft_min": 3},
     }))
-    config = session_config(serve(cfg), cfg)
+    config = session_of(serve(cfg), cfg)
     assert (config.min_speech_sec, config.min_silence_sec, config.entity_silence_sec, config.entity_hold) == (
         0.2, 2.5, 3.5, False)
     assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
@@ -103,7 +107,7 @@ def test_cli_overrides_yaml(tmp_path):
         "eot": {"threshold": 0.9},
         "splitter": {"first_max": 12},
     }))
-    config = session_config(serve(cfg, "--min-silence", "1.5", "--entity-hold", "--guard-threshold", "0.7",
+    config = session_of(serve(cfg, "--min-silence", "1.5", "--entity-hold", "--guard-threshold", "0.7",
                                   "--guard-db", "-30", "--eot-threshold", "0.75", "--first-max", "20"), cfg)
     assert config.min_silence_sec == 1.5 and config.entity_hold is True
     assert config.guard == BargeGuard(vad_threshold=0.7, min_dbfs=-30.0)
@@ -112,9 +116,9 @@ def test_cli_overrides_yaml(tmp_path):
 
 def test_cli_switches_off_a_guard_layer(tmp_path):
     cfg = load_config(write_config(tmp_path, {"guard": {"threshold": 0.6, "db": -40}}))
-    config = session_config(serve(cfg, "--no-threshold"), cfg)
+    config = session_of(serve(cfg, "--no-threshold"), cfg)
     assert config.guard == BargeGuard(vad_threshold=None, min_dbfs=-40.0)
-    assert session_config(serve(cfg, "--no-energy"), cfg).guard == BargeGuard(vad_threshold=0.6, min_dbfs=None)
+    assert session_of(serve(cfg, "--no-energy"), cfg).guard == BargeGuard(vad_threshold=0.6, min_dbfs=None)
 
 
 @pytest.mark.parametrize("lang, default", [("zh", 24), ("en", 16)])
@@ -134,62 +138,86 @@ def test_session_values_out_of_range_are_rejected_on_load(tmp_path, data):
         load_config(write_config(tmp_path, data))
 
 
-def test_asr_two_pass_from_config_and_cli(tmp_path):
-    cfg = load_config(write_config(
-        tmp_path, {"asr": {"two_pass": "sensevoice", "threads": 2, "itn": False}}))
-    assert cfg.asr.two_pass == "sensevoice" and cfg.asr.threads == 2 and cfg.asr.itn is False
-
-    parser = argparse.ArgumentParser()
-    add_session_args(parser, cfg=cfg)
-    from_config = parser.parse_args([])
-    assert from_config.asr_2pass == "sensevoice"
-    assert from_config.asr_2pass_threads == 2
-    assert from_config.asr_2pass_itn is False
-
-    overridden = parser.parse_args(["--asr-2pass", "paraformer", "--asr-2pass-itn"])
-    assert overridden.asr_2pass == "paraformer"
-    assert overridden.asr_2pass_itn is True
+def test_services_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAWPIPE_MODELS_DIR", "/from-env")
+    cfg = load_config(write_config(tmp_path, {}))
+    expected = ServicesConfig(models_root=Path("/from-env"))
+    assert services_config(serve(), None) == expected
+    assert services_config(serve(cfg), cfg) == expected
 
 
-def test_serve_vad_args_and_cli_override(tmp_path):
-    cfg = load_config(write_config(tmp_path, {"endpoint": {"vad": "energy", "vad_threshold": 0.6}}))
-
-    from_config = build_parser(cfg).parse_args(["serve"])
-    assert (from_config.vad, from_config.threshold) == ("energy", 0.6)
-
-    overridden = build_parser(cfg).parse_args(
-        ["serve", "--vad", "fake", "--vad-script", "1-3,6-8.5", "--threshold", "0.7"])
-    assert (overridden.vad, overridden.vad_script, overridden.threshold) == ("fake", "1-3,6-8.5", 0.7)
-
-    with pytest.raises(SystemExit):
-        build_parser(None).parse_args(["serve", "--vad", "nonsense"])
+def test_models_root_from_cli_then_yaml_then_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAWPIPE_MODELS_DIR", "/from-env")
+    cfg = load_config(write_config(tmp_path, {"models": {"root": "/from-yaml"}}))
+    assert services_config(serve(), None).models_root == Path("/from-env")
+    assert services_config(serve(cfg), cfg).models_root == Path("/from-yaml")
+    cli = build_parser(None).parse_args(["--models-dir", "/from-cli", "serve"])
+    assert services_config(cli, None).models_root == Path("/from-cli")
+    assert services_config(cli, cfg).models_root == Path("/from-cli")
 
 
-def test_build_vad_follows_args(tmp_path, monkeypatch):
-    monkeypatch.setenv("RAWPIPE_MODELS_DIR", str(tmp_path))
+def test_yaml_overrides_service_defaults(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "models": {"root": "/models"},
+        "general": {"lang": "en", "fake": True},
+        "endpoint": {"vad": "energy", "vad_threshold": 0.6},
+        "tts": {"speaker": "am_adam", "backend": "torch", "device": "cpu"},
+        "asr": {"two_pass": "sensevoice", "threads": 2, "itn": False},
+        "eot": {"model": "voxturn", "fast": False, "device": "cpu", "model_dir": "vox"},
+    }))
+    assert services_config(serve(cfg), cfg) == ServicesConfig(
+        models_root=Path("/models"), lang="en", fake=True, vad="energy", vad_threshold=0.6,
+        tts_backend="torch", tts_device="cpu", speaker="am_adam",
+        asr_two_pass="sensevoice", asr_threads=2, asr_itn=False,
+        eot_model="voxturn", eot_fast=False, eot_device="cpu", eot_model_dir="vox")
 
-    def serve(*extra: str) -> argparse.Namespace:
-        return build_parser(None).parse_args(["serve", *extra])
 
-    assert isinstance(build_vad(serve("--vad", "energy")), EnergyVAD)
-    fake = build_vad(serve("--vad", "fake", "--vad-script", "1-3,6-8.5"))
-    assert isinstance(fake, FakeVAD) and fake.segments == [(1.0, 3.0), (6.0, 8.5)]
+def test_cli_overrides_yaml_for_services(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "models": {"root": "/models"}, "general": {"lang": "en", "fake": True}, "tts": {"backend": "torch"}}))
+    args = build_parser(cfg).parse_args([
+        "--models-dir", "/cli", "--lang", "zh", "--tts-backend", "sherpa", "serve", "--no-fake",
+        "--vad", "fake", "--vad-script", "1-3", "--threshold", "0.7",
+        "--asr-2pass", "paraformer", "--asr-2pass-threads", "3", "--asr-2pass-itn",
+        "--eot-model", "voxturn", "--no-eot-fast", "--eot-device", "cpu", "--eot-model-dir", "v"])
+    config = services_config(args, cfg)
+    assert (config.models_root, config.lang, config.fake, config.tts_backend) == (Path("/cli"), "zh", False, "sherpa")
+    assert (config.vad, config.vad_script, config.vad_threshold) == ("fake", "1-3", 0.7)
+    assert (config.asr_two_pass, config.asr_threads, config.asr_itn) == ("paraformer", 3, True)
+    assert (config.eot_model, config.eot_fast, config.eot_device, config.eot_model_dir) == ("voxturn", False, "cpu", "v")
 
-    with pytest.raises(SystemExit, match="找不到模型目录"):
-        build_vad(serve("--threshold", "0.7"))
 
-    import onnxruntime as ort
+def test_fake_is_only_an_option_where_it_applies(tmp_path):
+    cfg = load_config(write_config(tmp_path, {"general": {"fake": True}}))
 
-    class Session:
-        def __init__(self, path, opts, providers):
-            self.path = path
+    def fake_of(*argv: str) -> bool:
+        return services_config(build_parser(cfg).parse_args(list(argv)), cfg).fake
 
-    monkeypatch.setattr(ort, "InferenceSession", Session)
-    (tmp_path / "vad-silero").mkdir()
-    (tmp_path / "vad-silero" / "model.onnx").write_bytes(b"")
-    silero = build_vad(serve("--threshold", "0.7"))
-    assert isinstance(silero, SileroVAD) and silero.threshold == 0.7
-    assert silero._sess.path == str(tmp_path / "vad-silero" / "model.onnx")
+    assert [fake_of(*argv) for argv in (["session", "q.wav"], ["serve"], ["eval-endpoint"])] == [True] * 3
+    assert [fake_of(*argv) for argv in
+            (["eval-bargein"], ["eval-echo"], ["eval-sweep"], ["eval-asr", "--set", "data"], ["check", "asr"])] == [False] * 5
+
+
+def test_long_replies_default_for_interruption_evals(tmp_path):
+    def long_replies(*argv: str) -> bool:
+        return services_config(build_parser(None).parse_args(list(argv)), None).long_replies
+
+    assert long_replies("eval-bargein") and long_replies("eval-echo")
+    assert not long_replies("eval-bargein", "--short-replies")
+    assert not long_replies("session", "q.wav")
+
+
+def test_serve_address_from_cli_or_yaml(tmp_path):
+    cfg = load_config(write_config(tmp_path, {"server": {"host": "0.0.0.0", "port": 9000, "out": "/live"}}))
+    assert serve_address(serve(cfg), cfg) == ("0.0.0.0", 9000, "/live")
+    assert serve_address(serve(None), None) == ("127.0.0.1", 8000, "runs")
+    args = build_parser(cfg).parse_args(["serve", "--port", "9001"])
+    assert serve_address(args, cfg) == ("0.0.0.0", 9001, "/live")
+
+
+def test_endpoint_model_directories_are_expanded(tmp_path):
+    config = ServicesConfig(models_root=".", eot_model_dir="~/vox", eot_backbone_dir="$HOME/bb")
+    assert config.eot_model_dir == os.path.expanduser("~/vox") and config.eot_backbone_dir == os.path.expandvars("$HOME/bb")
 
 
 EXTENDED = {
@@ -203,9 +231,9 @@ EXTENDED = {
 
 def test_extended_sections_defaults(tmp_path):
     cfg = load_config(write_config(tmp_path, {}))
-    assert cfg.general.fake is False
+    assert cfg.general.lang is None and cfg.general.fake is None
     assert cfg.server.model_dump() == {"host": "127.0.0.1", "port": 8000, "out": "runs"}
-    assert cfg.tts.model_dump() == {"speaker": None, "backend": "auto", "device": "cuda"}
+    assert cfg.tts.model_dump(exclude_unset=True) == {}
     assert cfg.guard.model_dump(exclude_unset=True) == {}
     assert cfg.splitter.model_dump(exclude_unset=True) == {}
 
@@ -214,7 +242,7 @@ def test_extended_sections_values(tmp_path):
     cfg = load_config(write_config(tmp_path, EXTENDED))
     assert cfg.general.fake is True
     assert cfg.server.model_dump() == EXTENDED["server"]
-    assert cfg.tts.model_dump() == EXTENDED["tts"]
+    assert cfg.tts.model_dump(exclude_unset=True) == EXTENDED["tts"]
     assert cfg.guard.model_dump(exclude_unset=True) == EXTENDED["guard"]
     assert cfg.splitter.model_dump(exclude_unset=True) == EXTENDED["splitter"]
 
@@ -227,6 +255,8 @@ def test_extended_sections_values(tmp_path):
     {"guard": {"threshold": 1.5}},
     {"guard": {"min_speech": 0}},
     {"splitter": {"first_max": 0}},
+    {"asr": {"threads": 0}},
+    {"eot": {"fast": "maybe"}},
 ])
 def test_extended_out_of_range_is_rejected(tmp_path, data):
     with pytest.raises(ValueError, match="不合法"):
@@ -236,29 +266,19 @@ def test_extended_out_of_range_is_rejected(tmp_path, data):
 def test_serve_extended_sections_and_cli_override(tmp_path):
     cfg = load_config(write_config(tmp_path, EXTENDED))
     from_config = serve(cfg)
-    assert (from_config.host, from_config.port, from_config.out) == ("0.0.0.0", 9000, "/tmp/rawpipe-live")
-    assert (from_config.speaker, from_config.tts_backend, from_config.tts_device) == ("zm_yunxi", "torch", "cpu")
-    assert from_config.fake is True
-    assert session_config(from_config, cfg).guard == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
-    assert session_config(from_config, cfg).splitter.first_max == 12
+    assert (from_config.host, from_config.port, from_config.out) == (None, None, None)
+    assert serve_address(from_config, cfg) == ("0.0.0.0", 9000, "/tmp/rawpipe-live")
+    setup = services_config(from_config, cfg)
+    assert (setup.speaker, setup.tts_backend, setup.tts_device, setup.fake) == ("zm_yunxi", "torch", "cpu", True)
+    assert session_of(from_config, cfg).guard == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
+    assert session_of(from_config, cfg).splitter.first_max == 12
 
     overridden = build_parser(cfg).parse_args(
         ["--speaker", "zf_xiaobei", "--tts-backend", "sherpa", "--tts-device", "cuda", "serve",
          "--port", "9001", "--no-fake", "--guard-db", "-30", "--guard-threshold", "0.7", "--soft-min", "1"])
-    assert (overridden.port, overridden.speaker, overridden.tts_backend, overridden.tts_device) == (
-        9001, "zf_xiaobei", "sherpa", "cuda")
-    assert overridden.fake is False
-    config = session_config(overridden, cfg)
+    setup = services_config(overridden, cfg)
+    assert serve_address(overridden, cfg) == ("0.0.0.0", 9001, "/tmp/rawpipe-live")
+    assert (setup.speaker, setup.tts_backend, setup.tts_device, setup.fake) == ("zf_xiaobei", "sherpa", "cuda", False)
+    config = session_of(overridden, cfg)
     assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=0.7, min_dbfs=-30.0)
     assert (config.splitter.first_max, config.splitter.soft_min) == (12, 1)
-
-
-def test_fake_from_config_applies_to_commands_that_support_it(tmp_path):
-    cfg = load_config(write_config(tmp_path, {"general": {"fake": True}}))
-
-    def fake_of(*argv: str):
-        return getattr(build_parser(cfg).parse_args(list(argv)), "fake", None)
-
-    assert [fake_of(*argv) for argv in (["session", "q.wav"], ["serve"], ["eval-endpoint"])] == [True] * 3
-    assert [fake_of(*argv) for argv in
-            (["eval-bargein"], ["eval-echo"], ["eval-sweep"], ["eval-asr", "--set", "data"], ["check", "asr"])] == [None] * 5

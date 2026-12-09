@@ -11,19 +11,28 @@ sherpa-onnx 的识别是同步的 CPU 计算，直接在事件循环里调用会
 
 import asyncio
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from .audio import SAMPLE_RATE, pcm_to_float
 
 
+@runtime_checkable
 class STT(Protocol):
     def reset(self) -> None: ...
 
     async def feed(self, frame: bytes) -> str: ...
 
     async def finish(self) -> str: ...
+
+
+@runtime_checkable
+class OfflineSTT(Protocol):
+    """离线识别：2-pass 的第二遍，一句话整段识别一次。"""
+    kind: str
+
+    async def recognize(self, pcm: bytes) -> str: ...
 
 
 class FakeSTT:

@@ -108,7 +108,7 @@ async def check_llm(llm) -> None:
     for i, q in enumerate(QUESTIONS[:2], 1):
         t0, first, n = now(), None, 0
         text = ""
-        async for chunk in llm.stream(q):
+        async for chunk in llm.stream(q, history=()):
             if first is None:
                 first = now()
             n += 1

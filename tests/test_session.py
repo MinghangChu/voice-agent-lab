@@ -13,7 +13,7 @@ import pytest
 
 from rawpipe.audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
 from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig
-from rawpipe.llm import FakeLLM
+from rawpipe.llm import Conversation, FakeLLM
 from rawpipe.services import Services
 from rawpipe.session import run_session
 from rawpipe.stt import FakeSTT
@@ -49,6 +49,8 @@ class ScriptedSTT(FakeSTT):
 
 class FakeTwoPass:
     """假的离线识别（2-pass）：记下收到的音频，返回固定文本。"""
+
+    kind = "fake"
 
     def __init__(self, text: str = ""):
         self.text = text
@@ -127,7 +129,8 @@ class Src:
         return self._gen
 
 
-def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None, **config_kw):
+def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None,
+       conversation=None, **config_kw):
     """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。
 
     config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口。
@@ -140,7 +143,8 @@ def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, e
         config = SessionConfig(**{"min_silence_sec": 0.6, **config_kw})
         if guard is not None:
             config.guard = guard
-        records = await asyncio.wait_for(run_session(source, sink, services, config, on_event=hook), 10)
+        records = await asyncio.wait_for(
+            run_session(source, sink, services, config, conversation=conversation, on_event=hook), 10)
         return [r.to_dict() for r in records]
 
     return asyncio.run(main())
@@ -170,7 +174,9 @@ def test_two_utterances_with_silence_between():
 
     start2 = (nf(0.96) + nf(2.0)) * SEC
     stt, llm, tts = services([TEXT1, TEXT2])
-    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), hook)
+    conv = Conversation()
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), hook,
+                 conversation=conv)
 
     assert [r["asr_text"] for r in records] == [TEXT1, TEXT2]
     for r in records:
@@ -187,7 +193,8 @@ def test_two_utterances_with_silence_between():
         ("思考中", "play_first", "助手在说"),
         ("助手在说", "play_done", "听"),
     ]
-    assert llm.history == [TEXT1, TEXT2]
+    assert [(m["role"], m["content"]) for m in conv.messages] == [
+        ("user", TEXT1), ("assistant", REPLY), ("user", TEXT2), ("assistant", REPLY)]
 
 
 def test_capture_ends_mid_speech_is_treated_as_endpoint():
@@ -221,11 +228,12 @@ def test_empty_transcript_does_not_reply():
             yield frame(0)
 
     stt, llm, tts = services(["   "])
-    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook())
+    conv = Conversation()
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), conversation=conv)
     assert len(records) == 1 and "play_first" not in records[0]["events_ms"]
     assert "没识别到内容" in records[0]["note"]
     assert records[0]["state_log"][-1][1:] == ["用户在说", "utterance_end_empty", "听"]
-    assert llm.history == []
+    assert conv.messages == []
 
 
 def test_two_pass_replaces_the_final_text():
@@ -238,13 +246,15 @@ def test_two_pass_replaces_the_final_text():
 
     two = FakeTwoPass("你好，请介绍一下你自己！")
     stt, llm, tts = services([TEXT1])
-    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two)
+    conv = Conversation()
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two, conversation=conv)
 
     assert records[0]["asr_text"] == "你好，请介绍一下你自己！"
     assert records[0]["asr_1pass"] == TEXT1
     assert "asr_2pass" in records[0]["events_ms"] and "stt2" in records[0]["busy_ms"]
     assert len(two.pcms) == 1 and len(two.pcms[0]) > nf(0.96) * FRAME_BYTES   # 整句（含句中/句尾静音）
-    assert llm.history == ["你好，请介绍一下你自己！"]
+    assert [(m["role"], m["content"]) for m in conv.messages] == [
+        ("user", "你好，请介绍一下你自己！"), ("assistant", REPLY)]
 
 
 def test_two_pass_skipped_when_streaming_found_nothing():
@@ -257,10 +267,11 @@ def test_two_pass_skipped_when_streaming_found_nothing():
 
     two = FakeTwoPass("没。")
     stt, llm, tts = services(["   "])
-    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two)
+    conv = Conversation()
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), two_pass=two, conversation=conv)
     assert two.pcms == []
     assert "asr_1pass" not in records[0]
-    assert llm.history == []
+    assert conv.messages == []
 
 
 def test_two_pass_empty_result_keeps_streaming_text():
@@ -312,7 +323,9 @@ def test_barge_in_stops_playback_and_clears_the_queue():
 
     start2 = (nf(0.96) + nf(1.0)) * SEC
     stt, llm, tts = services([TEXT1, TEXT2])
-    first, second = go(frames(), [(0.0, 0.96), (start2, start2 + 0.64)], stt, llm, tts, sink, hook)
+    conv = Conversation()
+    first, second = go(frames(), [(0.0, 0.96), (start2, start2 + 0.64)], stt, llm, tts, sink, hook,
+                       conversation=conv)
 
     # 第一轮：被打断。LLM 已经说完了（被丢掉的是已合成、没播的音频）
     ev = first["events_ms"]
@@ -333,7 +346,8 @@ def test_barge_in_stops_playback_and_clears_the_queue():
     assert all(t > len(first["sentences"]) for t in sink.tags[1:])
     assert len(sink.tags) == 1 + sum(frames_of(s) for s in second["sentences"])
     # 历史：第一轮记「用户的话 + 实际播出去的那一句」，第二轮是完整的一问一答
-    assert llm.history == [TEXT1, TEXT2]
+    assert [(m["role"], m["content"]) for m in conv.messages] == [
+        ("user", TEXT1), ("assistant", first["sentences"][0]), ("user", TEXT2), ("assistant", REPLY)]
     assert sink.closed
 
 
@@ -345,14 +359,11 @@ class ThreadLLM:
 
     def __init__(self, reply: str = REPLY):
         self.reply = reply
-        self.history: list[str] = []
         self.ends: list[float] = []
         self.steps: list[int] = []
+        self.generating = False
 
-    def record(self, user_text, reply_text):
-        self.history.append(user_text)
-
-    async def stream(self, user_text, should_stop=None, remember=True):
+    async def stream(self, prompt, *, history=(), should_stop=None):
         import time
 
         from rawpipe.tracing import now
@@ -361,16 +372,20 @@ class ThreadLLM:
         q: asyncio.Queue = asyncio.Queue()
 
         def run():                               # 这段跑在线程里
+            self.generating = True
             n = 0
-            for ch in self.reply:
-                if should_stop and should_stop():
-                    break
-                loop.call_soon_threadsafe(q.put_nowait, ch)
-                n += 1
-                time.sleep(0.05)
-            self.steps.append(n)
-            self.ends.append(now())
-            loop.call_soon_threadsafe(q.put_nowait, None)
+            try:
+                for ch in self.reply:
+                    if should_stop and should_stop():
+                        break
+                    loop.call_soon_threadsafe(q.put_nowait, ch)
+                    n += 1
+                    time.sleep(0.05)
+            finally:
+                self.generating = False
+                self.steps.append(n)
+                self.ends.append(now())
+                loop.call_soon_threadsafe(q.put_nowait, None)
 
         worker = asyncio.create_task(asyncio.to_thread(run))
         try:
@@ -439,7 +454,9 @@ def test_speech_during_thinking_merges_transcripts():
 
     start2 = (nf(0.96) + nf(0.7)) * SEC
     stt, llm, tts = services([TEXT1, TEXT2])
-    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), Hook())
+    conv = Conversation()
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), Hook(),
+                 conversation=conv)
 
     assert [r["interrupted"] for r in records] == [True, False]
     assert "play_first" not in records[0]["events_ms"]           # 还没出声就被取消
@@ -447,7 +464,9 @@ def test_speech_during_thinking_merges_transcripts():
     assert records[1]["prompt"] == TEXT1 + TEXT2
     assert records[1]["merged_prefix"] == TEXT1
     assert stt.texts == []                                        # 两段都做了收尾
-    assert llm.history == [TEXT1 + TEXT2]                         # LLM 只被调用了一次
+    # LLM 只被调用了一次：续说后的一问一答
+    assert [(m["role"], m["content"]) for m in conv.messages] == [
+        ("user", TEXT1 + TEXT2), ("assistant", REPLY)]
     assert [row[2] for row in records[1]["state_log"]] == ["speech_start", "utterance_end", "play_first", "play_done"]
 
 
@@ -559,9 +578,7 @@ def test_sink_crash_surfaces():
 
 def test_llm_crash_surfaces():
     class BrokenLLM:
-        history = []
-
-        async def stream(self, user_text, should_stop=None, remember=True):
+        async def stream(self, prompt, *, history=(), should_stop=None):
             raise RuntimeError("llm down")
             yield ""
 
@@ -574,6 +591,40 @@ def test_llm_crash_surfaces():
     stt, _, tts = services([TEXT1])
     with pytest.raises(RuntimeError, match="llm down"):
         go(frames(), [(0.0, 0.96)], stt, BrokenLLM(), tts, GateSink(), Hook())
+
+
+def test_llm_receives_the_previous_turns():
+    """对话历史由会话持有：第二次生成时，LLM 拿到的是第一次完整的一问一答。"""
+    hook = Hook()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+        await hook.wait("play_done", 1)
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    class SpyLLM(FakeLLM):
+        def __init__(self):
+            super().__init__(reply=REPLY, first_token_delay=0.01, token_interval=0.001)
+            self.seen = []
+
+        async def stream(self, prompt, *, history=(), should_stop=None):
+            self.seen.append(list(history))
+            async for ch in super().stream(prompt, history=history, should_stop=should_stop):
+                yield ch
+
+    start2 = (nf(0.96) + nf(2.0)) * SEC
+    stt, tts = ScriptedSTT([TEXT1, TEXT2]), TaggedTTS()
+    llm = SpyLLM()
+    go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), hook)
+
+    assert llm.seen[0] == []
+    assert llm.seen[1] == [{"role": "user", "content": TEXT1}, {"role": "assistant", "content": REPLY}]
 
 
 # ---------------------------------------------------------------- 开口前缓存从哪一帧开始喂

@@ -176,9 +176,6 @@ async def _one_session(ws, services: Services, config: SessionConfig, out: Path,
     first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
     if first.get("type") != "start":
         raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
-    if isinstance(getattr(services.llm, "history", None), list):
-        services.llm.history.clear()                    # 每次连接是一次全新的对话
-
     out.mkdir(parents=True, exist_ok=True)
     outbox: asyncio.Queue = asyncio.Queue()
     mic = MicSource()

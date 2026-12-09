@@ -16,15 +16,17 @@ VAD 只回答「这一帧有没有声音」，「开口」「说完」是端点�
 
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from .audio import FRAME_SAMPLES
 
 
+@runtime_checkable
 class VAD(Protocol):
     last: float
+    threshold: float | None     # Silero 的概率门槛；其它实现没有可调的阈值，为 None
 
     def feed(self, frame: bytes) -> bool: ...
 
@@ -55,6 +57,7 @@ class EnergyVAD:
         self._floor: float | None = None
         self._speech = False
         self.last = -180.0
+        self.threshold = None
 
     def reset(self) -> None:
         self._floor = None
@@ -129,6 +132,7 @@ class FakeVAD:
         self.segments = segments
         self.n = 0
         self.last = 0.0
+        self.threshold = None
 
     def reset(self) -> None:
         pass

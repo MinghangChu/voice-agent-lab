@@ -13,7 +13,12 @@ from pathlib import Path
 
 from . import model_dirs
 from .config import ServicesConfig
+from .eot import EOTModel
+from .llm import LLM
+from .stt import STT, OfflineSTT
 from .tracing import now
+from .tts import TTS
+from .vad import VAD
 
 
 class ServiceSetupError(Exception):
@@ -22,12 +27,12 @@ class ServiceSetupError(Exception):
 
 @dataclass
 class Services:
-    stt: object            # 流式识别：reset() / feed() / finish()
-    llm: object            # 流式生成：stream() / record()
-    tts: object            # 语音合成：sample_rate / synthesize()
-    vad: object            # 语音活动检测：feed() / reset()
-    two_pass: object | None = None     # 可选的离线识别：recognize()
-    eot: object | None = None          # 可选的语义端点模型：prob_end_of_turn()
+    stt: STT                       # 流式识别
+    llm: LLM                       # 流式生成
+    tts: TTS                       # 语音合成
+    vad: VAD                       # 语音活动检测
+    two_pass: OfflineSTT | None = None     # 可选的离线识别
+    eot: EOTModel | None = None            # 可选的语义端点模型
 
 
 def require_models(root: Path, *dirs: str) -> None:

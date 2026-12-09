@@ -26,7 +26,6 @@ from .session import run_session
 from .sinks import FileSink
 from .sim import SimMic, silence
 from .tracing import TraceWriter, format_session_table, now
-from .tts import KOKORO_ZH_SPEAKERS
 from .vad import SileroVAD, db_to_gain
 
 # 用户用的音色。助手默认是 zf_xiaoxiao，两者要分开，听文件时才分得清谁在说
@@ -92,10 +91,7 @@ def synth_16k(tts, text: str) -> bytes:
 
 
 def use_voice(tts, name: str) -> None:
-    if hasattr(tts, "set_speaker"):
-        tts.set_speaker(name)
-    else:
-        tts.sid = KOKORO_ZH_SPEAKERS[name]
+    tts.set_speaker(name)
 
 
 def trim_silence(pcm: bytes, floor_db: float = -45.0, keep_sec: float = 0.03) -> bytes:
@@ -384,8 +380,6 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     听得清（插话的识别字错误率 ≤20%）、接得上（新回复完整播完）。
     """
     out.mkdir(parents=True, exist_ok=True)
-    if hasattr(services.llm, "history"):
-        services.llm.history.clear()                    # 每一例是一场独立的对话
     question = read_wav_16k_mono(set_dir / case["question_file"])
     interrupt = read_wav_16k_mono(set_dir / case["interrupt_file"])
     lead = lead_silence(interrupt)             # 合成的插话音频开头有一段静音，用户不是从第一个采样点开始说话的
@@ -434,9 +428,9 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     else:
         res["fail"].append("没有在播放中打断")
 
-    ends = getattr(services.llm, "generate_ends", [])
+    ends = services.llm.generate_ends
     res["llm_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if info["llm_pending"] and any(t >= t_barge for t in ends) else None
-    ends = getattr(services.tts, "generate_ends", [])
+    ends = services.tts.generate_ends
     res["tts_pending"] = info.get("tts_pending", "tts_stop" in old.events)
     tts_pending = res["tts_pending"]
     res["tts_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if tts_pending and any(t >= t_barge for t in ends) else None
@@ -468,8 +462,6 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
                            echo_db: float | None) -> dict:
     """只放回声、用户不插话。出现 barge_in 就是一次自打断。"""
     out.mkdir(parents=True, exist_ok=True)
-    if hasattr(services.llm, "history"):
-        services.llm.history.clear()
     mic = SimMic(silence(0.5) + question_pcm, total_sec=90, echo_db=echo_db)
     sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
     counts: dict[str, int] = defaultdict(int)
@@ -561,7 +553,7 @@ async def eval_asr_set(stt, set_dir: Path, out: Path, *, stt2=None, lang: str = 
     result = {
         "set": str(set_dir), "lang": lang, "metric": "wer" if lang == "en" else "cer",
         "n": len(rows),
-        "models": {"stream": stt_name or None, "two_pass": getattr(stt2, "kind", None)},
+        "models": {"stream": stt_name or None, "two_pass": stt2.kind if stt2 is not None else None},
         "stream": summary("error", "ms"),
         "two_pass": summary("error2", "ms2") if stt2 is not None else None,
         "rows": rows,

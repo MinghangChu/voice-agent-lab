@@ -43,11 +43,14 @@ from .audio import FRAME_BYTES, FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE
 from .config import SessionConfig
 from .endpoint import Endpointer
 from .entity import looks_like_entity_tail
-from .eot import WINDOW_BYTES
+from .eot import WINDOW_BYTES, EOTModel
+from .llm import LLM, Conversation
 from .sentence import SentenceSplitter
 from .services import Services
 from .sinks import AudioSink
 from .sources import AudioSource
+from .stt import STT, OfflineSTT
+from .tts import TTS
 from .tracing import TurnTrace, now
 from .vad import VAD, rms_db
 
@@ -150,8 +153,8 @@ def _utterance_start(preroll, at: int, level_db: float, max_quiet: int = 2) -> i
     return start
 
 
-async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, config: SessionConfig,
-                  eot, two_pass) -> None:
+async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: SessionConfig,
+                  eot: EOTModel | None, two_pass: OfflineSTT | None) -> None:
     """VAD + 端点检测 + STT。整个会话一直在跑，不经过打断标志位。
 
     没开口时只跑 VAD，不喂 ASR（播放期间麦克风收到的回声不会进识别）。
@@ -165,7 +168,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, config: SessionConfi
     """
     guard, policy = config.guard, config.eot_policy
     preroll: deque[tuple[int, float, bytes]] = deque(maxlen=_frames(config.preroll_sec))
-    base_threshold = getattr(vad, "threshold", None)
+    base_threshold = vad.threshold
     level = guard.min_dbfs if guard.min_dbfs is not None else -45.0   # 多响才算「用户在说话」
     idx = 0
     in_speech = False
@@ -313,7 +316,8 @@ async def _sentences(tokens: AsyncIterator[str], splitter: SentenceSplitter,
     trace.mark("sentence_last")
 
 
-async def _reply(ctx: _Ctx, prompt: str, llm, tts, config: SessionConfig) -> None:
+async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConfig,
+                 conversation: Conversation) -> None:
     """回复 worker：LLM -> 切句 -> TTS -> 下行队列。每次回复起一个，可以被取消。
 
     should_stop 是给线程里的 generate 用的停止开关：线程本身取消不了，靠它让 generate 自己退出。
@@ -325,7 +329,8 @@ async def _reply(ctx: _Ctx, prompt: str, llm, tts, config: SessionConfig) -> Non
     should_stop = stop.is_set
     splitter = SentenceSplitter(first_max=config.splitter.first_max, soft_min=config.splitter.soft_min,
                                 by_word=config.lang == "en")
-    async for sent in _sentences(llm.stream(prompt, should_stop=should_stop, remember=False), splitter, trace):
+    tokens = llm.stream(prompt, history=tuple(conversation.messages), should_stop=should_stop)
+    async for sent in _sentences(tokens, splitter, trace):
         if should_stop():
             return
         t0 = now()                   # 这一句开始合成
@@ -389,7 +394,7 @@ def _split_spoken(ctx: _Ctx) -> tuple[str, str]:
     return "".join(spoken), "".join(dropped)
 
 
-async def _interrupt(ctx: _Ctx, llm, tts) -> None:
+async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) -> None:
     """打断：停 TTS、清在途队列。调用前 state 一定是 THINKING 或 SPEAKING。"""
     trace = ctx.trace
     trace.mark("barge_in")
@@ -411,12 +416,8 @@ async def _interrupt(ctx: _Ctx, llm, tts) -> None:
     # LLM、TTS 是不是还在跑，问线程自己（generating / synthesizing），不看消费端读到哪了。
     # 消费端可能正卡在 TTS 合成里，还没读到 LLM 的最后一个 token，但生成线程其实早就返回了。
     # W2 实测时就是这样误判过一次，把新一轮的生成结束时刻当成了旧的，得出「LLM 2.6 秒才停」的错误结论
-    llm_pending = getattr(llm, "generating", None)
-    if llm_pending is None:
-        llm_pending = "llm_last_token" not in trace.events      # 假实现没有这个标记，退回看消费端
-    tts_pending = getattr(tts, "synthesizing", None)
-    if tts_pending is None:
-        tts_pending = "tts_last_audio" not in trace.events and bool(ctx.sent_frames)
+    llm_pending = llm.generating
+    tts_pending = tts.synthesizing
     if llm_pending:
         trace.mark("llm_stop")
     if tts_pending:
@@ -435,15 +436,19 @@ async def _interrupt(ctx: _Ctx, llm, tts) -> None:
         "reply_dropped": dropped,
     }
     if spoken:
-        llm.record(trace.text["asr_text"], spoken)            # 历史里只写实际播出去的部分
+        conversation.record(trace.text["asr_text"], spoken)   # 历史里只写实际播出去的部分
     ctx.reply = ctx.player = None
 
 
 # ---------------------------------------------------------------- 会话
 
 async def run_session(source: AudioSource, sink: AudioSink, services: Services, config: SessionConfig, *,
+                      conversation: Conversation | None = None,
                       on_event: Callable[[str, TurnTrace | None], None] | None = None) -> list[TurnTrace]:
     """跑完一段连续的音频：里面有几句话就回复几次，播放中用户开口就打断。
+
+    conversation 是这次会话的对话历史；不传就新建一份。会话结束时它里面是完整的问答（被打断的轮次
+    只含实际播出去的部分）。
 
     services.eot 是可选的语义端点模型（见 eot.py）：给了的话，静音达到 eot_policy.pause_sec 后由模型判断是否说完，
     min_silence_sec 退为兜底的上限。
@@ -455,6 +460,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
     插话之后的新回复是下一条记录。任何 worker 出错都会抛出来，不会假装成功。
     """
     guard = config.guard
+    conversation = conversation if conversation is not None else Conversation()
     ctx = _Ctx()
     ep = Endpointer(config.min_speech_sec, config.min_silence_sec, config.max_utterance_sec)
     records: list[TurnTrace] = []
@@ -518,7 +524,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                         [round((now() - t_session) * 1000, 1), str(ctx.state), "barge_in", str(State.USER_SPEAKING)])
                     if on_event:
                         on_event("barge_in", ctx.trace)
-                    await _interrupt(ctx, llm, tts)
+                    await _interrupt(ctx, llm, tts, conversation)
                     close_turn(interrupted=True)
                     ctx.pending_text = pending
                 elif ctx.state == State.USER_SPEAKING:
@@ -560,7 +566,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.sent_frames = []
                     ctx.played = 0
                     ctx.stop = asyncio.Event()                 # 新的回复配一个新的标志位
-                    ctx.reply = spawn(_reply(ctx, prompt, llm, tts, config))
+                    ctx.reply = spawn(_reply(ctx, prompt, llm, tts, config, conversation))
                     ctx.player = spawn(_play(ctx, sink))
                     step("utterance_end", State.THINKING)
 
@@ -573,7 +579,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             elif kind == "play_done":
                 if ctx.state == State.SPEAKING:
                     # 播完了：LLM 早已说完，历史里写完整的一问一答
-                    llm.record(ctx.trace.text["prompt"], ctx.trace.text.get("reply_raw", ""))
+                    conversation.record(ctx.trace.text["prompt"], ctx.trace.text.get("reply_raw", ""))
                     ctx.guard_until = now() + guard.tail_sec     # 回声的尾音还没散，把关再留一会儿
                     step("play_done", State.LISTENING)
                 else:

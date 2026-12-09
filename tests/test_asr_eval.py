@@ -36,6 +36,8 @@ class FakeStreamingSTT:
 class FakeTwoPass:
     """按顺序返回文本的离线识别。"""
 
+    kind = "fake"
+
     def __init__(self, texts):
         self.texts = list(texts)
 

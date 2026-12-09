@@ -19,6 +19,7 @@ VoxTurn（https://huggingface.co/AustinXiao/voxturn，CC BY-NC 4.0，仅限非�
 import importlib.util
 import json
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from .audio import SAMPLE_RATE, pcm_to_float
 
@@ -27,15 +28,16 @@ WINDOW_SAMPLES = WINDOW_SEC * SAMPLE_RATE
 WINDOW_BYTES = WINDOW_SAMPLES * 2   # int16
 
 
-class EOTModel:
+@runtime_checkable
+class EOTModel(Protocol):
     """端点模型的接口。session._listen 只用到 prob_end_of_turn 这一个方法。"""
 
     def prob_end_of_turn(self, pcm: bytes, lang: str) -> float:
         """pcm 是 16k、16bit、单声道的 PCM（只取最近 8 秒）。返回「这一轮说完了」的概率。"""
-        raise NotImplementedError
+        ...
 
 
-class VoxTurnEOT(EOTModel):
+class VoxTurnEOT:
     def __init__(self, model_dir: Path, backbone_dir: Path, device: str = "cuda", fast: bool = True):
         if not (model_dir / "voxturn-v1.safetensors").is_file() or not (model_dir / "voxturn.py").is_file():
             raise FileNotFoundError(f"{model_dir} 下没有 VoxTurn 的权重或推理代码")

@@ -1,20 +1,24 @@
 """LLM：流式文本生成。
 
-接口（两个方法）：
-    stream(user_text, should_stop=None, remember=True) -> AsyncIterator[str]
-        传入用户这句话，逐段吐出回复文本（通常一段是一个 token）。
-        remember=True（W1 的用法）：生成正常说完时，自动把这一问一答写进历史。
-        should_stop 是 W2 加的停止开关：生成线程取消不了，generate 每一步都会调用它，
+接口：
+    stream(prompt, *, history, should_stop=None) -> AsyncIterator[str]
+        传入用户这句话和之前的对话历史，逐段吐出回复文本（通常一段是一个 token）。
+        should_stop 是停止开关：生成线程取消不了，generate 每一步都会调用它，
         返回 True 就在这一步之后停下。
-    record(user_text, reply_text)
-        把一问一答写进历史。连续会话（session.py）用 remember=False 调 stream，
-        由状态机决定写什么：播完了写完整回复，被打断只写实际播出去的那部分。
+    generating          生成线程此刻是不是还在跑。由实现自己维护，打断时用来量它真正停下用了多久
+    generate_ends       生成线程每次返回的时刻
+
+对话历史（Conversation）由会话入口持有，每次会话一份；大模型只读 history，不写。
+播完了写完整回复，被打断只写实际播出去的那部分，都由会话决定。
 """
 
 import asyncio
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncIterator, Protocol
+from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
+
+from .tracing import now
 
 # 语音场景对回答的要求：短、口语化、没有书面符号。回答越短，首句越快出来。
 DEFAULT_SYSTEM_PROMPT = (
@@ -53,10 +57,25 @@ def system_prompt(lang: str = "zh", long_replies: bool = False) -> str:
     return LONG_SYSTEM_PROMPT if long_replies else DEFAULT_SYSTEM_PROMPT
 
 
-class LLM(Protocol):
-    async def stream(self, user_text: str, should_stop=None, remember: bool = True) -> AsyncIterator[str]: ...
+@dataclass
+class Conversation:
+    """一次会话的对话历史。每次会话新建一份，由会话入口持有，大模型只读。"""
 
-    def record(self, user_text: str, reply_text: str) -> None: ...
+    messages: list[dict[str, str]] = field(default_factory=list)
+
+    def record(self, user_text: str, reply_text: str) -> None:
+        """记下一问一答。打断时调用方只传实际播出去的那部分回复。"""
+        self.messages += [{"role": "user", "content": user_text},
+                          {"role": "assistant", "content": reply_text}]
+
+
+@runtime_checkable
+class LLM(Protocol):
+    generating: bool
+    generate_ends: list[float]
+
+    def stream(self, prompt: str, *, history: Sequence[dict[str, str]] = (),
+               should_stop=None) -> AsyncIterator[str]: ...
 
 
 class FakeLLM:
@@ -67,20 +86,22 @@ class FakeLLM:
         self.reply = reply
         self.first_token_delay = first_token_delay
         self.token_interval = token_interval
-        self.history: list[str] = []            # 只存用户的话
+        self.generating = False
+        self.generate_ends: list[float] = []
 
-    def record(self, user_text: str, reply_text: str) -> None:
-        self.history.append(user_text)
-
-    async def stream(self, user_text: str, should_stop=None, remember: bool = True) -> AsyncIterator[str]:
-        await asyncio.sleep(self.first_token_delay)
-        for ch in self.reply:
-            if should_stop and should_stop():
-                return
-            yield ch
-            await asyncio.sleep(self.token_interval)
-        if remember:
-            self.record(user_text, self.reply)
+    async def stream(self, prompt: str, *, history: Sequence[dict[str, str]] = (),
+                     should_stop=None) -> AsyncIterator[str]:
+        self.generating = True
+        try:
+            await asyncio.sleep(self.first_token_delay)
+            for ch in self.reply:
+                if should_stop and should_stop():
+                    return
+                yield ch
+                await asyncio.sleep(self.token_interval)
+        finally:
+            self.generating = False
+            self.generate_ends.append(now())
 
 
 def _stop_when(should_stop):
@@ -112,7 +133,6 @@ class LocalQwenLLM:
         self.device = self.model.device
         self.max_new_tokens = max_new_tokens
         self.system_prompt = system_prompt
-        self.history: list[dict[str, str]] = []
         self.load_seconds = time.perf_counter() - t0
         self.vram_gb = torch.cuda.memory_allocated() / 1e9
         self.generate_ends: list[float] = []       # 生成线程每次返回的时刻（打断时用来量 LLM 真正停下用了多久）
@@ -153,16 +173,13 @@ class LocalQwenLLM:
             self.generate_ends.append(time.perf_counter())
             self.generating = False
 
-    def record(self, user_text: str, reply_text: str) -> None:
-        self.history += [{"role": "user", "content": user_text},
-                         {"role": "assistant", "content": reply_text}]
-
-    async def stream(self, user_text: str, should_stop=None, remember: bool = True) -> AsyncIterator[str]:
+    async def stream(self, prompt: str, *, history: Sequence[dict[str, str]] = (),
+                     should_stop=None) -> AsyncIterator[str]:
         from transformers import TextIteratorStreamer
 
-        # system 放最前，后面跟完整的多轮历史，再加上这一轮的用户话
+        # system 放最前，后面跟会话给出的多轮历史，再加上这一轮的用户话
         messages = [{"role": "system", "content": self.system_prompt}]
-        messages += self.history + [{"role": "user", "content": user_text}]
+        messages += [*history, {"role": "user", "content": prompt}]
         prompt_ids = self.tok.apply_chat_template(
             messages, add_generation_prompt=True, return_tensors="pt",
         )["input_ids"].to(self.device)
@@ -171,21 +188,17 @@ class LocalQwenLLM:
         streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True)
         worker = asyncio.create_task(asyncio.to_thread(self._generate, prompt_ids, streamer, should_stop))
 
-        reply = ""
         try:
             while True:
                 # next() 取到末尾会抛 StopIteration，用默认值 None 把它变成一个普通返回值
                 chunk = await asyncio.to_thread(next, streamer, None)
                 if chunk is None:
                     break
-                reply += chunk
                 yield chunk
         except BaseException:
             # 下游提前不听了（被打断）：放弃这个生成任务。
-            # 线程本身取消不了，generate 靠 should_stop 停止开关自己退出，
-            # 线程真正返回的时刻记在 generate_end_at。这一轮不写历史，由调用方 record()
+            # 线程本身取消不了，generate 靠 should_stop 停止开关自己退出；
+            # 这一轮写不写历史由调用方决定
             worker.cancel()
             raise
         await worker          # 生成线程如果出了异常，在这里重新抛出
-        if remember:
-            self.record(user_text, reply)

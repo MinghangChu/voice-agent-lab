@@ -24,7 +24,7 @@ import json
 import re
 import warnings
 from pathlib import Path
-from typing import AsyncIterator, Protocol
+from typing import AsyncIterator, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -107,8 +107,13 @@ def clean_for_tts(text: str, lang: str = "zh") -> str:
     return text.translate(UNPRONOUNCEABLE).strip()
 
 
+@runtime_checkable
 class TTS(Protocol):
     sample_rate: int
+    synthesizing: bool          # 合成线程此刻是不是还在跑。由实现自己维护
+    generate_ends: list[float]  # 合成线程每次返回的时刻
+
+    def set_speaker(self, name: str) -> None: ...
 
     def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]: ...
 
@@ -121,15 +126,26 @@ class FakeTTS:
     def __init__(self, synth_delay: float = 0.12, sec_per_char: float = 0.2):
         self.synth_delay = synth_delay
         self.sec_per_char = sec_per_char
+        self.speaker = ""
+        self.synthesizing = False
+        self.generate_ends: list[float] = []
+
+    def set_speaker(self, name: str) -> None:
+        self.speaker = name
 
     async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
-        await asyncio.sleep(self.synth_delay)
-        n = int(SAMPLE_RATE * PLAY_FRAME_SEC)
-        frame = float_to_pcm(0.1 * np.sin(2 * np.pi * 440 * np.arange(n) / SAMPLE_RATE))
-        for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
-            if should_stop and should_stop():
-                return
-            yield frame
+        self.synthesizing = True
+        try:
+            await asyncio.sleep(self.synth_delay)
+            n = int(SAMPLE_RATE * PLAY_FRAME_SEC)
+            frame = float_to_pcm(0.1 * np.sin(2 * np.pi * 440 * np.arange(n) / SAMPLE_RATE))
+            for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
+                if should_stop and should_stop():
+                    return
+                yield frame
+        finally:
+            self.synthesizing = False
+            self.generate_ends.append(now())
 
 
 class SherpaTTS:

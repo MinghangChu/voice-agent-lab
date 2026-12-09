@@ -12,7 +12,7 @@
     LISTENING       只在听                    USER_SPEAKING   用户在说，partial 在更新
     THINKING        已判说完，还没出声        SPEAKING        助手在播
 
-状态机只有一个循环：从事件队列取事件，按 TRANSITIONS 迁移。所有状态变化都在这一个地方发生。
+状态机只有一个循环：从事件队列取事件，按下面的分支迁移。所有状态变化都在这一个地方发生。
 
 打断：
     采集、VAD、端点检测不经过打断标志位，整个会话一直在听（「全局」的含义）。
@@ -51,7 +51,7 @@ from .sinks import AudioSink
 from .sources import AudioSource
 from .stt import STT, OfflineSTT
 from .tts import TTS
-from .tracing import TurnTrace, now
+from .tracing import TraceEvent, TurnTrace, now
 from .vad import VAD, rms_db
 
 
@@ -75,22 +75,27 @@ class State(enum.Enum):
         return self.value
 
 
-# (当前状态, 事件) -> (新状态, 说明)。代码里的 if 分支必须和这张表一致
-TRANSITIONS = {
-    (State.LISTENING, "speech_start"): (State.USER_SPEAKING, "开口：STT 重置，喂开口前缓存"),
-    (State.USER_SPEAKING, "utterance_end"): (State.THINKING, "判说完且识别到内容：启动回复"),
-    (State.USER_SPEAKING, "utterance_end_empty"): (State.LISTENING, "判说完但没有识别到内容：不回复"),
-    (State.THINKING, "play_first"): (State.SPEAKING, "出声了"),
-    (State.THINKING, "speech_start"): (State.USER_SPEAKING, "还没出声用户又开口：取消回复，两段文本拼接（续说）"),
-    (State.THINKING, "no_audio"): (State.LISTENING, "回复为空"),
-    (State.SPEAKING, "speech_start"): (State.USER_SPEAKING, "播放中用户开口：打断"),
-    (State.SPEAKING, "play_done"): (State.LISTENING, "播完"),
-}
+class EventKind(str, enum.Enum):
+    """状态机的事件名。值就是状态日志里记的字符串。"""
+
+    SPEECH_START = "speech_start"
+    UTTERANCE_END = "utterance_end"
+    UTTERANCE_END_EMPTY = "utterance_end_empty"
+    PLAY_FIRST = "play_first"
+    PLAY_DONE = "play_done"
+    NO_AUDIO = "no_audio"
+    CAPTURE_EOF = "capture_eof"
+    FAILED = "failed"
+    REPLY_DONE = "reply_done"
+    BARGE_IN = "barge_in"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 @dataclass
 class Event:
-    kind: str
+    kind: EventKind
     t: float = field(default_factory=now)
     data: dict = field(default_factory=dict)
 
@@ -186,9 +191,9 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
         """判说完：收尾 STT，通知状态机。"""
         nonlocal in_speech
         in_speech = False
-        trace.events["speech_stop"] = last_speech_t     # 最后一帧语音被采到的时刻
-        trace.counts["speech_stop"] = 1
-        trace.mark("endpoint")
+        trace.events[TraceEvent.SPEECH_STOP] = last_speech_t     # 最后一帧语音被采到的时刻
+        trace.counts[TraceEvent.SPEECH_STOP] = 1
+        trace.mark(TraceEvent.ENDPOINT)
         vad.reset()
         final = await stt.finish()
         data = {"text": final}
@@ -199,7 +204,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
             trim = max(0, trail_bytes - int(TAIL_KEEP_SEC * SAMPLE_RATE) * 2)
             data["pcm"] = bytes(utt_full[:len(utt_full) - trim])
             utt_full.clear()
-        ctx.events.put_nowait(Event("utterance_end", data=data))
+        ctx.events.put_nowait(Event(EventKind.UTTERANCE_END, data=data))
 
     while True:
         item = await ctx.up.get()
@@ -225,7 +230,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
         elif config.entity_hold and looks_like_entity_tail(last_partial):
             entity_active = True
             if trace is not None and not entity_marked:
-                trace.mark("entity_hold")
+                trace.mark(TraceEvent.ENTITY_HOLD)
                 trace.text["entity_hold_partial"] = last_partial[-40:]
                 entity_marked = True
         ep.min_silence_sec = config.entity_silence_sec if entity_active else config.min_silence_sec
@@ -236,9 +241,9 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
                 trace = TurnTrace(0)
                 trace.text["interrupted"] = False
                 onset = next(t for i, t, _ in preroll if i == at)
-                trace.events["turn_start"] = onset              # 一轮从用户真正开口算起
-                trace.events["speech_start"] = onset
-                trace.counts["speech_start"] = 1
+                trace.events[TraceEvent.TURN_START] = onset              # 一轮从用户真正开口算起
+                trace.events[TraceEvent.SPEECH_START] = onset
+                trace.counts[TraceEvent.SPEECH_START] = 1
                 stt.reset()
                 in_speech, last_partial = True, ""
                 # 从 at 往前找这句话真正的开头（见 _utterance_start），从那里开始喂
@@ -255,7 +260,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
                             utt_full.extend(f)
                     if i == idx - 1:
                         fed_now = True
-                ctx.events.put_nowait(Event("speech_start", t=onset, data={"trace": trace}))
+                ctx.events.put_nowait(Event(EventKind.SPEECH_START, t=onset, data={"trace": trace}))
             else:
                 await finish_utterance()
 
@@ -265,7 +270,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
             t0 = now()
             prob = await asyncio.to_thread(eot.prob_end_of_turn, bytes(utt), config.lang)
             check_at = ep.silence_sec + policy.recheck_sec
-            trace.mark("eot_check")               # 每问一次记一个
+            trace.mark(TraceEvent.EOT_CHECK)               # 每问一次记一个
             trace.text.setdefault("eot_checks", []).append(
                 {"silence_sec": round(ep.silence_sec, 2), "prob": round(prob, 3),
                  "ms": round((now() - t0) * 1000, 1)})
@@ -286,7 +291,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
                 last_speech_t = item.t
             if text and text != last_partial:
                 if "asr_partial_first" not in trace.events:
-                    trace.mark("asr_partial_first")
+                    trace.mark(TraceEvent.ASR_PARTIAL_FIRST)
                     trace.text["partial_first"] = text
                 trace.counts["partial"] = trace.counts.get("partial", 0) + 1
                 last_partial = text
@@ -295,25 +300,25 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
     # 采集结束了。用户还在说的话，按判说完处理
     if in_speech:
         await finish_utterance()
-    ctx.events.put_nowait(Event("capture_eof"))
+    ctx.events.put_nowait(Event(EventKind.CAPTURE_EOF))
 
 
 async def _sentences(tokens: AsyncIterator[str], splitter: SentenceSplitter,
                      trace: TurnTrace) -> AsyncIterator[str]:
     """把 LLM 的 token 流切成句子。"""
     async for token in tokens:
-        trace.mark("llm_first_token")
+        trace.mark(TraceEvent.LLM_FIRST_TOKEN)
         trace.text["reply_raw"] = trace.text.get("reply_raw", "") + token
         for sent in splitter.push(token):
-            trace.mark("sentence_first")
+            trace.mark(TraceEvent.SENTENCE_FIRST)
             trace.text.setdefault("sentences", []).append(sent)
             yield sent
     for sent in splitter.flush():
-        trace.mark("sentence_first")
+        trace.mark(TraceEvent.SENTENCE_FIRST)
         trace.text.setdefault("sentences", []).append(sent)
         yield sent
-    trace.mark("llm_last_token")
-    trace.mark("sentence_last")
+    trace.mark(TraceEvent.LLM_LAST_TOKEN)
+    trace.mark(TraceEvent.SENTENCE_LAST)
 
 
 async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConfig,
@@ -341,15 +346,15 @@ async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConf
             if should_stop():
                 return               # 合成期间被打断：这一句剩下的音频丢掉
             if first_frame:
-                trace.mark("tts_first_audio")
+                trace.mark(TraceEvent.TTS_FIRST_AUDIO)
                 # 每句的纯合成耗时（不含 LLM），单位 ms
                 trace.text.setdefault("tts_synth_ms", []).append(round((now() - t0) * 1000, 1))
                 first_frame = False
             await ctx.down.put(Item(now(), frame))
             row[1] += 1
-    trace.mark("tts_last_audio")
+    trace.mark(TraceEvent.TTS_LAST_AUDIO)
     await ctx.down.put(Item(now(), None))
-    ctx.events.put_nowait(Event("reply_done"))
+    ctx.events.put_nowait(Event(EventKind.REPLY_DONE))
 
 
 async def _play(ctx: _Ctx, sink: AudioSink) -> None:
@@ -362,17 +367,17 @@ async def _play(ctx: _Ctx, sink: AudioSink) -> None:
             trace.wait("down", item.t)
             if item.data is None:
                 break
-            trace.mark("play_first")
+            trace.mark(TraceEvent.PLAY_FIRST)
             if wrote == 0:
-                ctx.events.put_nowait(Event("play_first"))   # 第一帧开始播：THINKING -> SPEAKING
+                ctx.events.put_nowait(Event(EventKind.PLAY_FIRST))   # 第一帧开始播：THINKING -> SPEAKING
             ctx.played += 1
             wrote += 1
             await sink.write(item.data)
-        trace.mark("play_last")
-        ctx.events.put_nowait(Event("play_done"))
+        trace.mark(TraceEvent.PLAY_LAST)
+        ctx.events.put_nowait(Event(EventKind.PLAY_DONE))
     except asyncio.CancelledError:
         if wrote:
-            trace.mark("play_stop")     # 播了一部分被打断
+            trace.mark(TraceEvent.PLAY_STOP)     # 播了一部分被打断
         raise
 
 
@@ -397,7 +402,7 @@ def _split_spoken(ctx: _Ctx) -> tuple[str, str]:
 async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) -> None:
     """打断：停 TTS、清在途队列。调用前 state 一定是 THINKING 或 SPEAKING。"""
     trace = ctx.trace
-    trace.mark("barge_in")
+    trace.mark(TraceEvent.BARGE_IN)
     t0 = now()
     ctx.stop.set()                                            # 1. 置位：LLM / TTS 的停止开关看到它就停
     tasks = [t for t in (ctx.reply, ctx.player) if t is not None]
@@ -419,11 +424,11 @@ async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) 
     llm_pending = llm.generating
     tts_pending = tts.synthesizing
     if llm_pending:
-        trace.mark("llm_stop")
+        trace.mark(TraceEvent.LLM_STOP)
     if tts_pending:
-        trace.mark("tts_stop")
-    trace.mark("queue_cleared")
-    trace.counts["queue_cleared"] = n
+        trace.mark(TraceEvent.TTS_STOP)
+    trace.mark(TraceEvent.QUEUE_CLEARED)
+    trace.counts[TraceEvent.QUEUE_CLEARED] = n
     spoken, dropped = _split_spoken(ctx)
     trace.text["interrupt"] = {
         "stop_ms": round((now() - t0) * 1000, 1),             # 置位到两个 worker 都退出
@@ -489,7 +494,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
         tr.text["frames_produced"] = sum(n for _, n in ctx.sent_frames)   # 合成出来、放进下行队列的帧数
         ctx.sent_frames, ctx.played = [], 0
         tr.text.update(flags)
-        tr.mark("turn_end")
+        tr.mark(TraceEvent.TURN_END)
         records.append(tr)
         ctx.trace = None
         ctx.pending_text = ""
@@ -500,7 +505,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             return
         exc = task.exception()
         if exc is not None:
-            ctx.events.put_nowait(Event("failed", data={"exc": exc}))
+            ctx.events.put_nowait(Event(EventKind.FAILED, data={"exc": exc}))
 
     def spawn(coro) -> asyncio.Task:
         """起一个 worker，并盯着它：自己出错要通知状态机，不能吞掉。"""
@@ -516,7 +521,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
         while True:
             ev = await ctx.events.get()
             kind = ev.kind
-            if kind == "speech_start":
+            if kind == EventKind.SPEECH_START:
                 if ctx.state in (State.THINKING, State.SPEAKING):
                     # 思考期间（还没出声）又开口算「续说」：已经识别到的文本留给下一句拼接
                     pending = ctx.trace.text.get("asr_text", "") if not ctx.played else ""
@@ -533,9 +538,9 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     close_turn(aborted=True, note="上一段还没判完就又开口，按续说处理")
                     ctx.pending_text = pending
                 ctx.trace = ev.data["trace"]
-                step("speech_start", State.USER_SPEAKING)
+                step(EventKind.SPEECH_START, State.USER_SPEAKING)
 
-            elif kind == "utterance_end":
+            elif kind == EventKind.UTTERANCE_END:
                 text = ev.data["text"]
                 trace = ctx.trace
                 pcm = ev.data.get("pcm") or b""
@@ -545,7 +550,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     t0 = now()
                     alt = await services.two_pass.recognize(pcm)
                     trace.busy("stt2", now() - t0)
-                    trace.mark("asr_2pass")
+                    trace.mark(TraceEvent.ASR_2PASS)
                     trace.text["asr_2pass_ms"] = round((now() - t0) * 1000, 1)
                     trace.text["asr_1pass"] = text
                     if alt.strip():
@@ -557,10 +562,10 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                 prompt = ctx.pending_text + text
                 if ctx.pending_text:
                     trace.text["merged_prefix"] = ctx.pending_text
-                trace.mark("asr_final")
+                trace.mark(TraceEvent.ASR_FINAL)
                 if not prompt.strip():
                     trace.text["note"] = "没识别到内容，本轮不回复"
-                    step("utterance_end_empty", State.LISTENING)
+                    step(EventKind.UTTERANCE_END_EMPTY, State.LISTENING)
                     close_turn()
                 else:
                     ctx.sent_frames = []
@@ -568,32 +573,32 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.stop = asyncio.Event()                 # 新的回复配一个新的标志位
                     ctx.reply = spawn(_reply(ctx, prompt, llm, tts, config, conversation))
                     ctx.player = spawn(_play(ctx, sink))
-                    step("utterance_end", State.THINKING)
+                    step(EventKind.UTTERANCE_END, State.THINKING)
 
-            elif kind == "play_first":
+            elif kind == EventKind.PLAY_FIRST:
                 if ctx.state == State.THINKING:
-                    step("play_first", State.SPEAKING)
+                    step(EventKind.PLAY_FIRST, State.SPEAKING)
                 else:
-                    step("play_first", None)
+                    step(EventKind.PLAY_FIRST, None)
 
-            elif kind == "play_done":
+            elif kind == EventKind.PLAY_DONE:
                 if ctx.state == State.SPEAKING:
                     # 播完了：LLM 早已说完，历史里写完整的一问一答
                     conversation.record(ctx.trace.text["prompt"], ctx.trace.text.get("reply_raw", ""))
                     ctx.guard_until = now() + guard.tail_sec     # 回声的尾音还没散，把关再留一会儿
-                    step("play_done", State.LISTENING)
+                    step(EventKind.PLAY_DONE, State.LISTENING)
                 else:
                     trace = ctx.trace
                     trace.text["note"] = "回复没有可播的音频"
-                    step("no_audio", State.LISTENING)
+                    step(EventKind.NO_AUDIO, State.LISTENING)
                 close_turn()
                 ctx.reply = ctx.player = None
 
-            elif kind == "capture_eof":
+            elif kind == EventKind.CAPTURE_EOF:
                 source_done = True
-                step("capture_eof", None)
+                step(EventKind.CAPTURE_EOF, None)
 
-            elif kind == "failed":
+            elif kind == EventKind.FAILED:
                 raise ev.data["exc"]
 
             else:

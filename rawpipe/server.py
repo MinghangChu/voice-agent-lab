@@ -37,7 +37,7 @@ from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample
 from .evals import write_wav
 from .config import SessionConfig
 from .services import Services
-from .session import Item, run_session
+from .session import EventKind, Item, run_session
 from .sources import sleep_until
 from .tracing import TraceWriter, TurnTrace, format_session_table, now
 
@@ -126,12 +126,12 @@ def page_events(outbox: asyncio.Queue):
             return
         _, old, _, new = log[-1]
         send({"type": "state", "event": kind, "from": old, "to": new})
-        if kind == "utterance_end":
+        if kind == EventKind.UTTERANCE_END:
             send({"type": "asr", "text": trace.text.get("asr_text", "")})
-        if kind in ("play_done", "barge_in") and trace.text.get("reply_raw"):
+        if kind in (EventKind.PLAY_DONE, EventKind.BARGE_IN) and trace.text.get("reply_raw"):
             send({"type": "reply", "text": trace.text["reply_raw"],
-                  "interrupted": kind == "barge_in"})
-        if kind == "barge_in":
+                  "interrupted": kind == EventKind.BARGE_IN})
+        if kind == EventKind.BARGE_IN:
             # 这里返回之后，状态机才会取消播放 worker 并清队列，所以之后不会再有这次的音频进来。
             # 先发的音频网页照常收到，收到 stop 之后一起清掉
             send({"type": "stop"})

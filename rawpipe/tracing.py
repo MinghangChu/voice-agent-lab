@@ -4,15 +4,72 @@ r"""埋点：每一轮对话记录一条时间线。
 事件名第一次出现时记下，之后只累加次数。
 """
 
+import enum
 import json
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 
 def now() -> float:
     return time.perf_counter()
+
+
+class TraceEvent(str, enum.Enum):
+    """一轮时间线里的事件名。值就是写进 trace.jsonl 的字符串。"""
+
+    TURN_START = "turn_start"
+    SPEECH_START = "speech_start"
+    SPEECH_STOP = "speech_stop"
+    ASR_PARTIAL_FIRST = "asr_partial_first"
+    ENDPOINT = "endpoint"
+    ENTITY_HOLD = "entity_hold"
+    EOT_CHECK = "eot_check"
+    ASR_2PASS = "asr_2pass"
+    ASR_FINAL = "asr_final"
+    LLM_FIRST_TOKEN = "llm_first_token"
+    LLM_LAST_TOKEN = "llm_last_token"
+    LLM_STOP = "llm_stop"
+    SENTENCE_FIRST = "sentence_first"
+    SENTENCE_LAST = "sentence_last"
+    TTS_FIRST_AUDIO = "tts_first_audio"
+    TTS_LAST_AUDIO = "tts_last_audio"
+    TTS_STOP = "tts_stop"
+    PLAY_FIRST = "play_first"
+    PLAY_LAST = "play_last"
+    PLAY_STOP = "play_stop"
+    BARGE_IN = "barge_in"
+    QUEUE_CLEARED = "queue_cleared"
+    TURN_END = "turn_end"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class TurnText(TypedDict, total=False):
+    """写进一轮记录的文本字段。键名就是 trace.jsonl 里的字段名。"""
+
+    asr_text: str
+    asr_1pass: str
+    asr_2pass_ms: float
+    asr_2pass_note: str
+    entity_hold_partial: str
+    eot_checks: list[dict[str, Any]]
+    frames_played: int
+    frames_produced: int
+    interrupt: dict[str, Any]
+    interrupted: bool
+    merged_prefix: str
+    n_user_chars: int
+    note: str
+    partial_first: str
+    partial_last: str
+    prompt: str
+    reply_raw: str
+    sentences: list[str]
+    state_log: list[list[Any]]
+    tts_synth_ms: list[float]
 
 
 def _ms(x: float) -> float:
@@ -27,11 +84,11 @@ class TurnTrace:
         self.wall_time = datetime.now().isoformat(timespec="seconds")
         self.events: dict[str, float] = {}      # 事件名 -> perf_counter（第一次出现）
         self.counts: dict[str, int] = {}        # 事件名 -> 出现次数
-        self.text: dict[str, Any] = {}          # 要写进日志的文本信息
+        self.text: TurnText = {}                # 要写进日志的文本字段
         self._waits: dict[str, list[float]] = {}  # 队列名 -> 每个元素的排队秒数
         self._busy: dict[str, float] = {}       # 阶段名 -> 累计处理秒数
 
-    def mark(self, name: str) -> None:
+    def mark(self, name: TraceEvent) -> None:
         """记一个事件。第一次出现时记时间，之后只加次数。"""
         t = now()
         if name not in self.events:
@@ -47,7 +104,7 @@ class TurnTrace:
         self._busy[stage] = self._busy.get(stage, 0.0) + seconds
 
     def to_dict(self) -> dict[str, Any]:
-        base = self.events["turn_start"]
+        base = self.events[TraceEvent.TURN_START]
         return {
             "turn": self.turn_id,
             "wall_time": self.wall_time,
@@ -101,17 +158,17 @@ def load_traces(path: str | Path) -> list[dict[str, Any]]:
 # 「端到端」从 endpoint 起算，和 W1 的 frame_last → play_first 同口径，可以直接和 W1 的 1304ms 比。
 # 「说完起」从真实说完的最后一帧起算 = 端到端 + 端点等待，是用户实际感受到的延迟。
 SESSION_SEGMENTS = [
-    ("首字延迟", "speech_start", "asr_partial_first"),
-    ("端点等待", "speech_stop", "endpoint"),
-    ("ASR最终", "endpoint", "asr_final"),
-    ("LLM首token", "asr_final", "llm_first_token"),
-    ("切句等待", "llm_first_token", "sentence_first"),
-    ("TTS首包", "sentence_first", "tts_first_audio"),
-    ("下行排队", "tts_first_audio", "play_first"),
+    ("首字延迟", TraceEvent.SPEECH_START, TraceEvent.ASR_PARTIAL_FIRST),
+    ("端点等待", TraceEvent.SPEECH_STOP, TraceEvent.ENDPOINT),
+    ("ASR最终", TraceEvent.ENDPOINT, TraceEvent.ASR_FINAL),
+    ("LLM首token", TraceEvent.ASR_FINAL, TraceEvent.LLM_FIRST_TOKEN),
+    ("切句等待", TraceEvent.LLM_FIRST_TOKEN, TraceEvent.SENTENCE_FIRST),
+    ("TTS首包", TraceEvent.SENTENCE_FIRST, TraceEvent.TTS_FIRST_AUDIO),
+    ("下行排队", TraceEvent.TTS_FIRST_AUDIO, TraceEvent.PLAY_FIRST),
 ]
-SESSION_E2E = ("端到端", "endpoint", "play_first")
-SESSION_FROM_SPEECH = ("说完起", "speech_stop", "play_first")
-SESSION_WHOLE = ("全程", "endpoint", "play_last")
+SESSION_E2E = ("端到端", TraceEvent.ENDPOINT, TraceEvent.PLAY_FIRST)
+SESSION_FROM_SPEECH = ("说完起", TraceEvent.SPEECH_STOP, TraceEvent.PLAY_FIRST)
+SESSION_WHOLE = ("全程", TraceEvent.ENDPOINT, TraceEvent.PLAY_LAST)
 
 
 def format_session_table(traces: list[dict[str, Any]]) -> str:
@@ -126,7 +183,7 @@ def format_session_table(traces: list[dict[str, Any]]) -> str:
             cells.append("-" if v is None else f"{v:.0f}")
         info = t.get("interrupt")
         if info:
-            cells.append(f"{info['stop_ms']:.0f}" if "play_stop" in t.get("events_ms", {}) else "未出声")
+            cells.append(f"{info['stop_ms']:.0f}" if TraceEvent.PLAY_STOP in t.get("events_ms", {}) else "未出声")
             cells.append(f"{info['dropped_sec']:.1f}")
         else:
             cells += ["-", "-"]

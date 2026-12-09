@@ -22,10 +22,10 @@ from . import model_dirs
 from .config import SessionConfig
 from .endpoint import Endpointer, segments_from_flags
 from .services import Services
-from .session import run_session
+from .session import EventKind, run_session
 from .sinks import FileSink
 from .sim import SimMic, silence
-from .tracing import TraceWriter, format_session_table, now
+from .tracing import TraceEvent, TraceWriter, format_session_table, now
 from .vad import SileroVAD, db_to_gain
 
 # 用户用的音色。助手默认是 zf_xiaoxiao，两者要分开，听文件时才分得清谁在说
@@ -308,11 +308,11 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
     place(0, lead)
 
     def on_event(kind: str, trace) -> None:
-        if kind == "speech_start":
+        if kind == EventKind.SPEECH_START:
             # 排定的那句真的开始了，才重新武装。在它开始之前的开口（误触发）不算
             if state["scheduled_at"] is not None and now() - mic.t0 >= state["scheduled_at"]:
                 state["armed"] = False
-        elif kind in ("play_done", "utterance_end_empty", "no_audio") and not state["armed"]:
+        elif kind in (EventKind.PLAY_DONE, EventKind.UTTERANCE_END_EMPTY, EventKind.NO_AUDIO) and not state["armed"]:
             state["armed"] = True                 # 这一句的轮次结束了：排下一句，或者收工
             i = state["next"]
             if i < len(clips):
@@ -332,12 +332,12 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
     write_wav(out / "mic.wav", mic.heard_pcm)
     dynamic = {"utterances": state["utterances"], "speech": state["speech"]}
 
-    starts = [r.events["speech_start"] - mic.t0 for r in records if "speech_start" in r.events]
-    ends = [r.events["endpoint"] - mic.t0 for r in records if "endpoint" in r.events]
+    starts = [r.events[TraceEvent.SPEECH_START] - mic.t0 for r in records if TraceEvent.SPEECH_START in r.events]
+    ends = [r.events[TraceEvent.ENDPOINT] - mic.t0 for r in records if TraceEvent.ENDPOINT in r.events]
     score = score_endpoint(starts, ends, dynamic)
     score.update({
         "min_silence": config.min_silence_sec, "echo_db": echo_db, "turns": len(records),
-        "self_interrupts": sum(1 for r in records if "barge_in" in r.events),
+        "self_interrupts": sum(1 for r in records if TraceEvent.BARGE_IN in r.events),
         "user_dbfs": round(level_in_speech(mic.user, state["speech"]), 1),
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
         "table": format_session_table([r.to_dict() for r in records]),
@@ -390,10 +390,10 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
 
     def on_event(kind: str, trace) -> None:
         counts[kind] += 1
-        if kind == "play_first" and counts["play_first"] == 1:
+        if kind == EventKind.PLAY_FIRST and counts[EventKind.PLAY_FIRST] == 1:
             said_at[0] = now() + case["offset"] + lead  # 从语音真正开始的那一刻起算
             mic.say(interrupt, delay_sec=case["offset"])
-        elif kind == "play_done":
+        elif kind == EventKind.PLAY_DONE:
             # 发生过打断：这是新回复播完；没发生过：旧回复播完。两种情况本例都可以结束了
             mic.stopped = True
 
@@ -404,9 +404,9 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     writer.close()
 
     res: dict = {"id": case["id"], "offset": case["offset"], "success": False, "fail": []}
-    hit = next((i for i, r in enumerate(records) if "barge_in" in r.events), None)
+    hit = next((i for i, r in enumerate(records) if TraceEvent.BARGE_IN in r.events), None)
     if hit is None:
-        if records and "play_last" in records[0].events and records[0].events["play_last"] < said_at[0]:
+        if records and TraceEvent.PLAY_LAST in records[0].events and records[0].events[TraceEvent.PLAY_LAST] < said_at[0]:
             res["invalid"] = True
             res["played_sec"] = round(records[0].text.get("frames_played", 0) * 0.02, 1)
             res["fail"].append(f"无效：回答只播了 {res['played_sec']}s 就结束了，插话排在 {case['offset']}s")
@@ -415,14 +415,14 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
         return res
     old = records[hit]
     new = records[hit + 1] if hit + 1 < len(records) else None
-    t_barge = old.events["barge_in"]
+    t_barge = old.events[TraceEvent.BARGE_IN]
     info = old.text["interrupt"]
     res.update({"interrupted": True, "dropped_sec": info["dropped_sec"], "llm_pending": info["llm_pending"],
                 "lead_ms": round(lead * 1000)})
     res["detect_ms"] = round((t_barge - said_at[0]) * 1000)      # 语音开始 → VAD 判开口（含 0.3s 防抖）
 
-    if "play_stop" in old.events:
-        res["stop_ms"] = round((old.events["play_stop"] - said_at[0]) * 1000)   # 语音开始 → 停播
+    if TraceEvent.PLAY_STOP in old.events:
+        res["stop_ms"] = round((old.events[TraceEvent.PLAY_STOP] - said_at[0]) * 1000)   # 语音开始 → 停播
         if res["stop_ms"] > 500:
             res["fail"].append(f"停得慢 {res['stop_ms']}ms")
     else:
@@ -431,7 +431,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     ends = services.llm.generate_ends
     res["llm_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if info["llm_pending"] and any(t >= t_barge for t in ends) else None
     ends = services.tts.generate_ends
-    res["tts_pending"] = info.get("tts_pending", "tts_stop" in old.events)
+    res["tts_pending"] = info.get("tts_pending", TraceEvent.TTS_STOP in old.events)
     tts_pending = res["tts_pending"]
     res["tts_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if tts_pending and any(t >= t_barge for t in ends) else None
 
@@ -440,9 +440,9 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
         return res
     res["asr_text"] = new.text.get("asr_text", "")
     res["cer"] = round(cer(case["interrupt"], res["asr_text"]), 3)
-    res["completed"] = "play_last" in new.events
-    res["new_partial_ms"] = round((new.events["asr_partial_first"] - new.events["speech_start"]) * 1000)   # 新问题的首个 partial
-    res["new_e2e_ms"] = round((new.events["play_first"] - new.events["endpoint"]) * 1000) if "play_first" in new.events else None
+    res["completed"] = TraceEvent.PLAY_LAST in new.events
+    res["new_partial_ms"] = round((new.events[TraceEvent.ASR_PARTIAL_FIRST] - new.events[TraceEvent.SPEECH_START]) * 1000)   # 新问题的首个 partial
+    res["new_e2e_ms"] = round((new.events[TraceEvent.PLAY_FIRST] - new.events[TraceEvent.ENDPOINT]) * 1000) if TraceEvent.PLAY_FIRST in new.events else None
     played, produced = new.text.get("frames_played", 0), new.text.get("frames_produced", -1)
     res["clean"] = played == produced
     res["played_sec"] = round(played * 0.02, 2)
@@ -474,10 +474,10 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
     records = await run_session(mic, sink, services, config, on_event=on_event)
     return {
         "echo_db": echo_db,
-        "self_interrupted": any("barge_in" in r.events for r in records),
+        "self_interrupted": any(TraceEvent.BARGE_IN in r.events for r in records),
         "turns": len(records),
         "reply_sec": round(records[0].text.get("frames_played", 0) * 0.02, 2) if records else 0,
-        "completed": bool(records) and "play_last" in records[0].events,
+        "completed": bool(records) and TraceEvent.PLAY_LAST in records[0].events,
         "user_dbfs": round(level_in_speech(mic.user, active_range(mic.user)), 1),
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
         "guard": config.guard.model_dump(),

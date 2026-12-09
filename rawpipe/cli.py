@@ -37,7 +37,7 @@ from .session import run_session
 from .sinks import FileSink
 from .sim import SimMic
 from .tts import KOKORO_TORCH_MODEL, default_speaker_for
-from .tracing import TraceWriter, format_session_table
+from .tracing import TraceEvent, TraceWriter, format_session_table
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -188,7 +188,7 @@ def cmd_session(args: argparse.Namespace) -> None:
         elif "note" in r.text:
             line += f"  （{r.text['note']}）"
         print(line)
-        if not r.text.get("interrupted") and "play_last" in r.events:
+        if not r.text.get("interrupted") and TraceEvent.PLAY_LAST in r.events:
             print(f"          回复 {r.text.get('reply_raw', '')!r}")
     print(f"\n日志、回复音频、麦克风听到的音频：{out}\n")
     print(format_session_table([r.to_dict() for r in records]))

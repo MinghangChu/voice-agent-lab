@@ -32,3 +32,28 @@ def test_session_table_marks_interrupted_turns():
              "interrupt": {"stop_ms": 5.0, "dropped_sec": 2.3}}
     lines = format_session_table([trace]).splitlines()
     assert lines[1].split()[-2:] == ["5", "2.3"]
+
+
+def test_events_are_named_by_their_enum_and_serialize_as_strings():
+    import json
+
+    from rawpipe.tracing import TraceEvent, TurnTrace
+
+    trace = TurnTrace(1)
+    trace.mark(TraceEvent.TURN_START)
+    trace.mark(TraceEvent.PLAY_LAST)
+    trace.mark(TraceEvent.PLAY_LAST)
+    assert trace.counts[TraceEvent.PLAY_LAST] == 2
+    assert trace.events[TraceEvent.PLAY_LAST] >= trace.events[TraceEvent.TURN_START]
+    assert "play_last" in trace.events                      # 枚举和字符串等值同哈希
+    dumped = json.loads(json.dumps(trace.to_dict(), ensure_ascii=False))
+    assert set(dumped["events_ms"]) == {"turn_start", "play_last"}
+
+
+def test_state_log_kinds_serialize_as_strings():
+    import json
+
+    from rawpipe.session import EventKind
+
+    row = [0.0, "听", EventKind.SPEECH_START, "用户在说"]
+    assert json.loads(json.dumps(row))[2] == "speech_start"

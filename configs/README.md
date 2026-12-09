@@ -31,7 +31,7 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `server.host` | `serve --host` | `127.0.0.1` |
 | `server.port` | `serve --port` | `8000` |
 | `server.out` | `serve --out` | `runs` |
-| `tts.speaker` | `--speaker` | `null`（中文 `zf_xiaoxiao`，英语 `af_heart`） |
+| `tts.speaker` | `--speaker` | `null`（中文 `zf_001`，没下 v1.1-zh 时 `zf_xiaoxiao`；英语 `af_heart`） |
 | `tts.backend` | `--tts-backend` | `auto` |
 | `tts.device` | `--tts-device` | `cuda` |
 | `splitter.first_max` | `--first-max` | `null`（中文 24，英语 16） |
@@ -41,7 +41,7 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `endpoint.min_speech` | `--min-speech` | `0.12` |
 | `endpoint.min_silence` | `--min-silence` | `2.0` |
 | `endpoint.entity_silence` | `--entity-silence` | `3.0` |
-| `endpoint.entity_hold` | `--no-entity-hold`（false） | `true` |
+| `endpoint.entity_hold` | `--entity-hold` / `--no-entity-hold` | `true` |
 | `guard.min_speech` | `--guard-min-speech` | `0.2` |
 | `guard.threshold` | `--guard-threshold` / `--no-threshold` | `0.5`（`null` 关掉这一层） |
 | `guard.db` | `--guard-db` / `--no-energy` | `-35.0`（`null` 关掉这一层） |

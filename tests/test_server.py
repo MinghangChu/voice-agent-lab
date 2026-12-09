@@ -17,7 +17,8 @@ from websockets.exceptions import ConnectionClosedError
 from rawpipe import server
 from rawpipe.audio import FRAME_BYTES
 from rawpipe.llm import FakeLLM
-from rawpipe.session import BargeGuard
+from rawpipe.config import BargeGuard, SessionConfig
+from rawpipe.services import Services
 from rawpipe.stt import FakeSTT
 from rawpipe.tts import FakeTTS
 from rawpipe.tracing import load_traces
@@ -43,10 +44,11 @@ def fake_services():
 
 def open_server(services, tmp_path, two_pass=None):
     stt, llm, tts, vad = services
-    return server.start("127.0.0.1", 0, stt, llm, tts, vad, out=tmp_path,
-                        min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
-                        two_pass=two_pass,
-                        guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
+    services = Services(stt, llm, tts, vad, two_pass=two_pass)
+    config = SessionConfig(
+        min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
+        guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
+    return server.start("127.0.0.1", 0, services, config, out=tmp_path)
 
 
 async def send_frames(ws, frame: bytes, n: int) -> None:

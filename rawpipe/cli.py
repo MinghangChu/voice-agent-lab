@@ -27,10 +27,11 @@ from pathlib import Path
 
 from . import __version__, checks, evals
 from .audio import read_wav_16k_mono
-from .config import RawpipeConfig, find_config_path, load_config
+from .config import EOTPolicy, RawpipeConfig, SessionConfig, find_config_path, load_config
 from .tts import KOKORO_TORCH_MODEL
 from . import server
-from .session import BargeGuard, run_session
+from .services import Services
+from .session import run_session
 from .sinks import FileSink
 from .sim import SimMic
 from .tracing import TraceWriter, format_session_table
@@ -168,6 +169,7 @@ def cmd_make_questions(args: argparse.Namespace) -> None:
 def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rawpipe", description="裸写语音链路：W1 级联闭环，W2 端点检测与打断")
     ap.add_argument("--version", action="version", version=__version__)
+    ap.set_defaults(cfg=cfg)
     ap.add_argument("--config",
                     help="YAML 配置文件；也可用环境变量 RAWPIPE_CONFIG。命令行显式参数优先")
     ap.add_argument("--models-dir", help=f"模型目录，默认 $RAWPIPE_MODELS_DIR 或 {DEFAULT_MODELS_DIR}")
@@ -250,17 +252,6 @@ def build_vad(args: argparse.Namespace):
     return SileroVAD(root / "vad-silero" / "model.onnx", threshold=args.threshold)
 
 
-def build_guard(args: argparse.Namespace, **override) -> BargeGuard:
-    """防自打断的三层。命令行里的三个 --no-* 各关掉一层。"""
-    kw = {
-        "min_speech_sec": args.guard_min_speech,
-        "vad_threshold": None if args.no_threshold else args.guard_threshold,
-        "min_dbfs": None if args.no_energy else args.guard_db,
-    }
-    kw.update(override)
-    return BargeGuard(**kw)
-
-
 def parse_db(text: str) -> float | None:
     """'-30' -> -30.0；'off' / 'none' -> None（不放回声）。"""
     return None if text.lower() in ("off", "none") else float(text)
@@ -287,20 +278,17 @@ def cmd_session(args: argparse.Namespace) -> None:
     stt, llm, tts = build_services(args)
     stt2 = build_stt2(args)
     vad = build_vad(args)
-    eot, eot_policy = build_eot(args)
+    services = Services(stt, llm, tts, vad, two_pass=stt2, eot=build_eot(args))
+    config = session_config(args, args.cfg)
     out = out_dir(args.out, "session")
     mic = SimMic(read_wav_16k_mono(args.wav), echo_db=parse_db(args.echo_db))
     sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
-    print(f"VAD={args.vad}  min_silence={args.min_silence}s  回声={args.echo_db}dB  "
-          f"端点模型={eot_label(args)}  二次识别={stt2.kind if stt2 else 'none'}  输出：{out}", flush=True)
+    print(f"VAD={args.vad}  min_silence={config.min_silence_sec}s  回声={args.echo_db}dB  "
+          f"端点模型={eot_label(args.eot_model, config.eot_policy)}  二次识别={stt2.kind if stt2 else 'none'}  输出：{out}",
+          flush=True)
 
-    records = asyncio.run(run_session(
-        mic, stt, llm, tts, sink, vad, split_kwargs=splitter_kwargs(args),
-        min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
-        entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-        eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang,
-        on_event=live_printer(t0)))
+    records = asyncio.run(run_session(mic, sink, services, config, on_event=live_printer(t0)))
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
         writer.write(r)
@@ -325,17 +313,10 @@ def cmd_session(args: argparse.Namespace) -> None:
 
 def cmd_serve(args: argparse.Namespace) -> None:
     """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
-    stt, llm, tts = build_services(args)
-    stt2 = build_stt2(args)
-    vad = build_vad(args)
-    eot, eot_policy = build_eot(args)
-    kw = dict(out=args.out, split_kwargs=splitter_kwargs(args),
-              min_speech_sec=args.min_speech, min_silence_sec=args.min_silence, guard=build_guard(args),
-              entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-              eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang)
+    services = Services(*build_services(args), build_vad(args), two_pass=build_stt2(args), eot=build_eot(args))
     try:
-        asyncio.run(server.serve_forever(args.host, args.port, stt, llm, tts, vad,
-                                         on_event=live_printer(time.perf_counter()), **kw))
+        asyncio.run(server.serve_forever(args.host, args.port, services, session_config(args, args.cfg), out=args.out,
+                                         on_event=live_printer(time.perf_counter())))
     except KeyboardInterrupt:
         print("\n已停止")
 
@@ -384,18 +365,14 @@ def cmd_eval_sweep(args: argparse.Namespace) -> None:
 
 
 def cmd_eval_endpoint(args: argparse.Namespace) -> None:
-    stt, llm, tts = build_services(args)
-    stt2 = build_stt2(args)
-    vad = build_vad(args)
+    services = build_session_services(args)
+    config = session_config(args, args.cfg)
     out = out_dir(args.out, "endpoint")
-    eot, eot_policy = build_eot(args)
-    print(f"min_silence={args.min_silence}s  阈值={args.threshold}  回声={args.echo_db}dB  "
-          f"端点模型={eot_label(args)}  二次识别={stt2.kind if stt2 else 'none'}  输出：{out}", flush=True)
+    print(f"min_silence={config.min_silence_sec}s  阈值={args.threshold}  回声={args.echo_db}dB  "
+          f"端点模型={eot_label(args.eot_model, config.eot_policy)}  "
+          f"二次识别={services.two_pass.kind if services.two_pass else 'none'}  输出：{out}", flush=True)
     score = asyncio.run(evals.eval_endpoint(
-        stt, llm, tts, vad, Path(args.set), out, min_silence=args.min_silence, min_speech=args.min_speech,
-        echo_db=parse_db(args.echo_db), guard=build_guard(args),
-        entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-        split_kwargs=splitter_kwargs(args), eot=eot, eot_policy=eot_policy, two_pass=stt2, lang=args.lang))
+        services, config, Path(args.set), out, echo_db=parse_db(args.echo_db)))
     print()
     print(score["table"])
     print(f"\n共 {score['turns']} 轮，自打断 {score['self_interrupts']} 次")
@@ -412,9 +389,8 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
 
 def cmd_eval_bargein(args: argparse.Namespace) -> None:
     args.long_replies = not args.short_replies      # 要在加载模型之前定下来
-    stt, llm, tts = build_services(args)
-    stt2 = build_stt2(args)
-    vad = build_vad(args)
+    services = build_session_services(args)
+    config = session_config(args, args.cfg)
     out = out_dir(args.out, "bargein")
     cases = evals.load_bargein_set(Path(args.set))
     ids = [int(x) for x in args.cases.split(",")] if args.cases else [c["id"] for c in cases]
@@ -424,10 +400,7 @@ def cmd_eval_bargein(args: argparse.Namespace) -> None:
         if case["id"] not in ids:
             continue
         r = asyncio.run(evals.run_bargein_case(
-            stt, llm, tts, vad, case, Path(args.set), out, echo_db=parse_db(args.echo_db),
-            guard=build_guard(args), min_silence=args.min_silence, min_speech=args.min_speech,
-            entity_hold=args.entity_hold, entity_silence_sec=args.entity_silence,
-            split_kwargs=splitter_kwargs(args), two_pass=stt2))
+            services, config, case, Path(args.set), out, echo_db=parse_db(args.echo_db)))
         results.append(r)
         print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + _case_line(r), flush=True)
     evals.save_json(out / "bargein.json", results)
@@ -468,20 +441,15 @@ def cmd_eval_echo(args: argparse.Namespace) -> None:
 
 async def _echo_main(args: argparse.Namespace) -> None:
     args.long_replies = not args.short_replies
-    stt, llm, tts = build_services(args)
-    stt2 = build_stt2(args)
+    services = build_session_services(args)
+    config = session_config(args, args.cfg)
     set_dir = Path(args.set)
     question = read_wav_16k_mono(set_dir / evals.load_bargein_set(set_dir)[0]["question_file"])
 
-    async def run_all(configs: list[tuple[str, float | None, BargeGuard | None]], out: Path) -> list[dict]:
+    async def run_all(runs: list[tuple[str, float | None, SessionConfig]], out: Path) -> list[dict]:
         results = []
-        for label, echo_db, guard in configs:
-            vad = build_vad(args)
-            r = await evals.run_echo_control(stt, llm, tts, vad, question, out, echo_db=echo_db, guard=guard,
-                                             min_silence=args.min_silence, min_speech=args.min_speech,
-                                             entity_hold=args.entity_hold,
-                                             entity_silence_sec=args.entity_silence,
-                                             split_kwargs=splitter_kwargs(args), two_pass=stt2)
+        for label, echo_db, run_config in runs:
+            r = await evals.run_echo_control(services, run_config, question, out, echo_db=echo_db)
             r["label"] = label
             results.append(r)
             print(f"  {label:<22s} 回声电平 {r['echo_dbfs']:6.1f}dBFS  回复 {r['reply_sec']:4.1f}s  "
@@ -493,18 +461,20 @@ async def _echo_main(args: argparse.Namespace) -> None:
     results = []
     if args.layers:
         db = parse_db(args.echo_db)
-        base = build_guard(args)
-        configs = [("关口都开", db, base),
-                   ("关掉能量门槛", db, BargeGuard(**{**base.__dict__, "min_dbfs": None})),
-                   ("关掉防抖", db, BargeGuard(**{**base.__dict__, "min_speech_sec": 0.12})),
-                   ("关掉尾音把关", db, BargeGuard(**{**base.__dict__, "tail_sec": 0.0})),
-                   ("全部关掉", db, BargeGuard(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None, tail_sec=0.0))]
+        def without(**layers) -> SessionConfig:
+            return config.model_copy(update={"guard": config.guard.model_copy(update=layers)})
+
+        runs = [("关口都开", db, config),
+                ("关掉能量门槛", db, without(min_dbfs=None)),
+                ("关掉防抖", db, without(min_speech_sec=0.12)),
+                ("关掉尾音把关", db, without(tail_sec=0.0)),
+                ("全部关掉", db, without(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None, tail_sec=0.0))]
         print(f"回声 {args.echo_db}dB，逐层关闭。输出：{out}", flush=True)
-        results += await run_all(configs, out)
+        results += await run_all(runs, out)
     else:
         dbs = [parse_db(x) for x in args.db.split(",")]
         print(f"回声衰减从 {dbs[0]}dB 到 {dbs[-1]}dB。输出：{out}", flush=True)
-        results += await run_all([(f"回声 {db}dB", db, build_guard(args)) for db in dbs], out)
+        results += await run_all([(f"回声 {db}dB", db, config) for db in dbs], out)
     bad = [r for r in results if r["self_interrupted"]]
     print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
     print(f"结果：{out / 'echo.json'}")
@@ -593,28 +563,56 @@ def _asr_summary(result: dict, metric_label: str) -> str:
     return "\n".join(lines)
 
 
-def splitter_kwargs(args: argparse.Namespace) -> dict:
-    """切句器的参数，按语言取默认值。命令行给了就以命令行为准。"""
-    lang = getattr(args, "lang", "zh") or "zh"
-    kw = {"first_max": args.first_max if args.first_max is not None else (16 if lang == "en" else 24),
-          "soft_min": args.soft_min if args.soft_min is not None else 2}
-    if lang == "en":
-        kw["by_word"] = True
-    return kw
+def session_config(args: argparse.Namespace, cfg: RawpipeConfig | None) -> SessionConfig:
+    """会话参数：把命令行和 YAML 合并。命令行显式给出的优先于 YAML，YAML 优先于默认值。"""
+    guard = {}
+    if args.guard_min_speech is not None:
+        guard["min_speech_sec"] = args.guard_min_speech
+    if args.no_threshold:
+        guard["vad_threshold"] = None
+    elif args.guard_threshold is not None:
+        guard["vad_threshold"] = args.guard_threshold
+    if args.no_energy:
+        guard["min_dbfs"] = None
+    elif args.guard_db is not None:
+        guard["min_dbfs"] = args.guard_db
+    cli = {
+        "lang": args.lang,
+        "min_speech_sec": args.min_speech_sec, "min_silence_sec": args.min_silence_sec,
+        "entity_hold": args.entity_hold, "entity_silence_sec": args.entity_silence_sec,
+        "guard": guard,
+        "eot_policy": _given({"pause_sec": args.eot_pause, "recheck_sec": args.eot_recheck,
+                              "threshold": args.eot_threshold}),
+        "splitter": _given({"first_max": args.first_max, "soft_min": args.soft_min}),
+    }
+    values = cfg.session_overrides() if cfg is not None else {}
+    for key, value in cli.items():
+        if isinstance(value, dict):
+            values.setdefault(key, {}).update(value)
+        elif value is not None:
+            values[key] = value
+    return SessionConfig.model_validate(values)
 
 
-def eot_label(args: argparse.Namespace) -> str:
+def _given(options: dict) -> dict:
+    """命令行里给出了值的项。没给的不出现在结果里，好让 YAML 的值生效。"""
+    return {key: value for key, value in options.items() if value is not None}
+
+
+def build_session_services(args: argparse.Namespace) -> Services:
+    return Services(*build_services(args), build_vad(args), two_pass=build_stt2(args), eot=build_eot(args))
+
+
+def eot_label(model: str, policy: EOTPolicy) -> str:
     """日志里怎么写当前用的端点模型。"""
-    return "none" if args.eot_model in (None, "none") else (
-        f"{args.eot_model}（静音 {args.eot_pause}s 后开始判断，阈值 {args.eot_threshold}）")
+    return "none" if model in (None, "none") else f"{model}（静音 {policy.pause_sec}s 后开始判断，阈值 {policy.threshold}）"
 
 
 def build_eot(args: argparse.Namespace):
     """按 --eot-model / 配置建语义端点模型。默认不开（None），这时只按静音时长判说完。"""
-    from .eot import EOTPolicy, build_eot as _build
-    policy = EOTPolicy(pause_sec=args.eot_pause, recheck_sec=args.eot_recheck, threshold=args.eot_threshold)
+    from .eot import build_eot as _build
     if args.eot_model in (None, "none"):
-        return None, policy
+        return None
     try:
         model = _build(
             args.eot_model,
@@ -633,7 +631,7 @@ def build_eot(args: argparse.Namespace):
                  f"{root / backbone_dir}（hf download Qwen/Qwen3-ASR-0.6B-hf），"
                  "下载前先设 HF_ENDPOINT=https://hf-mirror.com")
     print(f"[加载] 端点模型 {args.eot_model}：权重显存 {model.vram_gb:.2f}GB，设备 {model.device}", flush=True)
-    return model, policy
+    return model
 
 
 def add_asr2_args(p, default: str = "none", cfg: RawpipeConfig | None = None) -> None:
@@ -654,18 +652,20 @@ def add_session_args(p, cfg: RawpipeConfig | None = None) -> None:
     p.add_argument("--vad", choices=["silero", "energy", "fake"], default="silero", help="VAD 实现（默认 silero）")
     p.add_argument("--vad-script", default="", help="--vad fake 时哪几段是语音，比如 '1-3,6-8.5'")
     p.add_argument("--threshold", type=float, default=0.5, help="Silero 的有声阈值（默认 0.5）")
-    p.add_argument("--min-speech", type=float, default=0.12, help="连续有声多久才算开口（默认 0.12s）")
-    p.add_argument("--min-silence", type=float, default=2.0, help="开口后连续无声多久才算说完（默认 2.0s）")
-    p.add_argument("--entity-silence", type=float, default=3.0,
+    p.add_argument("--min-speech", dest="min_speech_sec", type=float,
+                   help="连续有声多久才算开口（默认 0.12s）")
+    p.add_argument("--min-silence", dest="min_silence_sec", type=float,
+                   help="开口后连续无声多久才算说完（默认 2.0s）")
+    p.add_argument("--entity-silence", dest="entity_silence_sec", type=float,
                    help="句尾像数字/邮箱/地址时，静音放宽到这个上限（默认 3.0s）")
-    p.add_argument("--no-entity-hold", action="store_false", dest="entity_hold", default=True,
-                   help="关掉句尾实体保护")
+    p.add_argument("--entity-hold", action=argparse.BooleanOptionalAction,
+                   help="句尾实体保护，--no-entity-hold 关掉（默认开）")
     p.add_argument("--eot-model", choices=["none", "voxturn"], default="none",
                    help="语义端点模型：静音 --eot-pause 秒后由模型判断是否说完，--min-silence 变成兜底的上限。"
                         "默认 none，只按静音时长判断")
-    p.add_argument("--eot-pause", type=float, default=0.2, help="静音多久后开始问端点模型（默认 0.2s）")
-    p.add_argument("--eot-recheck", type=float, default=0.25, help="模型说「没说完」时，隔多久再问一次（默认 0.25s）")
-    p.add_argument("--eot-threshold", type=float, default=0.8, help="「说完了」的概率达到多少就判说完（默认 0.8）")
+    p.add_argument("--eot-pause", type=float, help="静音多久后开始问端点模型（默认 0.2s）")
+    p.add_argument("--eot-recheck", type=float, help="模型说「没说完」时，隔多久再问一次（默认 0.25s）")
+    p.add_argument("--eot-threshold", type=float, help="「说完了」的概率达到多少就判说完（默认 0.8）")
     p.add_argument("--eot-fast", action=argparse.BooleanOptionalAction, default=True,
                    help="VoxTurn 服务模式：合并 LoRA + CUDA Graph（默认开；精确评测可关）")
     p.add_argument("--eot-device", choices=["cuda", "cpu"], default="cuda",
@@ -676,33 +676,21 @@ def add_session_args(p, cfg: RawpipeConfig | None = None) -> None:
                    help="相对 --models-dir 的 Qwen3-ASR-0.6B 目录（默认 qwen3-asr-0.6b-hf）")
     p.add_argument("--first-max", type=int, help="切句器：首句最长多少字（英语按词计；默认中文 24、英语 16）")
     p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
-    if cfg is not None:
-        p.set_defaults(first_max=cfg.splitter.first_max, soft_min=cfg.splitter.soft_min)
     add_asr2_args(p, cfg=cfg)
-    p.add_argument("--guard-min-speech", type=float, default=0.2, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
-    p.add_argument("--guard-threshold", type=float, default=0.5, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
-    p.add_argument("--guard-db", type=float, default=-35.0, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音")
+    p.add_argument("--guard-min-speech", type=float, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
+    p.add_argument("--guard-threshold", type=float, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
+    p.add_argument("--guard-db", type=float, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音（默认 -35）")
     p.add_argument("--no-energy", action="store_true", help="关掉能量门槛这一层")
     p.add_argument("--no-threshold", action="store_true", help="关掉阈值这一层")
     if cfg is not None:
         p.set_defaults(
             vad=cfg.endpoint.vad,
             threshold=cfg.endpoint.vad_threshold,
-            min_speech=cfg.endpoint.min_speech,
-            min_silence=cfg.endpoint.min_silence,
-            entity_silence=cfg.endpoint.entity_silence,
-            entity_hold=cfg.endpoint.entity_hold,
             eot_model=cfg.eot.model,
-            eot_pause=cfg.eot.pause_sec,
-            eot_recheck=cfg.eot.recheck_sec,
-            eot_threshold=cfg.eot.threshold,
             eot_fast=cfg.eot.fast,
             eot_device=cfg.eot.device,
             eot_model_dir=cfg.eot.model_dir,
             eot_backbone_dir=cfg.eot.backbone_dir,
-            guard_min_speech=cfg.guard.min_speech,
-            guard_threshold=cfg.guard.threshold,
-            guard_db=cfg.guard.db,
         )
 
 

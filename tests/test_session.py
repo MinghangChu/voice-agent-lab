@@ -12,7 +12,9 @@ import numpy as np
 import pytest
 
 from rawpipe.audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
+from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig
 from rawpipe.llm import FakeLLM
+from rawpipe.services import Services
 from rawpipe.session import run_session
 from rawpipe.stt import FakeSTT
 from rawpipe.tts import FakeTTS
@@ -125,16 +127,20 @@ class Src:
         return self._gen
 
 
-def go(source, segments, stt, llm, tts, sink, hook, guard=None, **session_kw):
-    """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。"""
+def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None, **config_kw):
+    """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。
+
+    config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口。
+    """
     if not hasattr(source, "frames"):
         source = Src(source)
 
     async def main():
-        kw = dict(min_silence_sec=0.6, guard=guard)
-        kw.update(session_kw)
-        records = await asyncio.wait_for(
-            run_session(source, stt, llm, tts, sink, FakeVAD(segments), on_event=hook, **kw), 10)
+        services = Services(stt, llm, tts, FakeVAD(segments), two_pass=two_pass, eot=eot)
+        config = SessionConfig(**{"min_silence_sec": 0.6, **config_kw})
+        if guard is not None:
+            config.guard = guard
+        records = await asyncio.wait_for(run_session(source, sink, services, config, on_event=hook), 10)
         return [r.to_dict() for r in records]
 
     return asyncio.run(main())
@@ -407,8 +413,8 @@ def test_interrupt_stops_the_generation_thread():
     llm = ThreadLLM()
     async def main():
         records = await asyncio.wait_for(
-            run_session(Src(frames()), stt, llm, tts, sink, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]),
-                        on_event=hook, min_silence_sec=0.6), 5)
+            run_session(Src(frames()), sink, Services(stt, llm, tts, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)])),
+                        SessionConfig(min_silence_sec=0.6), on_event=hook), 5)
         return [r.events for r in records]
 
     events = asyncio.run(main())
@@ -513,7 +519,7 @@ def test_guard_can_be_disabled():
         sink.release.set()                        # 放开播放，让回复播完
         await asyncio.sleep(0.3)
 
-    from rawpipe.session import BargeGuard
+    from rawpipe.config import BargeGuard
 
     start = (nf(0.96) + nf(1.0)) * SEC
     stt, llm, tts = services([TEXT1, TEXT2])
@@ -653,8 +659,6 @@ class FakeEOT:
         return self.prob
 
 
-from rawpipe.eot import EOTPolicy  # noqa: E402
-
 
 def eot_frames(pause_sec: float, hook=None):
     """第一句 0.5 秒，停顿 pause_sec 秒（等第一轮回复播完），第二句 0.5 秒，最后 2 秒静音。"""
@@ -714,3 +718,19 @@ def test_eot_model_is_not_asked_before_pause_sec():
     assert len(eot.calls) == 1                              # 只有最后那段 2 秒静音里问过；0.1 秒的停顿没触发
     assert records[0]["eot_checks"][0]["silence_sec"] >= 0.2
     assert records[0]["counts"]["eot_check"] == 1
+
+
+def test_eval_entry_points_pass_the_endpoint_model_and_language(tmp_path):
+    """回声评测和会话走同一个入口：services.eot、config 原样生效，不会被入口丢掉。"""
+    from rawpipe import evals
+    from rawpipe.sim import silence
+
+    eot = FakeEOT(0.9)
+    stt, llm, tts = services([TEXT1], reply="好。")
+    question = silence(0.5) + frame(3000) * nf(0.5) + frame(0) * nf(2.5)
+    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), eot=eot)
+    config = SessionConfig(lang="en", min_silence_sec=2.0, eot_policy=EOTPolicy(threshold=0.5))
+
+    result = asyncio.run(evals.run_echo_control(services_, config, question, tmp_path, echo_db=None))
+
+    assert result["turns"] == 1 and eot.calls[0][1] == "en"

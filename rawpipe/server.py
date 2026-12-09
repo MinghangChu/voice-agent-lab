@@ -3,7 +3,7 @@
 服务器没有声卡，麦克风和扬声器都在你自己的电脑上（浏览器里）：
 
     浏览器麦克风 ──16k/16bit/单声道，每帧 32ms──► MicSource ─┐
-                                                            ├─► run_session（session.py，没有改）
+                                                            ├─► run_session（session.py）
     浏览器扬声器 ◄──24k/16bit/单声道，每帧 20ms── NetSink ◄──┘
 
 协议（同一条连接）：
@@ -35,6 +35,8 @@ from websockets.http11 import Headers, Response
 
 from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample
 from .evals import write_wav
+from .config import SessionConfig
+from .services import Services
 from .session import Item, run_session
 from .sources import sleep_until
 from .tracing import TraceWriter, TurnTrace, format_session_table, now
@@ -168,22 +170,19 @@ async def _receive(ws, mic: MicSource) -> None:
             mic.end()
 
 
-async def _one_session(ws, stt, llm, tts, vad, out: Path, *, split_kwargs: dict | None,
-                       min_speech_sec: float, min_silence_sec: float, guard,
-                       entity_hold: bool = True, entity_silence_sec: float = 3.0,
-                       eot=None, eot_policy=None, two_pass=None, lang: str = "zh",
+async def _one_session(ws, services: Services, config: SessionConfig, out: Path, *,
                        on_event=None) -> list[TurnTrace]:
     """跑完一次会话：等 start，收音频，回复，发 done。返回每一轮的时间线。"""
     first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
     if first.get("type") != "start":
         raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
-    if isinstance(getattr(llm, "history", None), list):
-        llm.history.clear()                             # 每次连接是一次全新的对话
+    if isinstance(getattr(services.llm, "history", None), list):
+        services.llm.history.clear()                    # 每次连接是一次全新的对话
 
     out.mkdir(parents=True, exist_ok=True)
     outbox: asyncio.Queue = asyncio.Queue()
     mic = MicSource()
-    sink = NetSink(outbox, tts.sample_rate, out / "reply.wav")
+    sink = NetSink(outbox, services.tts.sample_rate, out / "reply.wav")
     sender = asyncio.create_task(_send_loop(ws, outbox))
     to_page = page_events(outbox)
 
@@ -193,11 +192,7 @@ async def _one_session(ws, stt, llm, tts, vad, out: Path, *, split_kwargs: dict 
             on_event(kind, trace)
 
     rx = asyncio.create_task(_receive(ws, mic))
-    session = asyncio.create_task(run_session(
-        mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
-        min_speech_sec=min_speech_sec, min_silence_sec=min_silence_sec, guard=guard,
-        entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-        eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang, on_event=on_kind))
+    session = asyncio.create_task(run_session(mic, sink, services, config, on_event=on_kind))
     try:
         # 会话先结束是正常走完；接收先结束说明浏览器断线了，这时把会话也收掉
         await asyncio.wait({rx, session}, return_when=asyncio.FIRST_COMPLETED)
@@ -235,16 +230,9 @@ def _page(connection, request):
     return Response(404, "Not Found", Headers({"Content-Type": "text/plain; charset=utf-8"}), b"not found")
 
 
-def start(host: str, port: int, stt, llm, tts, vad, *, out: str | Path = "runs",
-          split_kwargs: dict | None = None, min_speech_sec: float = 0.12,
-          min_silence_sec: float = 2.0, guard=None, entity_hold: bool = True,
-          entity_silence_sec: float = 3.0, eot=None, eot_policy=None, two_pass=None,
-          lang: str = "zh", on_event=None):
+def start(host: str, port: int, services: Services, config: SessionConfig, *, out: str | Path = "runs",
+          on_event=None):
     """启动服务，返回一个 async with 可用的对象。端口传 0 表示随便挑一个空闲的。"""
-    kw = dict(split_kwargs=split_kwargs, min_speech_sec=min_speech_sec,
-              min_silence_sec=min_silence_sec, guard=guard,
-              entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-              eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang, on_event=on_event)
     busy = asyncio.Lock()
 
     async def handler(ws) -> None:
@@ -255,7 +243,7 @@ def start(host: str, port: int, stt, llm, tts, vad, *, out: str | Path = "runs",
         async with busy:
             session_dir = Path(out) / "live" / time.strftime("%m%d-%H%M%S")
             try:
-                records = await _one_session(ws, stt, llm, tts, vad, session_dir, **kw)
+                records = await _one_session(ws, services, config, session_dir, on_event=on_event)
             except (BrowserGone, ConnectionClosed, asyncio.TimeoutError) as e:
                 print(f"\n[浏览器断开] {session_dir}  {type(e).__name__}", flush=True)
                 return
@@ -270,10 +258,11 @@ def start(host: str, port: int, stt, llm, tts, vad, *, out: str | Path = "runs",
     return serve(handler, host, port, process_request=_page, compression=None)
 
 
-async def serve_forever(host: str, port: int, stt, llm, tts, vad, **kw) -> None:
-    async with start(host, port, stt, llm, tts, vad, **kw) as server:
+async def serve_forever(host: str, port: int, services: Services, config: SessionConfig, *,
+                        out: str | Path = "runs", on_event=None) -> None:
+    async with start(host, port, services, config, out=out, on_event=on_event) as server:
         addr = server.sockets[0].getsockname()
         print(f"\n服务已启动。在自己电脑上建隧道：ssh -L {addr[1]}:127.0.0.1:{addr[1]} -p <端口> root@<主机>\n"
               f"然后打开 http://localhost:{addr[1]}/ ，点「开始对话」\n"
-              f"输出目录：{Path(kw.get('out', 'runs')) / 'live'}\n", flush=True)
+              f"输出目录：{Path(out) / 'live'}\n", flush=True)
         await server.serve_forever()

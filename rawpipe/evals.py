@@ -18,8 +18,10 @@ import numpy as np
 
 from .audio import FRAME_SEC, SAMPLE_RATE, WaveWriter, iter_frames, read_wav_16k_mono, resample
 from .checks import cer, wer
+from .config import SessionConfig
 from .endpoint import Endpointer, segments_from_flags
-from .session import BargeGuard, run_session
+from .services import Services
+from .session import run_session
 from .sinks import FileSink
 from .sim import SimMic, silence
 from .tracing import TraceWriter, format_session_table, now
@@ -283,11 +285,8 @@ def sweep_endpoint(pcm: bytes, model_path: Path, ds: dict, silences=(0.3, 0.5, 0
     return rows
 
 
-async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_silence: float = 2.0,
-                        min_speech: float = 0.12, echo_db: float | None = -30.0, guard=None,
-                        entity_hold: bool = True, entity_silence_sec: float = 3.0,
-                        split_kwargs: dict | None = None, gap: float = 2.0,
-                        eot=None, eot_policy=None, two_pass=None, lang: str = "zh") -> dict:
+async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path, out: Path, *,
+                        echo_db: float | None = -30.0, gap: float = 2.0) -> dict:
     """用真模型跑完 30 句：识别、回复、回声模拟都在，最后按 oracle 打分。
 
     用户不是一口气把 30 句说完的：每一句的回复播完（或者没出声就结束）之后，隔 gap 秒再说下一句。
@@ -298,7 +297,7 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
     clips = [read_wav_16k_mono(set_dir / u["file"]) for u in ds["utterances"]]
     lead = 0.5
     mic = SimMic(silence(lead) + clips[0], total_sec=900, echo_db=echo_db)
-    sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
 
     state = {"next": 1, "armed": False, "scheduled_at": None, "utterances": [], "speech": []}
 
@@ -327,11 +326,7 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
             else:
                 mic.stopped = True
 
-    records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
-                                min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
-                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                eot=eot, eot_policy=eot_policy, two_pass=two_pass, lang=lang,
-                                on_event=on_event)
+    records = await run_session(mic, sink, services, config, on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
@@ -344,7 +339,7 @@ async def eval_endpoint(stt, llm, tts, vad, set_dir: Path, out: Path, *, min_sil
     ends = [r.events["endpoint"] - mic.t0 for r in records if "endpoint" in r.events]
     score = score_endpoint(starts, ends, dynamic)
     score.update({
-        "min_silence": min_silence, "echo_db": echo_db, "turns": len(records),
+        "min_silence": config.min_silence_sec, "echo_db": echo_db, "turns": len(records),
         "self_interrupts": sum(1 for r in records if "barge_in" in r.events),
         "user_dbfs": round(level_in_speech(mic.user, state["speech"]), 1),
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
@@ -380,24 +375,21 @@ def load_bargein_set(set_dir: Path) -> list[dict]:
     return json.loads((set_dir / "bargein_set.json").read_text(encoding="utf-8"))
 
 
-async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: Path, *,
-                           echo_db: float | None = -30.0, guard=None, min_silence: float = 2.0,
-                           min_speech: float = 0.12, entity_hold: bool = True,
-                           entity_silence_sec: float = 3.0,
-                           split_kwargs: dict | None = None, two_pass=None) -> dict:
+async def run_bargein_case(services: Services, config: SessionConfig, case: dict, set_dir: Path, out: Path, *,
+                           echo_db: float | None = -30.0) -> dict:
     """跑一例：用户提问 → 助手回答播出 offset 秒 → 用户插话。
 
     成功要同时满足四条：停得快（≤500ms）、停得干净（新回复播出的帧数等于产出的帧数）、
     听得清（插话的识别字错误率 ≤20%）、接得上（新回复完整播完）。
     """
     out.mkdir(parents=True, exist_ok=True)
-    if hasattr(llm, "history"):
-        llm.history.clear()                    # 每一例是一场独立的对话
+    if hasattr(services.llm, "history"):
+        services.llm.history.clear()                    # 每一例是一场独立的对话
     question = read_wav_16k_mono(set_dir / case["question_file"])
     interrupt = read_wav_16k_mono(set_dir / case["interrupt_file"])
     lead = lead_silence(interrupt)             # 合成的插话音频开头有一段静音，用户不是从第一个采样点开始说话的
     mic = SimMic(silence(0.5) + question, total_sec=90, echo_db=echo_db)
-    sink = FileSink(out / f"reply_{case['id']}.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / f"reply_{case['id']}.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
     counts: dict[str, int] = defaultdict(int)
     said_at = [None]                           # 插话的语音真正进入麦克风的时刻
 
@@ -410,10 +402,7 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
             # 发生过打断：这是新回复播完；没发生过：旧回复播完。两种情况本例都可以结束了
             mic.stopped = True
 
-    records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
-                                min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
-                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                two_pass=two_pass, on_event=on_event)
+    records = await run_session(mic, sink, services, config, on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
         writer.write(r)
@@ -444,9 +433,9 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
     else:
         res["fail"].append("没有在播放中打断")
 
-    ends = getattr(llm, "generate_ends", [])
+    ends = getattr(services.llm, "generate_ends", [])
     res["llm_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if info["llm_pending"] and any(t >= t_barge for t in ends) else None
-    ends = getattr(tts, "generate_ends", [])
+    ends = getattr(services.tts, "generate_ends", [])
     res["tts_pending"] = info.get("tts_pending", "tts_stop" in old.events)
     tts_pending = res["tts_pending"]
     res["tts_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if tts_pending and any(t >= t_barge for t in ends) else None
@@ -474,16 +463,14 @@ async def run_bargein_case(stt, llm, tts, vad, case: dict, set_dir: Path, out: P
 
 # ---------------------------------------------------------------- 回声对照组
 
-async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *, echo_db: float | None,
-                           guard=None, min_silence: float = 2.0, min_speech: float = 0.12,
-                           entity_hold: bool = True, entity_silence_sec: float = 3.0,
-                           split_kwargs: dict | None = None, two_pass=None) -> dict:
+async def run_echo_control(services: Services, config: SessionConfig, question_pcm: bytes, out: Path, *,
+                           echo_db: float | None) -> dict:
     """只放回声、用户不插话。出现 barge_in 就是一次自打断。"""
     out.mkdir(parents=True, exist_ok=True)
-    if hasattr(llm, "history"):
-        llm.history.clear()
+    if hasattr(services.llm, "history"):
+        services.llm.history.clear()
     mic = SimMic(silence(0.5) + question_pcm, total_sec=90, echo_db=echo_db)
-    sink = FileSink(out / "reply.wav", tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
     counts: dict[str, int] = defaultdict(int)
 
     def on_event(kind: str, trace) -> None:
@@ -491,10 +478,7 @@ async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *
         if kind == "play_done":
             mic.stopped = True
 
-    records = await run_session(mic, stt, llm, tts, sink, vad, split_kwargs=split_kwargs,
-                                min_speech_sec=min_speech, min_silence_sec=min_silence, guard=guard,
-                                entity_hold=entity_hold, entity_silence_sec=entity_silence_sec,
-                                two_pass=two_pass, on_event=on_event)
+    records = await run_session(mic, sink, services, config, on_event=on_event)
     return {
         "echo_db": echo_db,
         "self_interrupted": any("barge_in" in r.events for r in records),
@@ -503,7 +487,7 @@ async def run_echo_control(stt, llm, tts, vad, question_pcm: bytes, out: Path, *
         "completed": bool(records) and "play_last" in records[0].events,
         "user_dbfs": round(level_in_speech(mic.user, active_range(mic.user)), 1),
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
-        "guard": guard.__dict__ if guard is not None else BargeGuard().__dict__,
+        "guard": config.guard.model_dump(),
     }
 
 

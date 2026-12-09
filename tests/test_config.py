@@ -3,9 +3,8 @@ import argparse
 import pytest
 import yaml
 
-from rawpipe.cli import add_session_args, build_guard, build_parser, build_vad, splitter_kwargs
-from rawpipe.config import find_config_path, load_config
-from rawpipe.session import BargeGuard
+from rawpipe.cli import add_session_args, build_parser, build_vad, session_config
+from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig, find_config_path, load_config
 from rawpipe.vad import EnergyVAD, FakeVAD, SileroVAD
 
 
@@ -22,11 +21,9 @@ def test_defaults_without_config():
 def test_empty_config_uses_defaults(tmp_path):
     cfg = load_config(write_config(tmp_path, {}))
     assert cfg.eot.model == "none"
-    assert cfg.eot.threshold == 0.8
-    assert cfg.eot.pause_sec == 0.2
-    assert cfg.eot.recheck_sec == 0.25
+    assert cfg.eot.threshold is None
     assert cfg.eot.fast is True
-    assert cfg.endpoint.min_silence == 2.0
+    assert cfg.endpoint.min_silence is None            # 没写的项不带默认值
     assert cfg.general.lang == "zh"
     assert cfg.asr.two_pass == "none"
     assert cfg.asr.threads == 4
@@ -74,37 +71,67 @@ def test_find_config_path_cli_wins_over_env(tmp_path, monkeypatch):
     assert str(find_config_path(["--config=a.yaml", "--config", "b.yaml"])) == "b.yaml"
 
 
-def test_session_defaults_from_config_and_cli_override(tmp_path):
-    cfg = load_config(
-        write_config(
-            tmp_path,
-            {
-                "endpoint": {"min_silence": 2.5, "entity_silence": 3.5},
-                "eot": {
-                    "model": "voxturn",
-                    "threshold": 0.9,
-                    "pause_sec": 0.3,
-                    "recheck_sec": 0.5,
-                    "fast": False,
-                },
-            },
-        ),
-    )
-    parser = argparse.ArgumentParser()
-    add_session_args(parser, cfg=cfg)
+def serve(cfg=None, *extra: str) -> argparse.Namespace:
+    return build_parser(cfg).parse_args(["serve", *extra])
 
-    from_config = parser.parse_args([])
-    assert from_config.eot_model == "voxturn"
-    assert from_config.eot_threshold == 0.9
-    assert from_config.eot_pause == 0.3
-    assert from_config.eot_recheck == 0.5
-    assert from_config.eot_fast is False
-    assert from_config.min_silence == 2.5
 
-    overridden = parser.parse_args(["--eot-threshold", "0.75", "--no-eot-fast"])
-    assert overridden.eot_threshold == 0.75
-    assert overridden.eot_fast is False
-    assert overridden.eot_pause == 0.3
+def test_session_defaults(tmp_path):
+    assert session_config(serve(), None) == SessionConfig()
+    cfg = load_config(write_config(tmp_path, {}))
+    assert session_config(serve(cfg), cfg) == SessionConfig()
+
+
+def test_yaml_overrides_session_defaults(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "endpoint": {"min_speech": 0.2, "min_silence": 2.5, "entity_silence": 3.5, "entity_hold": False},
+        "guard": {"min_speech": 0.3, "threshold": None, "db": -40},
+        "eot": {"pause_sec": 0.3, "recheck_sec": 0.5, "threshold": 0.9},
+        "splitter": {"first_max": 12, "soft_min": 3},
+    }))
+    config = session_config(serve(cfg), cfg)
+    assert (config.min_speech_sec, config.min_silence_sec, config.entity_silence_sec, config.entity_hold) == (
+        0.2, 2.5, 3.5, False)
+    assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
+    assert config.eot_policy == EOTPolicy(pause_sec=0.3, recheck_sec=0.5, threshold=0.9)
+    assert config.splitter.first_max == 12 and config.splitter.soft_min == 3
+
+
+def test_cli_overrides_yaml(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "endpoint": {"min_silence": 2.5, "entity_hold": False},
+        "guard": {"threshold": None, "db": -40},
+        "eot": {"threshold": 0.9},
+        "splitter": {"first_max": 12},
+    }))
+    config = session_config(serve(cfg, "--min-silence", "1.5", "--entity-hold", "--guard-threshold", "0.7",
+                                  "--guard-db", "-30", "--eot-threshold", "0.75", "--first-max", "20"), cfg)
+    assert config.min_silence_sec == 1.5 and config.entity_hold is True
+    assert config.guard == BargeGuard(vad_threshold=0.7, min_dbfs=-30.0)
+    assert config.eot_policy.threshold == 0.75 and config.splitter.first_max == 20
+
+
+def test_cli_switches_off_a_guard_layer(tmp_path):
+    cfg = load_config(write_config(tmp_path, {"guard": {"threshold": 0.6, "db": -40}}))
+    config = session_config(serve(cfg, "--no-threshold"), cfg)
+    assert config.guard == BargeGuard(vad_threshold=None, min_dbfs=-40.0)
+    assert session_config(serve(cfg, "--no-energy"), cfg).guard == BargeGuard(vad_threshold=0.6, min_dbfs=None)
+
+
+@pytest.mark.parametrize("lang, default", [("zh", 24), ("en", 16)])
+def test_first_sentence_length_defaults_by_language(lang, default):
+    assert SessionConfig(lang=lang).splitter.first_max == default
+    assert SessionConfig(lang="en", splitter={"first_max": 12}).splitter.first_max == 12
+
+
+@pytest.mark.parametrize("data", [
+    {"endpoint": {"min_speech": 0}},
+    {"endpoint": {"min_silence": 1.5, "entity_silence": 0}},
+    {"eot": {"recheck_sec": 0}},
+    {"eot": {"threshold": 1.5}},
+])
+def test_session_values_out_of_range_are_rejected_on_load(tmp_path, data):
+    with pytest.raises(ValueError, match="不合法"):
+        load_config(write_config(tmp_path, data))
 
 
 def test_asr_two_pass_from_config_and_cli(tmp_path):
@@ -179,8 +206,8 @@ def test_extended_sections_defaults(tmp_path):
     assert cfg.general.fake is False
     assert cfg.server.model_dump() == {"host": "127.0.0.1", "port": 8000, "out": "runs"}
     assert cfg.tts.model_dump() == {"speaker": None, "backend": "auto", "device": "cuda"}
-    assert cfg.guard.model_dump() == {"min_speech": 0.2, "threshold": 0.5, "db": -35.0}
-    assert cfg.splitter.model_dump() == {"first_max": None, "soft_min": 2}
+    assert cfg.guard.model_dump(exclude_unset=True) == {}
+    assert cfg.splitter.model_dump(exclude_unset=True) == {}
 
 
 def test_extended_sections_values(tmp_path):
@@ -188,8 +215,8 @@ def test_extended_sections_values(tmp_path):
     assert cfg.general.fake is True
     assert cfg.server.model_dump() == EXTENDED["server"]
     assert cfg.tts.model_dump() == EXTENDED["tts"]
-    assert cfg.guard.model_dump() == EXTENDED["guard"]
-    assert cfg.splitter.model_dump() == EXTENDED["splitter"]
+    assert cfg.guard.model_dump(exclude_unset=True) == EXTENDED["guard"]
+    assert cfg.splitter.model_dump(exclude_unset=True) == EXTENDED["splitter"]
 
 
 @pytest.mark.parametrize("data", [
@@ -208,16 +235,12 @@ def test_extended_out_of_range_is_rejected(tmp_path, data):
 
 def test_serve_extended_sections_and_cli_override(tmp_path):
     cfg = load_config(write_config(tmp_path, EXTENDED))
-
-    def serve(*extra: str) -> argparse.Namespace:
-        return build_parser(cfg).parse_args(["serve", *extra])
-
-    from_config = serve()
+    from_config = serve(cfg)
     assert (from_config.host, from_config.port, from_config.out) == ("0.0.0.0", 9000, "/tmp/rawpipe-live")
     assert (from_config.speaker, from_config.tts_backend, from_config.tts_device) == ("zm_yunxi", "torch", "cpu")
     assert from_config.fake is True
-    assert build_guard(from_config) == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
-    assert splitter_kwargs(from_config) == {"first_max": 12, "soft_min": 3}
+    assert session_config(from_config, cfg).guard == BargeGuard(min_speech_sec=0.3, vad_threshold=None, min_dbfs=-40.0)
+    assert session_config(from_config, cfg).splitter.first_max == 12
 
     overridden = build_parser(cfg).parse_args(
         ["--speaker", "zf_xiaobei", "--tts-backend", "sherpa", "--tts-device", "cuda", "serve",
@@ -225,13 +248,9 @@ def test_serve_extended_sections_and_cli_override(tmp_path):
     assert (overridden.port, overridden.speaker, overridden.tts_backend, overridden.tts_device) == (
         9001, "zf_xiaobei", "sherpa", "cuda")
     assert overridden.fake is False
-    assert build_guard(overridden) == BargeGuard(min_speech_sec=0.3, vad_threshold=0.7, min_dbfs=-30.0)
-    assert splitter_kwargs(overridden) == {"first_max": 12, "soft_min": 1}
-
-    (tmp_path / "off").mkdir()
-    off = load_config(write_config(tmp_path / "off", {"guard": {"threshold": 0.5, "db": -35.0}}))
-    assert build_guard(build_parser(off).parse_args(["serve", "--no-threshold"])) == BargeGuard(vad_threshold=None)
-    assert build_guard(build_parser(off).parse_args(["serve", "--no-energy"])) == BargeGuard(min_dbfs=None)
+    config = session_config(overridden, cfg)
+    assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=0.7, min_dbfs=-30.0)
+    assert (config.splitter.first_max, config.splitter.soft_min) == (12, 1)
 
 
 def test_fake_from_config_applies_to_commands_that_support_it(tmp_path):

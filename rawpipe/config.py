@@ -1,9 +1,11 @@
-"""YAML 配置：把模型路径、端点参数和 EOT 策略从命令行参数里抽出来。
+"""配置：会话参数的类型定义，以及 YAML 配置文件。
 
-入口在 `rawpipe.cli.main()`：先扫描 `--config` / `RAWPIPE_CONFIG`，加载配置，再把它当作
-argparse 的默认值。优先级：
+会话参数只有一个定义处：`SessionConfig`，默认值和取值范围都写在它里面。
 
-    命令行显式参数  >  --config / RAWPIPE_CONFIG  >  代码里的默认值
+YAML 配置只表示「改了哪几项」，本身不带默认值。入口在 `rawpipe.cli.main()`：先扫描
+`--config` / RAWPIPE_CONFIG，读入配置，再和命令行合并（`cli.session_config`）。优先级：
+
+    命令行显式参数  >  --config / RAWPIPE_CONFIG  >  SessionConfig 的默认值
 
 示例：
 
@@ -11,6 +13,7 @@ argparse 的默认值。优先级：
     RAWPIPE_CONFIG=configs/fixed-silence.yaml python -m rawpipe eval-endpoint
 
 `--config` 也可以放在支持它的子命令后面（session / serve / eval-*），效果一样。
+字段和命令行的对应关系见 configs/README.md。
 """
 
 from __future__ import annotations
@@ -20,11 +23,91 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# ---------------------------------------------------------------- 会话参数
+
+class BargeGuard(_Model):
+    """防自打断的几道关口。只在 THINKING、SPEAKING 两个状态下生效，None 表示这一层不用。
+
+    min_dbfs        能量门槛：播放期间帧能量低于它不算语音。这是起主要作用的一层
+    min_speech_sec  防抖：播放期间连续有声要更久才算开口
+    vad_threshold   阈值：播放期间把 VAD 的阈值抬高（只对有 threshold 属性的 VAD 生效）
+    tail_sec        播放结束之后，这几道关口继续生效多久
+
+    取值的依据（W2 回声对照，见 docs/W2-问题与解决方案.md）：
+      回声 -30dB 时，能量门槛 -35dBFS 一层就够；阈值从 0.7 降到 0.5、防抖从 0.3s 降到 0.2s，
+      自打断的临界点都还在 -18dB 附近。所以默认不再抬高阈值，防抖取 0.2s，
+      这样插话的停播时间能快 100ms 左右。
+    """
+
+    min_speech_sec: float = Field(default=0.2, gt=0.0)
+    vad_threshold: float | None = Field(default=0.5, ge=0.0, le=1.0)
+    min_dbfs: float | None = -35.0
+    # 扬声器的最后一帧放完，回声还要经过延迟和一帧的边界才到麦克风，VAD 自己也有几十毫秒的拖尾。
+    # 实测播完 115ms 后还会被尾音误触发
+    tail_sec: float = Field(default=0.3, ge=0.0)
+
+
+class EOTPolicy(_Model):
+    """什么时候问语义端点模型、概率多高算说完。
+
+    pause_sec     静音达到这么久才第一次问。VoxTurn 作者给的 LiveKit 接入是在 200 毫秒静音处问第一次
+    recheck_sec   没达到阈值时，隔多久再问一次。停顿越久模型越有把握，所以要反复问而不是只问一次
+    threshold     「说完了」的概率达到多少就判说完。VoxTurn 论文的默认值是 0.8；
+                  调低响应更快、更容易打断，调高更稳、但更多的话要等到静音上限
+    """
+
+    pause_sec: float = Field(default=0.2, ge=0.0)
+    recheck_sec: float = Field(default=0.25, gt=0.0)
+    threshold: float = Field(default=0.8, ge=0.0, le=1.0)
+
+
+class SplitterSettings(_Model):
+    first_max: int | None = Field(default=None, ge=1, description="首句最长多少字；None 表示按语言取默认")
+    soft_min: int = Field(default=2, ge=0)
+
+
+class SessionConfig(_Model):
+    """一次连续会话的全部参数。
+
+    lang                 对话语言，决定切句按字还是按词，以及首句长度的默认值
+    min_speech_sec       连续有声多久才算开口
+    min_silence_sec      开口后连续无声多久才算说完；开了语义端点模型时是兜底的上限
+    max_utterance_sec    一句话最长多久，到了强制判说完
+    preroll_sec          开口之前缓存多长的音频，用来找回这句话真正的开头
+    entity_hold          句尾像数字、邮箱、地址时把静音放宽到 entity_silence_sec
+    guard                防自打断的关口，见 BargeGuard
+    eot_policy           语义端点模型的用法，见 EOTPolicy
+    splitter             切句的首句长度
+    """
+
+    lang: Literal["zh", "en"] = "zh"
+    min_speech_sec: float = Field(default=0.12, gt=0.0)
+    min_silence_sec: float = Field(default=2.0, gt=0.0)
+    max_utterance_sec: float = Field(default=30.0, gt=0.0)
+    preroll_sec: float = Field(default=1.0, ge=0.0)
+    entity_hold: bool = True
+    entity_silence_sec: float = Field(default=3.0, gt=0.0)
+    guard: BargeGuard = Field(default_factory=BargeGuard)
+    eot_policy: EOTPolicy = Field(default_factory=EOTPolicy)
+    splitter: SplitterSettings = Field(default_factory=SplitterSettings)
+
+    @model_validator(mode="after")
+    def _first_max_by_lang(self) -> "SessionConfig":
+        if self.splitter.first_max is None:
+            self.splitter.first_max = 16 if self.lang == "en" else 24
+        return self
+
+
+# ---------------------------------------------------------------- YAML 配置文件
 
 class _Section(BaseModel):
-    # 拼错 key 时直接报错，不要静默忽略。
     model_config = ConfigDict(extra="forbid")
 
 
@@ -60,34 +143,35 @@ class TTSConfig(_Section):
 
 
 class GuardConfig(_Section):
-    min_speech: float = Field(default=0.2, gt=0.0, description="播放期间连续有声多久才算插话，等价于 --guard-min-speech")
+    min_speech: float | None = Field(default=None, description="播放期间连续有声多久才算插话，等价于 --guard-min-speech")
     threshold: float | None = Field(
-        default=0.5, ge=0.0, le=1.0, description="播放期间的 VAD 阈值，等价于 --guard-threshold；null 等价于 --no-threshold")
+        default=None, description="播放期间的 VAD 阈值，等价于 --guard-threshold；null 等价于 --no-threshold")
     db: float | None = Field(
-        default=-35.0, description="播放期间的能量门槛（dBFS），等价于 --guard-db；null 等价于 --no-energy")
+        default=None, description="播放期间的能量门槛（dBFS），等价于 --guard-db；null 等价于 --no-energy")
 
 
 class SplitterConfig(_Section):
     first_max: int | None = Field(
-        default=None, ge=1, description="首句最长多少字（英语按词计），等价于 --first-max；null 表示按语言取默认")
-    soft_min: int = Field(
-        default=2, ge=0, description="首句在逗号前至少多少字才切（英语按词计），等价于 --soft-min")
+        default=None, description="首句最长多少字（英语按词计），等价于 --first-max；不写表示按语言取默认")
+    soft_min: int | None = Field(
+        default=None, description="首句在逗号前至少多少字才切（英语按词计），等价于 --soft-min")
 
 
 class EndpointConfig(_Section):
     vad: Literal["silero", "energy", "fake"] = "silero"
     vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    min_speech: float = Field(default=0.12, gt=0.0)
-    min_silence: float = Field(default=2.0, gt=0.0)
-    entity_silence: float = Field(default=3.0, gt=0.0)
-    entity_hold: bool = True
+    min_speech: float | None = Field(default=None, description="连续有声多久才算开口，等价于 --min-speech")
+    min_silence: float | None = Field(default=None, description="开口后连续无声多久才算说完，等价于 --min-silence")
+    entity_silence: float | None = Field(
+        default=None, description="句尾像数字、邮箱、地址时，静音放宽到这个上限，等价于 --entity-silence")
+    entity_hold: bool | None = Field(default=None, description="是否启用句尾实体保护，等价于 --entity-hold")
 
 
 class EOTConfig(_Section):
     model: Literal["none", "voxturn"] = Field(default="none", description="等价于 --eot-model")
-    pause_sec: float = Field(default=0.2, ge=0.0, description="等价于 --eot-pause")
-    recheck_sec: float = Field(default=0.25, gt=0.0, description="等价于 --eot-recheck")
-    threshold: float = Field(default=0.8, ge=0.0, le=1.0, description="等价于 --eot-threshold")
+    pause_sec: float | None = Field(default=None, description="静音多久后开始问模型，等价于 --eot-pause")
+    recheck_sec: float | None = Field(default=None, description="模型说「没说完」时，隔多久再问一次，等价于 --eot-recheck")
+    threshold: float | None = Field(default=None, description="「说完了」的概率达到多少就判说完，等价于 --eot-threshold")
     fast: bool = Field(default=True, description="VoxTurn 服务模式（合并 LoRA + CUDA Graph）")
     device: Literal["cuda", "cpu"] = "cuda"
     model_dir: str = Field(default="voxturn", description="相对 models.root 的 VoxTurn 权重目录")
@@ -127,6 +211,25 @@ class RawpipeConfig(_Section):
     guard: GuardConfig = Field(default_factory=GuardConfig)
     splitter: SplitterConfig = Field(default_factory=SplitterConfig)
 
+    def session_overrides(self) -> dict:
+        """YAML 里写出来的会话参数，按 SessionConfig 的结构返回。没写的项不在返回值里。"""
+        overrides = _renamed(self.endpoint, {"min_speech": "min_speech_sec", "min_silence": "min_silence_sec",
+                                             "entity_silence": "entity_silence_sec", "entity_hold": "entity_hold"})
+        for key, section, names in (
+            ("guard", self.guard, {"min_speech": "min_speech_sec", "threshold": "vad_threshold", "db": "min_dbfs"}),
+            ("eot_policy", self.eot, {"pause_sec": "pause_sec", "recheck_sec": "recheck_sec", "threshold": "threshold"}),
+            ("splitter", self.splitter, {"first_max": "first_max", "soft_min": "soft_min"}),
+        ):
+            part = _renamed(section, names)
+            if part:
+                overrides[key] = part
+        return overrides
+
+
+def _renamed(section: BaseModel, names: dict[str, str]) -> dict:
+    given = section.model_dump(exclude_unset=True)
+    return {new: given[old] for old, new in names.items() if old in given}
+
 
 def _expand_path(value: str | None) -> str | None:
     if value is None:
@@ -161,6 +264,8 @@ def load_config(path: str | Path | None) -> RawpipeConfig | None:
     if not isinstance(data, dict):
         raise ValueError(f"配置文件顶层必须是映射（key: value）：{config_path}")
     try:
-        return RawpipeConfig.model_validate(data)
+        config = RawpipeConfig.model_validate(data)
+        SessionConfig.model_validate(config.session_overrides())     # 会话参数的取值范围在这里一并检查
+        return config
     except ValidationError as exc:
         raise ValueError(f"配置文件不合法：{config_path}\n{exc}") from exc

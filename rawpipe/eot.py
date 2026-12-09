@@ -3,7 +3,8 @@
 和 endpoint.py 的关系：
     endpoint.py   只看 VAD 的有声 / 无声，静音达到 min_silence 就判说完。它不知道停顿是「想一下」还是「说完了」
     eot.py        静音达到 pause_sec 后，把这句话最近 8 秒的音频交给模型，返回「说完了」的概率。
-                  达到阈值立刻判说完，没达到就继续等（每 recheck_sec 再问一次），静音上限仍然是 endpoint.py 的 min_silence
+                  达到阈值立刻判说完，没达到就继续等（每 recheck_sec 再问一次），静音上限仍然是 endpoint.py 的 min_silence。
+                  什么时候问、阈值多少，见 config.EOTPolicy
 
 VoxTurn（https://huggingface.co/AustinXiao/voxturn，CC BY-NC 4.0，仅限非商业使用）：
     骨干是 Qwen3-ASR-0.6B（Apache-2.0），外加经门控训练的适配层、LoRA 和打分头，可训练参数约 11.8M。
@@ -15,7 +16,6 @@ VoxTurn（https://huggingface.co/AustinXiao/voxturn，CC BY-NC 4.0，仅限非�
     <models>/qwen3-asr-0.6b-hf/       骨干模型
 """
 
-from dataclasses import dataclass
 import importlib.util
 import json
 from pathlib import Path
@@ -25,21 +25,6 @@ from .audio import SAMPLE_RATE, pcm_to_float
 WINDOW_SEC = 8                      # 模型只看最近 8 秒
 WINDOW_SAMPLES = WINDOW_SEC * SAMPLE_RATE
 WINDOW_BYTES = WINDOW_SAMPLES * 2   # int16
-
-
-@dataclass
-class EOTPolicy:
-    """什么时候问模型、概率多高算说完。
-
-    pause_sec     静音达到这么久才第一次问。VoxTurn 作者给的 LiveKit 接入是在 200 毫秒静音处问第一次
-    recheck_sec   没达到阈值时，隔多久再问一次。停顿越久模型越有把握，所以要反复问而不是只问一次
-    threshold     「说完了」的概率达到多少就判说完。VoxTurn 论文的默认值是 0.8；
-                  调低响应更快、更容易打断，调高更稳、但更多的话要等到静音上限
-    """
-
-    pause_sec: float = 0.2
-    recheck_sec: float = 0.25
-    threshold: float = 0.8
 
 
 class EOTModel:

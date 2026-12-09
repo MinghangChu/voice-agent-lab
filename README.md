@@ -28,9 +28,11 @@
 voice-agent-lab/
 ├── rawpipe/                 管道实现
 │   ├── audio.py             音频格式、定长帧、WAV 读写、重采样
+│   ├── config.py            会话参数的类型定义；YAML 配置文件
 │   ├── tracing.py           埋点与耗时表
 │   ├── sentence.py          流式切句器
 │   ├── sources.py           音频输入端接口
+│   ├── services.py          一次会话用到的全部服务
 │   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
 │   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen

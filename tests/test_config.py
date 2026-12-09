@@ -240,12 +240,6 @@ def test_fake_from_config_applies_to_commands_that_support_it(tmp_path):
     def fake_of(*argv: str):
         return getattr(build_parser(cfg).parse_args(list(argv)), "fake", None)
 
-    assert [fake_of(*argv) for argv in (["run"], ["session", "q.wav"], ["serve"], ["eval-endpoint"])] == [True] * 4
+    assert [fake_of(*argv) for argv in (["session", "q.wav"], ["serve"], ["eval-endpoint"])] == [True] * 3
     assert [fake_of(*argv) for argv in
             (["eval-bargein"], ["eval-echo"], ["eval-sweep"], ["eval-asr", "--set", "data"], ["check", "asr"])] == [None] * 5
-
-
-def test_splitter_from_config_also_reaches_run(tmp_path):
-    cfg = load_config(write_config(tmp_path, {"splitter": {"first_max": 12, "soft_min": 3}}))
-    args = build_parser(cfg).parse_args(["run"])
-    assert (args.first_max, args.soft_min) == (12, 3)

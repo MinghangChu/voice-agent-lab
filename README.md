@@ -30,9 +30,8 @@ voice-agent-lab/
 │   ├── audio.py             音频格式、定长帧、WAV 读写、重采样
 │   ├── tracing.py           埋点与耗时表
 │   ├── sentence.py          流式切句器
-│   ├── sources.py           音频输入端（文件版，按实时速度）
+│   ├── sources.py           音频输入端接口
 │   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
-│   ├── pipeline.py          核心：两个队列 + 四个 worker
 │   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen
 │   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro
@@ -46,7 +45,7 @@ voice-agent-lab/
 │   ├── evals.py             W2：端点集、打断集、回声对照组；ASR 评测集（CER/WER）
 │   ├── server.py            浏览器通道：WebSocket 服务，麦克风和扬声器在自己的电脑上
 │   └── web/index.html       浏览器页面：采集、播放、显示状态和对话
-├── tests/                   单元测试（假服务，105 个用例，不需要模型）
+├── tests/                   单元测试（假服务，不需要模型）
 ├── scripts/download_models.py
 ├── docs/                    实施步骤、问题与解决方案、状态机说明
 ├── data/questions/          W1 的 5 段提问音频
@@ -57,29 +56,13 @@ voice-agent-lab/
 
 ## 流程
 
-四个 worker 并发运行，靠两个队列衔接：
+W1 的单轮管道（`run` 命令）已经移除，会话是唯一的编排路径。W1 的流程、时间线和各列口径记录在
+[W1-实施步骤](docs/W1-实施步骤.md)、[W1-问题与解决方案](docs/W1-问题与解决方案.md) 和
+[端到端延迟分析优化记录](docs/端到端延迟分析优化记录.md)，对应的代码在提交 `bdf6ab5`。
 
-```
-FileSource ──put──► [上行队列] ──get──► STT ──final──► LLM ──token──► 切句 ──句──► TTS ──put──► [下行队列] ──get──► FileSink
- (采集 worker)                   (识别 worker)                                              (回复 worker)                     (播放 worker)
+上行：16kHz/16bit/单声道，每帧 512 点 = 32ms；下行：24kHz/16bit/单声道，每帧 20ms，按实时速度模拟播放。
 
-上行：16kHz/16bit/单声道，每帧 512 点 = 32ms，按实时速度送入
-下行：24kHz/16bit/单声道，每帧 20ms，按实时速度模拟播放
-```
-
-一轮的时间线（W1 没有 VAD，一段音频放完就当用户说完了）：
-
-```
-frame_first ─► asr_partial_first ─► frame_last（说完了）─► asr_final ─► llm_first_token
-            ─► sentence_first（第一句凑齐）─► tts_first_audio ─► play_first（听到第一个字）─► play_last
-```
-
-**端到端延迟 = `frame_last → play_first`**，即「用户说完，到听到回复的第一个字」。
-
-每轮结束后输出分段耗时：ASR首字、上行尾包排队、ASR最终、LLM首token、切句等待、TTS首包、
-下行排队、端到端、全程。各列口径见 [docs/W1-问题与解决方案.md](docs/W1-问题与解决方案.md)。
-
-### W2：连续会话、端点检测与打断
+### 连续会话、端点检测与打断
 
 W2 里采集不停，一条音频里有几句话就回复几次：
 
@@ -120,9 +103,6 @@ cd /root/projects/voice-agent-lab
 source .venv/bin/activate
 
 python -m pytest -q                                # 只测管道，用假服务，不需要模型
-python -m rawpipe run --fake                       # 假服务跑一遍，看耗时表
-python -m rawpipe run                              # 真模型，跑 5 轮
-python -m rawpipe report runs/<时间戳>/trace.jsonl  # 从日志重新出表
 
 python -m rawpipe session data/endpoint/e01.wav      # W2：一句话的连续会话，真模型（约 20 秒）
 python -m rawpipe check vad                           # W2：单独验证 VAD
@@ -154,7 +134,6 @@ python -m rawpipe serve                                # 浏览器实时对话�
 
 常用参数：
 
-- `--no-realtime`：采集和播放不按实时速度（跑得快，但队列排队数据失真）
 - `--first-max N --soft-min N`：调切句器的首句长度
 - `--speaker zm_yunxi`：换 kokoro 音色
 - `--tts-backend auto|sherpa|torch`：TTS 后端（默认 auto；全局参数，写在子命令前面）
@@ -163,13 +142,13 @@ python -m rawpipe serve                                # 浏览器实时对话�
 
 ### GPU 版 TTS（可选）
 
-默认 `--tts-backend auto`：如果下过 torch 版模型，`run` / `session` / `check tts` 会自动用 GPU；
+默认 `--tts-backend auto`：如果下过 torch 版模型，`session` / `serve` / `check tts` 会自动用 GPU；
 模型目录不存在时保持 sherpa CPU。
 
 ```bash
 python scripts/download_models.py --only tts-torch   # 327MB 权重 + 8 个中文音色
-python -m rawpipe --tts-backend torch run            # 强制 GPU
-python -m rawpipe --tts-backend torch --tts-device cpu run   # 强制 torch CPU（对照用）
+python -m rawpipe --tts-backend torch session data/endpoint/e01.wav            # 强制 GPU
+python -m rawpipe --tts-backend torch --tts-device cpu session data/endpoint/e01.wav   # 强制 torch CPU（对照用）
 ```
 
 torch 版用的是同一份 Kokoro-82M、同一套音色名。它每句原始输出前后有约 0.4s / 0.7s 的数字静音，
@@ -294,5 +273,6 @@ python -m rawpipe --lang en serve                                        # 浏�
 - [docs/W11-语义端点接入.md](docs/W11-语义端点接入.md)：接入 VoxTurn 的方式、本机实测、离线评估与阈值、许可与已知问题
 - [docs/2-pass二次识别.md](docs/2-pass二次识别.md)：二次识别的接入方式、模型对比、实测数据、许可与已知问题
 - [docs/服务启动与配置.md](docs/服务启动与配置.md)：浏览器对话服务的启动步骤、参数与 YAML 配置、运行约定、输出和常见问题
+- [docs/代码结构优化.md](docs/代码结构优化.md)：结构重构的问题清单、设计决定、实施步骤与验证记录
 - [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的实施步骤（计划，尚未开始）：迁移 Pipecat、已核实的事实、对照笔记的骨架、待确认的决定
 - [study/W1-学习路线.md](study/W1-学习路线.md)、[study/W2-学习路线.md](study/W2-学习路线.md)：写完之后自己学一遍的路线

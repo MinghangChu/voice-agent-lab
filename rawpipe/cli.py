@@ -4,10 +4,6 @@
     python -m rawpipe make-questions           用 kokoro 生成 5 段提问音频
     python -m rawpipe check asr                步骤 3a：单独验证 ASR
     python -m rawpipe check llm                步骤 3b：单独验证 LLM
-    python -m rawpipe run                      跑 5 轮，输出耗时表
-    python -m rawpipe --tts-backend torch run   TTS 走 GPU 版 kokoro（默认 auto：有 torch 模型就用）
-    python -m rawpipe run --fake               用假服务跑（不需要模型）
-    python -m rawpipe report runs/xxx/trace.jsonl   从日志重新出表
 
 W2（端点检测与打断）：
 
@@ -33,13 +29,11 @@ from . import __version__, checks, evals
 from .audio import read_wav_16k_mono
 from .config import RawpipeConfig, find_config_path, load_config
 from .tts import KOKORO_TORCH_MODEL
-from .pipeline import run_turn
 from . import server
 from .session import BargeGuard, run_session
 from .sinks import FileSink
 from .sim import SimMic
-from .sources import FileSource
-from .tracing import TraceWriter, format_session_table, format_table, load_traces
+from .tracing import TraceWriter, format_session_table
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -139,40 +133,6 @@ def build_stt2(args: argparse.Namespace):
     return stt2
 
 
-def cmd_run(args: argparse.Namespace) -> None:
-    stt, llm, tts = build_services(args)
-    out = Path(args.out) / time.strftime("%m%d-%H%M%S")
-    questions = sorted(Path(args.questions).glob("*.wav"))
-    if not questions:
-        sys.exit(f"{args.questions} 下没有 WAV 文件")
-    realtime = not args.no_realtime
-    writer = TraceWriter(out / "trace.jsonl")
-
-    async def main() -> None:
-        for i, wav in enumerate(questions, 1):
-            print(f"\n第 {i} 轮：{wav.name}")
-            source = FileSource(wav, realtime=realtime)
-            sink = FileSink(out / f"reply_{i}.wav", tts.sample_rate, realtime=realtime)
-            trace = await run_turn(i, source, stt, llm, tts, sink,
-                                   split_kwargs=splitter_kwargs(args))
-            writer.write(trace)
-            print(f"  识别：{trace.text.get('asr_text', '')!r}")
-            if "partial_first" in trace.text:
-                print(f"  首个 partial：{trace.text['partial_first']!r}")
-            print(f"  回复：{trace.text.get('reply_raw', '')!r}")
-            if "note" in trace.text:
-                print(f"  备注：{trace.text['note']}")
-
-    asyncio.run(main())
-    writer.close()
-    print(f"\n日志和回复音频：{out}\n")
-    print(format_table(load_traces(out / "trace.jsonl")))
-
-
-def cmd_report(args: argparse.Namespace) -> None:
-    print(format_table(load_traces(args.trace)))
-
-
 def cmd_check(args: argparse.Namespace) -> None:
     root = models_dir(args)
     if args.what == "tts":
@@ -225,22 +185,6 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
         if cfg.models.root is not None:
             ap.set_defaults(models_dir=cfg.models.root)
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    p = sub.add_parser("run", help="跑多轮语音问答")
-    p.add_argument("--questions", default="data/questions", help="提问 WAV 所在目录")
-    p.add_argument("--out", default="runs", help="输出目录")
-    p.add_argument("--fake", action=argparse.BooleanOptionalAction, default=False, help="用假服务跑，不加载模型")
-    p.add_argument("--no-realtime", action="store_true", help="不按实时速度采集和播放（更快，但排队数据失真）")
-    p.add_argument("--first-max", type=int, default=24, help="首句最长多少字，到了还没遇到标点才硬切")
-    p.add_argument("--soft-min", type=int, default=2, help="首句在逗号前至少多少字才切（2 = 见逗号就切）")
-    if cfg is not None:
-        p.set_defaults(first_max=cfg.splitter.first_max if cfg.splitter.first_max is not None else 24,
-                       soft_min=cfg.splitter.soft_min)
-    p.set_defaults(fn=cmd_run)
-
-    p = sub.add_parser("report", help="从 trace.jsonl 重新出耗时表")
-    p.add_argument("trace")
-    p.set_defaults(fn=cmd_report)
 
     p = sub.add_parser("check", help="单独验证一个模块")
     p.add_argument("what", choices=["asr", "llm", "tts", "vad"])

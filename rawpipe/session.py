@@ -1,7 +1,6 @@
 """连续会话：VAD 端点 + 打断状态机（W2）。
 
-W1 的 pipeline.py 里一轮 = 一个文件：文件放完就是「说完了」，回复一定播完。
-这里改成一条不停采集的音频流：
+一条不停采集的音频流：
 
     采集 ──► [上行队列] ──► VAD ──► 端点检测 ──► STT ──┐
     (整个会话不停)                                     ├──► [事件队列] ──► 状态机 ──► 回复 worker ──► [下行队列] ──► 播放 worker ──► Sink
@@ -38,13 +37,12 @@ import asyncio
 import enum
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import AsyncIterator, Callable
 
 from .audio import FRAME_BYTES, FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE
 from .endpoint import Endpointer
 from .entity import looks_like_entity_tail
 from .eot import WINDOW_BYTES, EOTModel, EOTPolicy
-from .pipeline import Item, _sentences
 from .sentence import SentenceSplitter
 from .sinks import AudioSink
 from .sources import AudioSource
@@ -53,6 +51,13 @@ from .vad import VAD, rms_db
 
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
+
+
+@dataclass
+class Item:
+    """队列里的一个元素。data=None 表示「这轮结束了」。"""
+    t: float             # 入队时刻 (perf_counter)
+    data: bytes | None
 
 
 class State(enum.Enum):
@@ -310,6 +315,24 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt, guard: BargeGuard,
     if in_speech:
         await finish_utterance()
     ctx.events.put_nowait(Event("capture_eof"))
+
+
+async def _sentences(tokens: AsyncIterator[str], splitter: SentenceSplitter,
+                     trace: TurnTrace) -> AsyncIterator[str]:
+    """把 LLM 的 token 流切成句子。"""
+    async for token in tokens:
+        trace.mark("llm_first_token")
+        trace.text["reply_raw"] = trace.text.get("reply_raw", "") + token
+        for sent in splitter.push(token):
+            trace.mark("sentence_first")
+            trace.text.setdefault("sentences", []).append(sent)
+            yield sent
+    for sent in splitter.flush():
+        trace.mark("sentence_first")
+        trace.text.setdefault("sentences", []).append(sent)
+        yield sent
+    trace.mark("llm_last_token")
+    trace.mark("sentence_last")
 
 
 async def _reply(ctx: _Ctx, prompt: str, llm, tts, split_kwargs: dict | None) -> None:

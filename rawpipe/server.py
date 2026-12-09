@@ -35,8 +35,7 @@ from websockets.http11 import Headers, Response
 
 from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample
 from .evals import write_wav
-from .pipeline import Item
-from .session import run_session
+from .session import Item, run_session
 from .sources import sleep_until
 from .tracing import TraceWriter, TurnTrace, format_session_table, now
 

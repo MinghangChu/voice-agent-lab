@@ -2,19 +2,6 @@ r"""埋点：每一轮对话记录一条时间线。
 
 所有时间点都用 time.perf_counter()（单调时钟），不受系统时间跳变影响。
 事件名第一次出现时记下，之后只累加次数。
-
-一轮的时间线（W1，没有 VAD，一段音频放完 = 说完了）：
-
-  turn_start     frame_first ... frame_last                        turn_end
-  |--------------|============|                                      |
-  采集：按实时速度把帧放进上行队列        说完了
-                    \        \      STT 逐帧解码
-                     asr_partial_first ... up_eof ... asr_final
-                                                     \   LLM 流式生成
-                                                      llm_first_token ... llm_last_token
-                                                      切句：sentence_first ... sentence_last
-                                                      TTS：tts_first_audio ... tts_last_audio
-                                                      下行队列 -> play_first ... play_last
 """
 
 import json
@@ -26,20 +13,6 @@ from typing import Any
 
 def now() -> float:
     return time.perf_counter()
-
-
-# 分段耗时表：(显示名, 起点事件, 终点事件)
-SEGMENTS = [
-    ("ASR首字", "frame_first", "asr_partial_first"),
-    ("上行尾包排队", "frame_last", "up_eof"),
-    ("ASR最终", "frame_last", "asr_final"),
-    ("LLM首token", "asr_final", "llm_first_token"),
-    ("切句等待", "llm_first_token", "sentence_first"),
-    ("TTS首包", "sentence_first", "tts_first_audio"),
-    ("下行排队", "tts_first_audio", "play_first"),
-]
-END_TO_END = ("端到端", "frame_last", "play_first")       # 说完 -> 听到第一个字
-WHOLE = ("全程", "frame_last", "play_last")             # 说完 -> 回复读完
 
 
 def _ms(x: float) -> float:
@@ -118,40 +91,7 @@ def load_traces(path: str | Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def format_table(traces: list[dict[str, Any]]) -> str:
-    """把若干轮的时间线画成分段耗时表，单位 ms。"""
-    cols = SEGMENTS + [END_TO_END, WHOLE]
-    header = ["轮次", "提问字数"] + [c[0] for c in cols] + ["下行排队峰值"]
-
-    def row(t: dict[str, Any]) -> list[str]:
-        cells = [str(t["turn"]), str(t.get("n_user_chars", "-"))]
-        for _, a, b in cols:
-            v = segment_ms(t, a, b)
-            cells.append("-" if v is None else f"{v:.0f}")
-        down = t.get("queue_wait_ms", {}).get("down", {}).get("max")
-        cells.append("-" if down is None else f"{down:.0f}")
-        return cells
-
-    rows = [row(t) for t in traces]
-    # 均值行：只对该列有数字的轮次求平均
-    means = ["均值", ""]
-    for i in range(2, len(header)):
-        vals = [float(r[i]) for r in rows if r[i] != "-"]
-        means.append(f"{sum(vals) / len(vals):.0f}" if vals else "-")
-    rows.append(means)
-
-    # 中文一个字占两列宽，按显示宽度对齐
-    def disp(s: str) -> int:
-        return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
-
-    widths = [max(disp(s) for s in col) + 2 for col in zip(header, *rows)]
-    return "\n".join("".join(s + " " * (w - disp(s)) for s, w in zip(r, widths))
-                     for r in [header, *rows])
-
-
-# ---------------------------------------------------------------- W2：连续会话
-# 一轮从用户开口算起。「说完了」由端点检测判定，不再由文件结束决定。
-#
+# 一轮从用户开口算起，「说完了」由端点检测判定。
 #   speech_start ... asr_partial_first ... speech_stop ... endpoint ... asr_final ... play_first
 #   用户开口          第一个 partial        最后一帧语音    判说完      ASR 收尾      听到第一个字
 #

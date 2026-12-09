@@ -11,11 +11,20 @@ from . import checks, evals, model_dirs, server
 from .audio import read_wav_16k_mono, write_wav
 from .config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
 from .report import asr_summary, asr_table, case_line, case_row
-from .services import (DEFAULT_MODELS_DIR, Services, build_llm, build_services, build_stt, build_tts, build_two_pass,
-                       require_models, resolve_tts_backend)
+from .services import (
+    DEFAULT_MODELS_DIR,
+    Services,
+    build_llm,
+    build_services,
+    build_stt,
+    build_tts,
+    build_two_pass,
+    require_models,
+    resolve_tts_backend,
+)
 from .session import run_session
-from .sinks import FileSink
 from .sim import SimMic
+from .sinks import FileSink
 from .tracing import TraceEvent, TraceWriter, format_session_table
 from .tts import KOKORO_TORCH_MODEL, default_speaker_for
 

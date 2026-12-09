@@ -1,6 +1,7 @@
 """命令行的报表格式化：ASR 评测表和打断评测表的列。"""
 
 from pathlib import Path
+
 from .tracing import render_table
 
 

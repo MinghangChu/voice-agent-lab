@@ -538,7 +538,6 @@ def test_guard_can_be_disabled():
         sink.release.set()                        # 放开播放，让回复播完
         await asyncio.sleep(0.3)
 
-    from rawpipe.config import BargeGuard
 
     start = (nf(0.96) + nf(1.0)) * SEC
     stt, llm, tts = services([TEXT1, TEXT2])
@@ -635,24 +634,24 @@ def amps(n: int, values: list[int]) -> list[tuple[int, float, bytes]]:
     return [(i, 0.0, frame(a)) for i, a in enumerate(values)]
 
 
-def test_utterance_start_walks_back_over_loud_frames():
-    from rawpipe.session import _utterance_start
+def testutterance_start_walks_back_over_loud_frames():
+    from rawpipe.session import utterance_start
 
     # 「等一等」的「等」字有一帧偏轻：判开口的位置落在它后面，往前找要把开头找回来
     pre = amps(20, [0, 0, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 200, 3000, 3000])
-    assert _utterance_start(pre, at=10, level_db=-35) == 2
+    assert utterance_start(pre, at=10, level_db=-35) == 2
 
     # 开头之前是安静的，不算这句话
     pre = amps(20, [0, 0, 0, 3000])
-    assert _utterance_start(pre, at=3, level_db=-35) == 3
+    assert utterance_start(pre, at=3, level_db=-35) == 3
 
     # 开头之前是回声（很轻的声音），不能喂给识别
     pre = amps(20, [100] * 10 + [3000])
-    assert _utterance_start(pre, at=10, level_db=-35) == 10
+    assert utterance_start(pre, at=10, level_db=-35) == 10
 
     # 中间安静了 3 帧以上，才算断开
     pre = amps(20, [3000, 3000, 3000, 0, 0, 0, 3000])
-    assert _utterance_start(pre, at=6, level_db=-35) == 6
+    assert utterance_start(pre, at=6, level_db=-35) == 6
 
 
 # ---------------------------------------------------------------- 句尾实体保护

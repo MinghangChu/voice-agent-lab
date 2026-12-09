@@ -18,10 +18,9 @@ echo_db 的含义是「播放信号的幅度乘以 10^(dB/20)」，-30 表示残
 
 import numpy as np
 
-from .audio import FRAME_SAMPLES, FRAME_SEC, SAMPLE_RATE, resample
+from .audio import FRAME_SAMPLES, FRAME_SEC, SAMPLE_RATE, db_to_gain, resample
 from .sources import sleep_until
 from .tracing import now
-from .audio import db_to_gain
 
 
 def _to_16k_float(pcm: bytes, rate: int) -> np.ndarray:

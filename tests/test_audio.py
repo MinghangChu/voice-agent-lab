@@ -4,8 +4,19 @@ import wave
 import numpy as np
 import pytest
 
-from rawpipe.audio import (FRAME_BYTES, FRAME_SEC, SAMPLE_RATE, WaveWriter, frames_for, iter_frames,
-                           read_wav_16k_mono, resample, rms_db, trim_silence, write_wav)
+from rawpipe.audio import (
+    FRAME_BYTES,
+    FRAME_SEC,
+    SAMPLE_RATE,
+    WaveWriter,
+    frames_for,
+    iter_frames,
+    read_wav_16k_mono,
+    resample,
+    rms_db,
+    trim_silence,
+    write_wav,
+)
 
 
 def write_int16_wav(path, samples: np.ndarray, rate: int) -> None:

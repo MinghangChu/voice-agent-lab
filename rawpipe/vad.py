@@ -82,7 +82,7 @@ class SileroVAD:
     """
 
     def __init__(self, model_path: str | Path, threshold: float = 0.5):
-        import onnxruntime as ort   # 延迟导入：用假实现时不需要装它
+        import onnxruntime as ort  # 延迟导入：用假实现时不需要装它
 
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = 1

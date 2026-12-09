@@ -1,0 +1,26 @@
+[project]
+name = "rawpipe"
+version = "0.2.0"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+extend-exclude = [".venv", "modules", "runs", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.mypy]
+python_version = "3.10"
+files = [
+    "rawpipe/config.py",
+    "rawpipe/model_dirs.py",
+    "rawpipe/metrics.py",
+    "rawpipe/tracing.py",
+    "rawpipe/services.py",
+    "rawpipe/session.py",
+]
+follow_imports = "skip"
+check_untyped_defs = true
+warn_unused_configs = true

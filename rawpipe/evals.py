@@ -16,16 +16,28 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import (FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, db_to_gain, float_to_pcm, iter_frames,
-                    read_wav_16k_mono, resample, rms_db, trim_silence as trim_silence_array, write_wav)
-from .metrics import cer, wer
 from . import model_dirs
+from .audio import (
+    FRAME_SEC,
+    PLAY_FRAME_SEC,
+    SAMPLE_RATE,
+    SAMPLE_WIDTH,
+    db_to_gain,
+    float_to_pcm,
+    iter_frames,
+    read_wav_16k_mono,
+    resample,
+    rms_db,
+    write_wav,
+)
+from .audio import trim_silence as trim_silence_array
 from .config import SessionConfig
 from .endpoint import Endpointer, segments_from_flags
+from .metrics import cer, wer
 from .services import Services
 from .session import EventKind, run_session
-from .sinks import FileSink
 from .sim import SimMic, silence
+from .sinks import FileSink
 from .tracing import TraceEvent, TraceWriter, format_session_table, now
 from .vad import SileroVAD
 
@@ -411,12 +423,13 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     else:
         res["fail"].append("没有在播放中打断")
 
-    ends = services.llm.generate_ends
-    res["llm_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if info["llm_pending"] and any(t >= t_barge for t in ends) else None
-    ends = services.tts.generate_ends
+    def stop_ms(ends: list[float], pending: bool) -> int | None:
+        after = [t for t in ends if t >= t_barge]
+        return round((min(after) - t_barge) * 1000) if pending and after else None
+
+    res["llm_stop_ms"] = stop_ms(services.llm.generate_ends, info["llm_pending"])
     res["tts_pending"] = info.get("tts_pending", TraceEvent.TTS_STOP in old.events)
-    tts_pending = res["tts_pending"]
-    res["tts_stop_ms"] = round((min(t for t in ends if t >= t_barge) - t_barge) * 1000) if tts_pending and any(t >= t_barge for t in ends) else None
+    res["tts_stop_ms"] = stop_ms(services.tts.generate_ends, res["tts_pending"])
 
     if new is None:
         res["fail"].append("插话之后没有新的回复")
@@ -424,8 +437,11 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     res["asr_text"] = new.text.get("asr_text", "")
     res["cer"] = round(cer(case["interrupt"], res["asr_text"]), 3)
     res["completed"] = TraceEvent.PLAY_LAST in new.events
-    res["new_partial_ms"] = round((new.events[TraceEvent.ASR_PARTIAL_FIRST] - new.events[TraceEvent.SPEECH_START]) * 1000)   # 新问题的首个 partial
-    res["new_e2e_ms"] = round((new.events[TraceEvent.PLAY_FIRST] - new.events[TraceEvent.ENDPOINT]) * 1000) if TraceEvent.PLAY_FIRST in new.events else None
+    # 新问题的首个 partial；判说完到新回复出声
+    res["new_partial_ms"] = round((new.events[TraceEvent.ASR_PARTIAL_FIRST]
+                                   - new.events[TraceEvent.SPEECH_START]) * 1000)
+    res["new_e2e_ms"] = (round((new.events[TraceEvent.PLAY_FIRST] - new.events[TraceEvent.ENDPOINT]) * 1000)
+                         if TraceEvent.PLAY_FIRST in new.events else None)
     played, produced = new.text.get("frames_played", 0), new.text.get("frames_produced", -1)
     res["clean"] = played == produced
     res["played_sec"] = round(played * PLAY_FRAME_SEC, 2)

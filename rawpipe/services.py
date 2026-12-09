@@ -6,6 +6,7 @@
 所以用假服务时不需要装 torch、sherpa-onnx 这些依赖。
 """
 
+import importlib.util
 import sys
 import time
 from dataclasses import dataclass
@@ -18,7 +19,6 @@ from .llm import LLM
 from .stt import STT, OfflineSTT
 from .tts import TTS
 from .vad import VAD
-
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -89,8 +89,10 @@ def resolve_tts_backend(config: ServicesConfig) -> str:
     if not model_ok:
         return "sherpa"
     try:
-        import kokoro  # noqa: F401
-    except ImportError:
+        has_kokoro = importlib.util.find_spec("kokoro") is not None
+    except ValueError:                  # 依赖不可用时 sys.modules 里可能是个 None
+        has_kokoro = False
+    if not has_kokoro:
         print("[TTS] 找不到 kokoro 依赖，回退 sherpa；pip install -r requirements.txt", file=sys.stderr)
         return "sherpa"
     return "torch"
@@ -100,7 +102,7 @@ def build_tts(config: ServicesConfig):
     if config.fake:
         from .tts import FakeTTS
         return FakeTTS()
-    from .tts import SherpaTTS, default_speaker_for, pick_torch_tts_dir, KOKORO_V11_DIR
+    from .tts import KOKORO_V11_DIR, SherpaTTS, default_speaker_for, pick_torch_tts_dir
 
     backend = resolve_tts_backend(config)
     if config.lang == "en" and backend != "torch":

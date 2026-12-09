@@ -50,6 +50,7 @@ class TraceEvent(str, enum.Enum):
 class TurnText(TypedDict, total=False):
     """写进一轮记录的文本字段。键名就是 trace.jsonl 里的字段名。"""
 
+    aborted: bool
     asr_text: str
     asr_1pass: str
     asr_2pass_ms: float

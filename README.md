@@ -51,6 +51,7 @@ voice-agent-lab/
 │   ├── evals.py             W2：端点集、打断集、回声对照组；ASR 评测集（CER/WER）
 │   ├── server.py            浏览器通道：WebSocket 服务，麦克风和扬声器在自己的电脑上
 │   └── web/index.html       浏览器页面：采集、播放、显示状态和对话
+├── pyproject.toml           代码风格和类型检查的配置
 ├── tests/                   单元测试（假服务，不需要模型）
 ├── scripts/download_models.py
 ├── docs/                    实施步骤、问题与解决方案、状态机说明
@@ -109,6 +110,8 @@ cd /root/projects/voice-agent-lab
 source .venv/bin/activate
 
 python -m pytest -q                                # 只测管道，用假服务，不需要模型
+python -m ruff check rawpipe tests                  # 代码风格检查（配置在 pyproject.toml）
+python -m mypy                                      # 类型检查（配置在 pyproject.toml）
 
 python -m rawpipe session data/endpoint/e01.wav      # W2：一句话的连续会话，真模型（约 20 秒）
 python -m rawpipe check vad                           # W2：单独验证 VAD

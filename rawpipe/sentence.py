@@ -102,7 +102,9 @@ class SentenceSplitter:
     def _cut_by_word(self, buf: str) -> str | None:
         """按词数切（英语）。和 _cut 的规则一一对应，只是「字数」换成「词数」。"""
         starts = [m.start() for m in _WORD.finditer(buf)]     # 每个词从第几个字符开始
-        n_words = lambda pos: bisect_left(starts, pos)        # pos 之前有几个词
+        def n_words(pos: int) -> int:                         # pos 之前有几个词
+            return bisect_left(starts, pos)
+
         first = self.emitted == 0
         limit = self.first_max if first else self.max_len
         strong = [m.start() for m in _EN_STRONG.finditer(buf)]

@@ -4,9 +4,19 @@ import argparse
 import sys
 
 from . import __version__
-from .commands import (cmd_check, cmd_eval_asr, cmd_eval_bargein, cmd_eval_echo, cmd_eval_endpoint,
-                       cmd_eval_sweep, cmd_make_bargein_set, cmd_make_endpoint_set, cmd_make_questions,
-                       cmd_serve, cmd_session)
+from .commands import (
+    cmd_check,
+    cmd_eval_asr,
+    cmd_eval_bargein,
+    cmd_eval_echo,
+    cmd_eval_endpoint,
+    cmd_eval_sweep,
+    cmd_make_bargein_set,
+    cmd_make_endpoint_set,
+    cmd_make_questions,
+    cmd_serve,
+    cmd_session,
+)
 from .config import RawpipeConfig, find_config_path, load_config
 from .services import DEFAULT_MODELS_DIR, ServiceSetupError
 

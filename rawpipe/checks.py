@@ -10,9 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import (FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, iter_frames, read_wav_16k_mono,
-                    resample)
 from . import model_dirs
+from .audio import FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, iter_frames, read_wav_16k_mono, resample
 from .endpoint import segments_from_flags
 from .metrics import cer
 from .questions import QUESTIONS

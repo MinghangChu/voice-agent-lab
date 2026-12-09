@@ -1,7 +1,9 @@
 """服务工厂：按构造参数建出各项服务。不需要任何模型，也不导入 torch。"""
 
+import importlib.machinery
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,7 @@ from rawpipe.services import (
     resolve_tts_backend,
 )
 from rawpipe.stt import FakeSTT
-from rawpipe.tts import FakeTTS, KOKORO_TORCH_MODEL
+from rawpipe.tts import KOKORO_TORCH_MODEL, FakeTTS
 from rawpipe.vad import EnergyVAD, FakeVAD, SileroVAD
 
 
@@ -32,7 +34,9 @@ def torch_model(root: Path, name: str = "tts-kokoro-82m-torch") -> None:
 @pytest.fixture
 def kokoro_module(monkeypatch):
     """让「装了 kokoro 依赖」成立，不真的导入 torch。"""
-    monkeypatch.setitem(sys.modules, "kokoro", object())
+    module = types.ModuleType("kokoro")
+    module.__spec__ = importlib.machinery.ModuleSpec("kokoro", loader=None)
+    monkeypatch.setitem(sys.modules, "kokoro", module)
 
 
 def test_fake_services_load_no_model(tmp_path):

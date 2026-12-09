@@ -36,6 +36,10 @@ pydantic==2.14.4
 # 只在 serve 时用到；其它命令不导入它
 websockets==16.1.1
 pytest==9.2.0
+# 代码检查和类型检查（开发用）。配置在 pyproject.toml。
+ruff==0.14.5
+mypy==1.18.2
+types-PyYAML==6.0.12.20261206
 # 英语模式（--lang en）：misaki 的英语 G2P 要用 spaCy 的英语模型 en-core-web-sm==3.8.0。
 # 它不在 PyPI 和阿里云镜像上，不能写进上面的清单，要手动装一次（2026-12-07 已装进 .venv）：
 #   pip install --no-deps https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

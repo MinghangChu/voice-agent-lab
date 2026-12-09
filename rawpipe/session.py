@@ -3,10 +3,11 @@
 一条不停采集的音频流：
 
     采集 ──► [上行队列] ──► VAD ──► 端点检测 ──► STT ──┐
-    (整个会话不停)                                     ├──► [事件队列] ──► 状态机 ──► 回复 worker ──► [下行队列] ──► 播放 worker ──► Sink
-                                                      │   speech_start         (LLM → 切句 → TTS)                      ▲
-                                         播放 worker ──┘   utterance_end                                            │
-                                                           play_first / play_done                                   └── 打断：置标志位、取消任务、清队列 ──┘
+    (整个会话不停)                                     │ speech_start / utterance_end / play_first / play_done
+                                                      ▼
+                     [事件队列] ──► 状态机 ──► 回复 worker ──► [下行队列] ──► 播放 worker ──► Sink
+                                    ▲                        (LLM → 切句 → TTS)
+                                    └── 打断：置标志位、取消回复和播放、清下行队列
 
 四个状态（State）：
     LISTENING       只在听                    USER_SPEAKING   用户在说，partial 在更新
@@ -37,7 +38,7 @@ import asyncio
 import enum
 from collections import deque
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable
 
 from .audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE, frames_for, rms_db
 from .config import SessionConfig
@@ -50,10 +51,9 @@ from .services import Services
 from .sinks import AudioSink
 from .sources import AudioSource
 from .stt import STT, OfflineSTT
-from .tts import TTS
 from .tracing import TraceEvent, TurnTrace, now
+from .tts import TTS
 from .vad import VAD
-
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
 
@@ -130,7 +130,7 @@ async def _feed(source: AudioSource, ctx: _Ctx) -> None:
         await ctx.up.put(Item(now(), None))
 
 
-def _utterance_start(preroll, at: int, level_db: float, max_quiet: int = 2) -> int:
+def utterance_start(preroll, at: int, level_db: float, max_quiet: int = 2) -> int:
     """这句话是从哪一帧开始的：从判开口的位置 at 往前找。
 
     只往前找「够响」的帧（不低于能量门槛 level_db），中间允许掉下去不超过 max_quiet 帧。
@@ -186,6 +186,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
     async def finish_utterance() -> None:
         """判说完：收尾 STT，通知状态机。"""
         nonlocal in_speech
+        assert trace is not None
         in_speech = False
         trace.events[TraceEvent.SPEECH_STOP] = last_speech_t     # 最后一帧语音被采到的时刻
         trace.counts[TraceEvent.SPEECH_STOP] = 1
@@ -242,8 +243,8 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
                 trace.counts[TraceEvent.SPEECH_START] = 1
                 stt.reset()
                 in_speech, last_partial = True, ""
-                # 从 at 往前找这句话真正的开头（见 _utterance_start），从那里开始喂
-                first = _utterance_start(preroll, at, level)
+                # 从 at 往前找这句话真正的开头（见 utterance_start），从那里开始喂
+                first = utterance_start(preroll, at, level)
                 utt.clear()
                 utt_full.clear()
                 utt_trail = 0
@@ -263,6 +264,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
         # 语义端点模型：静音达到 pause_sec 后问「说完了吗」，没达到阈值就隔 recheck_sec 再问。
         # 模型在线程里跑，等它的这几毫秒里新来的帧留在队列里，不会丢；这期间 ep 的状态也不会变。
         if eot is not None and ep.in_speech and not is_speech and ep.silence_sec >= check_at:
+            assert trace is not None
             t0 = now()
             prob = await asyncio.to_thread(eot.prob_end_of_turn, bytes(utt), config.lang)
             check_at = ep.silence_sec + policy.recheck_sec
@@ -275,6 +277,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
                 await finish_utterance()
 
         if in_speech and not fed_now:
+            assert trace is not None
             utt.extend(item.data)                # 含句中的静音帧：停顿本身也是模型的依据
             if len(utt) > WINDOW_BYTES:
                 del utt[:len(utt) - WINDOW_BYTES]
@@ -325,6 +328,7 @@ async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConf
     这个函数被取消时，正在合成的那一句剩下的音频自然就丢了，不会进下行队列。
     """
     trace = ctx.trace
+    assert trace is not None
     trace.text["prompt"] = prompt
     stop = ctx.stop                           # 这次回复自己的标志位。线程里也会调用，只读它
     should_stop = stop.is_set
@@ -336,7 +340,7 @@ async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConf
             return
         t0 = now()                   # 这一句开始合成
         first_frame = True
-        row = [sent, 0]
+        row: list[Any] = [sent, 0]
         ctx.sent_frames.append(row)
         async for frame in tts.synthesize(sent, should_stop=should_stop):
             if should_stop():
@@ -356,6 +360,7 @@ async def _reply(ctx: _Ctx, prompt: str, llm: LLM, tts: TTS, config: SessionConf
 async def _play(ctx: _Ctx, sink: AudioSink) -> None:
     """播放 worker：下行队列 -> Sink。每次回复起一个，可以被取消。"""
     trace = ctx.trace
+    assert trace is not None
     wrote = 0
     try:
         while True:
@@ -398,6 +403,7 @@ def _split_spoken(ctx: _Ctx) -> tuple[str, str]:
 async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) -> None:
     """打断：停 TTS、清在途队列。调用前 state 一定是 THINKING 或 SPEAKING。"""
     trace = ctx.trace
+    assert trace is not None
     trace.mark(TraceEvent.BARGE_IN)
     t0 = now()
     ctx.stop.set()                                            # 1. 置位：LLM / TTS 的停止开关看到它就停
@@ -481,15 +487,21 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
         if on_event:
             on_event(kind, ctx.trace)
 
-    def close_turn(**flags) -> None:
+    def close_turn(*, interrupted: bool = False, aborted: bool = False, note: str | None = None) -> None:
         nonlocal next_id
         tr = ctx.trace
+        assert tr is not None
         tr.turn_id = next_id
         next_id += 1
         tr.text["frames_played"] = ctx.played                       # 这次回复实际播出的帧数
         tr.text["frames_produced"] = sum(n for _, n in ctx.sent_frames)   # 合成出来、放进下行队列的帧数
         ctx.sent_frames, ctx.played = [], 0
-        tr.text.update(flags)
+        if interrupted:
+            tr.text["interrupted"] = True
+        if aborted:
+            tr.text["aborted"] = True
+        if note is not None:
+            tr.text["note"] = note
         tr.mark(TraceEvent.TURN_END)
         records.append(tr)
         ctx.trace = None
@@ -520,17 +532,21 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             if kind == EventKind.SPEECH_START:
                 if ctx.state in (State.THINKING, State.SPEAKING):
                     # 思考期间（还没出声）又开口算「续说」：已经识别到的文本留给下一句拼接
-                    pending = ctx.trace.text.get("asr_text", "") if not ctx.played else ""
-                    ctx.trace.text.setdefault("state_log", []).append(
+                    trace = ctx.trace
+                    assert trace is not None
+                    pending = trace.text.get("asr_text", "") if not ctx.played else ""
+                    trace.text.setdefault("state_log", []).append(
                         [round((now() - t_session) * 1000, 1), str(ctx.state), "barge_in", str(State.USER_SPEAKING)])
                     if on_event:
-                        on_event("barge_in", ctx.trace)
+                        on_event("barge_in", trace)
                     await _interrupt(ctx, llm, tts, conversation)
                     close_turn(interrupted=True)
                     ctx.pending_text = pending
                 elif ctx.state == State.USER_SPEAKING:
                     # 端点检测器保证不会走到这里（判完上一段才会再判开口）。真发生了就按续说处理
-                    pending = ctx.trace.text.get("partial_last", "")
+                    trace = ctx.trace
+                    assert trace is not None
+                    pending = trace.text.get("partial_last", "")
                     close_turn(aborted=True, note="上一段还没判完就又开口，按续说处理")
                     ctx.pending_text = pending
                 ctx.trace = ev.data["trace"]
@@ -539,6 +555,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             elif kind == EventKind.UTTERANCE_END:
                 text = ev.data["text"]
                 trace = ctx.trace
+                assert trace is not None
                 pcm = ev.data.get("pcm") or b""
                 if services.two_pass is not None and text.strip() and pcm:
                     # 第二遍：离线模型看完整句话。放在状态机里跑而不是 _listen 里，
@@ -580,11 +597,14 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             elif kind == EventKind.PLAY_DONE:
                 if ctx.state == State.SPEAKING:
                     # 播完了：LLM 早已说完，历史里写完整的一问一答
-                    conversation.record(ctx.trace.text["prompt"], ctx.trace.text.get("reply_raw", ""))
+                    trace = ctx.trace
+                    assert trace is not None
+                    conversation.record(trace.text["prompt"], trace.text.get("reply_raw", ""))
                     ctx.guard_until = now() + guard.tail_sec     # 回声的尾音还没散，把关再留一会儿
                     step(EventKind.PLAY_DONE, State.LISTENING)
                 else:
                     trace = ctx.trace
+                    assert trace is not None
                     trace.text["note"] = "回复没有可播的音频"
                     step(EventKind.NO_AUDIO, State.LISTENING)
                 close_turn()
@@ -604,8 +624,9 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                 # 正常走到头了。采集和 VAD 这两个 worker 如果在最后关头出了错，也要抛出来
                 await asyncio.gather(feeder, listener, return_exceptions=True)
                 for task in (feeder, listener):
-                    if not task.cancelled() and task.exception() is not None:
-                        raise task.exception()
+                    exc = task.exception()
+                    if not task.cancelled() and exc is not None:
+                        raise exc
                 break
     finally:
         # 正常结束或出错：把所有还在跑的 worker 收掉，再关 Sink

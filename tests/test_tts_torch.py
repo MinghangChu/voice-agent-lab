@@ -1,7 +1,6 @@
 """torch 版 kokoro 的纯函数测试（不加载模型）。"""
 
-from rawpipe.tts import (DEFAULT_SPEAKER_V11, KOKORO_V11_DIR, default_speaker_for,
-                         has_v11_zh, pick_torch_tts_dir, v11_zh_speakers)
+from rawpipe.tts import DEFAULT_SPEAKER_V11, KOKORO_V11_DIR, default_speaker_for, has_v11_zh, pick_torch_tts_dir, v11_zh_speakers
 
 SR = 24000
 

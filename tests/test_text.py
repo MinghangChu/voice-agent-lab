@@ -1,4 +1,4 @@
-from rawpipe.checks import cer, wer
+from rawpipe.metrics import cer, wer
 from rawpipe.tts import clean_for_tts
 
 

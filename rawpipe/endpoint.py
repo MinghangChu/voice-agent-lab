@@ -12,7 +12,7 @@ VAD 只回答「这一帧有没有声音」。它会在阈值附近抖动，用�
 min_speech 可以在运行中改（播放期间调大，用来防自打断），每次判断都用当时的值。
 """
 
-from .audio import FRAME_SEC
+from .audio import FRAME_SEC, frames_for
 
 
 class Endpointer:
@@ -51,7 +51,7 @@ class Endpointer:
         idx = self.n
         self.n += 1
         if not self.in_speech:
-            need = self._frames(self.min_speech_sec)
+            need = frames_for(self.min_speech_sec)
             if is_speech:
                 if self.speech_run == 0:
                     self.start_idx = idx
@@ -71,12 +71,12 @@ class Endpointer:
         # 正在一句话里
         if is_speech:
             self.silence_run = 0
-            if idx - self.start_idx >= self._frames(self.max_utterance_sec):
+            if idx - self.start_idx >= frames_for(self.max_utterance_sec):
                 self._close()
                 events.append(("speech_end", idx + 1))
         else:
             self.silence_run += 1
-            if self.silence_run >= self._frames(self.min_silence_sec):
+            if self.silence_run >= frames_for(self.min_silence_sec):
                 self._close()
                 events.append(("speech_end", idx - self.silence_run + 1))
         return events
@@ -104,11 +104,6 @@ class Endpointer:
     def speech_sec(self) -> float:
         """当前这句话已经持续了多少秒（没在说话时为 0）。"""
         return (self.n - self.start_idx) * FRAME_SEC if self.in_speech else 0.0
-
-    @staticmethod
-    def _frames(sec: float) -> int:
-        return max(1, round(sec / FRAME_SEC))
-
 
 def segments_from_flags(flags: list[bool], frame_sec: float = FRAME_SEC) -> list[tuple[float, float]]:
     """把逐帧的有声/无声合成语音段 [(起点秒, 终点秒)]，用来打印和对照。"""

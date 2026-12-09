@@ -21,7 +21,7 @@ import numpy as np
 from .audio import FRAME_SAMPLES, FRAME_SEC, SAMPLE_RATE, resample
 from .sources import sleep_until
 from .tracing import now
-from .vad import db_to_gain
+from .audio import db_to_gain
 
 
 def _to_16k_float(pcm: bytes, rate: int) -> np.ndarray:

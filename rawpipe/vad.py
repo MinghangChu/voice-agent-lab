@@ -20,7 +20,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio import FRAME_SAMPLES
+from .audio import FRAME_SAMPLES, SAMPLE_RATE, iter_frames, rms_db
 
 
 @runtime_checkable
@@ -31,16 +31,6 @@ class VAD(Protocol):
     def feed(self, frame: bytes) -> bool: ...
 
     def reset(self) -> None: ...
-
-
-def rms_db(pcm: bytes) -> float:
-    """一帧 int16 PCM 的 RMS，换算成 dBFS。全静音约 -180dB。"""
-    x = np.frombuffer(pcm, np.int16).astype(np.float64) / 32768.0
-    return 20 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9)
-
-
-def db_to_gain(db: float) -> float:
-    return 10 ** (db / 20)
 
 
 class EnergyVAD:
@@ -99,7 +89,7 @@ class SileroVAD:
         opts.intra_op_num_threads = 1
         self._sess = ort.InferenceSession(str(model_path), opts, providers=["CPUExecutionProvider"])
         self.threshold = threshold
-        self._sr = np.array(16000, dtype=np.int64)
+        self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
         self._speech = False
         self.last = 0.0
         self.reset()
@@ -147,8 +137,6 @@ class FakeVAD:
 
 def vad_cost(vad: VAD, pcm: bytes, repeat: int = 3) -> float:
     """逐帧跑一遍，返回单帧平均耗时（秒）。跑 repeat 遍取最后一遍，排除首次的初始化开销。"""
-    from .audio import iter_frames
-
     frames = list(iter_frames(pcm))
     cost = 0.0
     for _ in range(repeat):

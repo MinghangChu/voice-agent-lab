@@ -27,7 +27,8 @@
 ```
 voice-agent-lab/
 ├── rawpipe/                 管道实现
-│   ├── audio.py             音频格式、定长帧、WAV 读写、重采样
+│   ├── audio.py             音频格式、定长帧、WAV 读写、重采样、裁静音、电平
+│   ├── metrics.py           字错误率（中文）/ 词错误率（英语）
 │   ├── config.py            会话参数和服务的构造参数；YAML 配置文件
 │   ├── tracing.py           埋点与耗时表
 │   ├── sentence.py          流式切句器
@@ -39,7 +40,9 @@ voice-agent-lab/
 │   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen
 │   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro
 │   ├── checks.py            各模块的单独验证
-│   ├── cli.py               命令行入口
+│   ├── cli.py               命令行入口：参数定义
+│   ├── commands.py          各命令的实现与参数合并
+│   ├── report.py            命令行报表
 │   ├── vad.py               W2：VAD 接口 + 能量 VAD + Silero
 │   ├── endpoint.py          W2：端点检测器（防抖）
 │   ├── eot.py               W11：语义端点模型接口 + VoxTurn 封装（可选）

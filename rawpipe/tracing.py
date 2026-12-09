@@ -171,6 +171,16 @@ SESSION_FROM_SPEECH = ("说完起", TraceEvent.SPEECH_STOP, TraceEvent.PLAY_FIRS
 SESSION_WHOLE = ("全程", TraceEvent.ENDPOINT, TraceEvent.PLAY_LAST)
 
 
+def render_table(header: list[str], rows: list[list[str]]) -> str:
+    """按显示宽度对齐的文本表。中文一个字占两列。"""
+    def width(s: str) -> int:
+        return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
+
+    widths = [max(width(s) for s in col) + 2 for col in zip(header, *rows)]
+    return "\n".join("".join(s + " " * (w - width(s)) for s, w in zip(row, widths))
+                     for row in [header, *rows])
+
+
 def format_session_table(traces: list[dict[str, Any]]) -> str:
     """连续会话的耗时表，单位 ms。每行是一轮；被打断的轮次标「打断」和停播耗时。"""
     cols = SESSION_SEGMENTS + [SESSION_E2E, SESSION_FROM_SPEECH, SESSION_WHOLE]
@@ -195,10 +205,4 @@ def format_session_table(traces: list[dict[str, Any]]) -> str:
         vals = [float(r[i]) for r in rows if r[i] not in ("-", "未出声")]
         means.append(f"{sum(vals) / len(vals):.0f}" if vals else "-")
     rows.append(means)
-
-    def disp(s: str) -> int:
-        return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
-
-    widths = [max(disp(s) for s in col) + 2 for col in zip(header, *rows)]
-    return "\n".join("".join(s + " " * (w - disp(s)) for s, w in zip(r, widths))
-                     for r in [header, *rows])
+    return render_table(header, rows)

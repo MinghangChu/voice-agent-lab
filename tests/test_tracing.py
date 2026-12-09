@@ -57,3 +57,15 @@ def test_state_log_kinds_serialize_as_strings():
 
     row = [0.0, "听", EventKind.SPEECH_START, "用户在说"]
     assert json.loads(json.dumps(row))[2] == "speech_start"
+
+
+def test_render_table_aligns_by_display_width():
+    from rawpipe.tracing import render_table
+
+    def disp(s: str) -> int:
+        return sum(2 if ord(c) > 0x2E7F else 1 for c in s)
+
+    lines = render_table(["名字", "值"], [["中文", "1"], ["ab", "22"]]).splitlines()
+    starts = [disp(lines[0][:lines[0].index("值")]), disp(lines[1][:lines[1].index("1")]),
+              disp(lines[2][:lines[2].index("22")])]
+    assert len(set(starts)) == 1

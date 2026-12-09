@@ -24,6 +24,23 @@ def pcm_to_float(pcm: bytes) -> np.ndarray:
     return np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
 
 
+def frames_for(sec: float) -> int:
+    """sec 秒对应多少帧（至少 1 帧）。"""
+    return max(1, round(sec / FRAME_SEC))
+
+
+def rms_db(pcm: bytes) -> float:
+    """一段 int16 PCM 的 RMS，单位 dBFS。数字静音是 -180dB。"""
+    x = np.frombuffer(pcm, np.int16).astype(np.float64) / 32768.0
+    if not len(x):
+        return -180.0
+    return 20 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9)
+
+
+def db_to_gain(db: float) -> float:
+    return 10 ** (db / 20)
+
+
 def float_to_pcm(x: np.ndarray) -> bytes:
     """float -> int16 PCM。"""
     return (np.clip(x, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
@@ -33,6 +50,31 @@ def iter_frames(pcm: bytes, frame_bytes: int = FRAME_BYTES) -> Iterator[bytes]:
     """把一段 PCM 切成定长帧，最后一帧可能不足。"""
     for i in range(0, len(pcm), frame_bytes):
         yield pcm[i:i + frame_bytes]
+
+
+def trim_silence(x: np.ndarray, sample_rate: int, threshold_db: float = -45.0,
+                 margin_sec: float = 0.02) -> np.ndarray:
+    """裁掉首尾的数字静音，首尾各保留 margin_sec 的余量。
+
+    torch 版 kokoro 每句会带约 0.4s 前静音 + 0.7s 后静音（实测电平约 -100dB）。
+    有声/无声按 10ms 一帧的 RMS 判断，阈值默认 -45dB（语音约 -18dB，余量很大）。
+    整段都是静音时返回空数组。
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if x.size == 0:
+        return x
+    frame = max(1, int(sample_rate * 0.01))
+    n = x.size // frame
+    if n == 0:
+        return x
+    frames = x[:n * frame].reshape(n, frame).astype(np.float64)
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-12)
+    voiced = np.flatnonzero(db > threshold_db)
+    if voiced.size == 0:
+        return x[:0]
+    start = max(0, int(voiced[0] * frame - margin_sec * sample_rate))
+    end = min(x.size, int((voiced[-1] + 1) * frame + margin_sec * sample_rate))
+    return x[start:end]
 
 
 def resample(x: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -129,3 +171,10 @@ class WaveWriter:
 
     def close(self) -> None:
         self._w.close()
+
+
+def write_wav(path: str | Path, pcm: bytes, rate: int = SAMPLE_RATE) -> None:
+    """把一段 16bit 单声道 PCM 写成 WAV。"""
+    w = WaveWriter(path, rate)
+    w.write(pcm)
+    w.close()

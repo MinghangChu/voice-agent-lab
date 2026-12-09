@@ -28,7 +28,7 @@ from typing import AsyncIterator, Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames
+from .audio import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames, trim_silence
 from .model_dirs import TTS_TORCH, TTS_TORCH_ZH
 from .tracing import now
 
@@ -217,31 +217,6 @@ class SherpaTTS:
         frame_bytes = int(self.sample_rate * PLAY_FRAME_SEC) * 2
         for frame in iter_frames(pcm, frame_bytes):
             yield frame
-
-
-def trim_silence(x: np.ndarray, sample_rate: int, threshold_db: float = -45.0,
-                 margin_sec: float = 0.02) -> np.ndarray:
-    """裁掉首尾的数字静音，首尾各保留 margin_sec 的余量。
-
-    torch 版 kokoro 每句会带约 0.4s 前静音 + 0.7s 后静音（实测电平约 -100dB）。
-    不裁的话首字反而比 sherpa 慢；裁完 3 字句从 1.67s 降到约 0.63s。
-    有声/无声按 10ms 一帧的 RMS 判断，阈值默认 -45dB（语音约 -18dB，余量很大）。
-    """
-    x = np.asarray(x, dtype=np.float32)
-    if x.size == 0:
-        return x
-    frame = max(1, int(sample_rate * 0.01))
-    n = x.size // frame
-    if n == 0:
-        return x
-    frames = x[:n * frame].reshape(n, frame).astype(np.float64)
-    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-12)
-    voiced = np.flatnonzero(db > threshold_db)
-    if voiced.size == 0:
-        return x[:0]                       # 整句都是静音：不吐音频，交给状态机按「没播的音频」处理
-    start = max(0, int(voiced[0] * frame - margin_sec * sample_rate))
-    end = min(x.size, int((voiced[-1] + 1) * frame + margin_sec * sample_rate))
-    return x[start:end]
 
 
 class KokoroTorchTTS:

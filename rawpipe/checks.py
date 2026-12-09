@@ -6,46 +6,17 @@
 
 import asyncio
 import json
-import re
 from pathlib import Path
 
 import numpy as np
 
-from .audio import FRAME_SEC, WaveWriter, iter_frames, read_wav_16k_mono, resample
+from .audio import (FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, iter_frames, read_wav_16k_mono,
+                    resample)
 from . import model_dirs
 from .endpoint import segments_from_flags
+from .metrics import cer
 from .questions import QUESTIONS
 from .tracing import now
-
-
-def cer(ref: str, hyp: str) -> float:
-    """字错误率（先去掉标点和空白再算编辑距离）。"""
-    strip = lambda s: re.sub(r"[\s，。、！？!?；;：:,.]", "", s)
-    ref, hyp = strip(ref), strip(hyp)
-    d = list(range(len(hyp) + 1))
-    for i, r in enumerate(ref, 1):
-        prev, d[0] = d[0], i                  # prev = 左上角那一格（对角线）
-        for j, h in enumerate(hyp, 1):
-            cur = min(d[j] + 1,               # 删
-                      d[j - 1] + 1,           # 插
-                      prev + (r != h))        # 对角线：相同则 0，不同则替换
-            prev, d[j] = d[j], cur
-    return d[len(hyp)] / max(len(ref), 1)
-
-
-def wer(ref: str, hyp: str) -> float:
-    """词错误率：小写、去标点、按空白切词后算编辑距离（英语用）。
-
-    保留词内部的撇号（don't 和 dont 算错一个词），和常见的 WER 评分口径一致。
-    """
-    norm = lambda s: re.sub(r"[^a-z0-9' ]+", " ", s.lower()).split()
-    ref, hyp = norm(ref), norm(hyp)
-    d = list(range(len(hyp) + 1))
-    for i, r in enumerate(ref, 1):
-        prev, d[0] = d[0], i
-        for j, h in enumerate(hyp, 1):
-            prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (r != h))
-    return d[len(hyp)] / max(len(ref), 1)
 
 
 async def check_asr(stt, questions_dir: Path, realtime: bool, stt2=None) -> None:
@@ -59,7 +30,7 @@ async def check_asr(stt, questions_dir: Path, realtime: bool, stt2=None) -> None
     errors2 = []
     for item in manifest:
         pcm = read_wav_16k_mono(questions_dir / item["file"])
-        duration = len(pcm) / 2 / 16000
+        duration = len(pcm) / (SAMPLE_WIDTH * SAMPLE_RATE)
         stt.reset()
         t0, last, updates, busy, first_partial = now(), "", 0, 0.0, None
         for i, frame in enumerate(iter_frames(pcm)):
@@ -151,8 +122,8 @@ def make_questions(tts, out: Path) -> None:
     for i, text in enumerate(QUESTIONS, 1):
         pcm = tts.synth_sync(text)
         x = np.frombuffer(pcm, np.int16)
-        x16 = np.round(resample(x, tts.sample_rate, 16000)).astype(np.int16)
-        w = WaveWriter(out / f"q{i}.wav", 16000)
+        x16 = np.round(resample(x, tts.sample_rate, SAMPLE_RATE)).astype(np.int16)
+        w = WaveWriter(out / f"q{i}.wav", SAMPLE_RATE)
         for frame in iter_frames(x16.tobytes()):
             w.write(frame)
         w.close()
@@ -176,7 +147,7 @@ def check_vad(root: Path, wavs: list[Path]) -> None:
         for name, vad in (("Silero", silero), ("能量", EnergyVAD())):
             vad.reset()
             out[name] = segments_from_flags([vad.feed(f) for f in frames])
-        print(f"\n{wav.name}  {len(pcm) / 32000:.2f}s")
+        print(f"\n{wav.name}  {len(pcm) / (SAMPLE_WIDTH * SAMPLE_RATE):.2f}s")
         print(f"  Silero：{out['Silero']}")
         print(f"  能量  ：{out['能量']}")
         a, b = out["Silero"], out["能量"]
@@ -186,9 +157,10 @@ def check_vad(root: Path, wavs: list[Path]) -> None:
 
     print("\n不该检出的：")
     rng = np.random.default_rng(0)
-    cases = [("纯静音 3s", bytes(16000 * 3 * 2))]
+    cases = [("纯静音 3s", bytes(SAMPLE_RATE * SAMPLE_WIDTH * 3))]
     for amp in (30, 300, 3000):
-        cases.append((f"白噪声 3s（幅度 ±{amp}）", rng.integers(-amp, amp, 16000 * 3).astype(np.int16).tobytes()))
+        cases.append((f"白噪声 3s（幅度 ±{amp}）",
+                      rng.integers(-amp, amp, SAMPLE_RATE * 3).astype(np.int16).tobytes()))
     for label, pcm in cases:
         row = []
         for name, vad in (("Silero", silero), ("能量", EnergyVAD())):

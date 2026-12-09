@@ -33,8 +33,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Headers, Response
 
-from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample
-from .evals import write_wav
+from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample, write_wav
 from .config import SessionConfig
 from .services import Services
 from .session import EventKind, Item, run_session

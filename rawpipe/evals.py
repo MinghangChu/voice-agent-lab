@@ -16,8 +16,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import FRAME_SEC, SAMPLE_RATE, WaveWriter, iter_frames, read_wav_16k_mono, resample
-from .checks import cer, wer
+from .audio import (FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, db_to_gain, float_to_pcm, iter_frames,
+                    read_wav_16k_mono, resample, rms_db, trim_silence as trim_silence_array, write_wav)
+from .metrics import cer, wer
 from . import model_dirs
 from .config import SessionConfig
 from .endpoint import Endpointer, segments_from_flags
@@ -26,7 +27,7 @@ from .session import EventKind, run_session
 from .sinks import FileSink
 from .sim import SimMic, silence
 from .tracing import TraceEvent, TraceWriter, format_session_table, now
-from .vad import SileroVAD, db_to_gain
+from .vad import SileroVAD
 
 # 用户用的音色。助手默认是 zf_xiaoxiao，两者要分开，听文件时才分得清谁在说
 USER_VOICES = ["zm_yunxi", "zm_yunxia", "zm_yunjian", "zm_yunyang", "zf_xiaobei", "zf_xiaoyi"]
@@ -97,12 +98,7 @@ def use_voice(tts, name: str) -> None:
 def trim_silence(pcm: bytes, floor_db: float = -45.0, keep_sec: float = 0.03) -> bytes:
     """裁掉一段音频首尾的静音，两头各留 keep_sec。"""
     x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-    loud = np.flatnonzero(np.abs(x) > db_to_gain(floor_db))
-    if not len(loud):
-        return pcm
-    keep = int(keep_sec * SAMPLE_RATE)
-    a, b = max(0, loud[0] - keep), min(len(x), loud[-1] + 1 + keep)
-    return pcm[a * 2:b * 2]
+    return float_to_pcm(trim_silence_array(x, SAMPLE_RATE, floor_db, keep_sec))
 
 
 def utterance_pcm(tts, text: str, pause: float | None) -> bytes:
@@ -121,16 +117,10 @@ def utterance_pcm(tts, text: str, pause: float | None) -> bytes:
     return b"".join(tracks)
 
 
-def dbfs(pcm: bytes) -> float:
-    """一段 16bit PCM 的 RMS，单位 dBFS。"""
-    x = np.frombuffer(pcm, np.int16).astype(np.float64) / 32768.0
-    return 20 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9) if len(x) else -180.0
-
-
 def level_in_speech(buf: np.ndarray, segs: list[list[float]]) -> float:
     """一条声轨在指定的那几段时间里的电平。"""
     picked = np.concatenate([buf[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)] for a, b in segs]) if segs else buf[:0]
-    return dbfs(picked.astype(np.int16).tobytes())
+    return rms_db(picked.astype(np.int16).tobytes())
 
 
 def lead_silence(pcm: bytes) -> float:
@@ -144,13 +134,6 @@ def active_range(buf: np.ndarray) -> list[list[float]]:
     """一条声轨里有信号的时间范围 [[起点秒, 终点秒]]；全是 0 就返回空。"""
     idx = np.flatnonzero(buf)
     return [[idx[0] / SAMPLE_RATE, (idx[-1] + 1) / SAMPLE_RATE]] if len(idx) else []
-
-
-def write_wav(path: Path, pcm: bytes, rate: int = SAMPLE_RATE) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    w = WaveWriter(path, rate)
-    w.write(pcm)
-    w.close()
 
 
 def save_json(path: Path, data) -> None:
@@ -196,7 +179,7 @@ def make_endpoint_set(root: Path, out: Path) -> dict:
         use_voice(tts, USER_VOICES[(i - 1) % len(USER_VOICES)])
         pcm = utterance_pcm(tts, text, pause)
         write_wav(out / f"e{i:02d}.wav", pcm)
-        dur = len(pcm) / 2 / SAMPLE_RATE
+        dur = len(pcm) / (SAMPLE_WIDTH * SAMPLE_RATE)
         utterances.append({
             "file": f"e{i:02d}.wav", "text": text.replace("|", ""), "has_pause": pause is not None,
             "pause_sec": pause, "speaker": USER_VOICES[(i - 1) % len(USER_VOICES)],
@@ -302,7 +285,7 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
         u = ds["utterances"][i]
         segs = [[round(start + a, 3), round(start + b, 3)] for a, b in u["clip_speech"]]
         state["speech"] += segs
-        state["utterances"].append({**u, "start": round(start, 3), "end": round(start + len(clips[i]) / 32000, 3),
+        state["utterances"].append({**u, "start": round(start, 3), "end": round(start + len(clips[i]) / (SAMPLE_RATE * SAMPLE_WIDTH), 3),
                                     "speech_start": segs[0][0], "speech_end": segs[-1][1]})
 
     place(0, lead)
@@ -408,7 +391,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     if hit is None:
         if records and TraceEvent.PLAY_LAST in records[0].events and records[0].events[TraceEvent.PLAY_LAST] < said_at[0]:
             res["invalid"] = True
-            res["played_sec"] = round(records[0].text.get("frames_played", 0) * 0.02, 1)
+            res["played_sec"] = round(records[0].text.get("frames_played", 0) * PLAY_FRAME_SEC, 1)
             res["fail"].append(f"无效：回答只播了 {res['played_sec']}s 就结束了，插话排在 {case['offset']}s")
         else:
             res["fail"].append("插话没有引起打断")
@@ -445,7 +428,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     res["new_e2e_ms"] = round((new.events[TraceEvent.PLAY_FIRST] - new.events[TraceEvent.ENDPOINT]) * 1000) if TraceEvent.PLAY_FIRST in new.events else None
     played, produced = new.text.get("frames_played", 0), new.text.get("frames_produced", -1)
     res["clean"] = played == produced
-    res["played_sec"] = round(played * 0.02, 2)
+    res["played_sec"] = round(played * PLAY_FRAME_SEC, 2)
     if res["cer"] > 0.2:
         res["fail"].append(f"听不清 字错误率 {res['cer']:.0%}")
     if not res["clean"]:
@@ -476,7 +459,7 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
         "echo_db": echo_db,
         "self_interrupted": any(TraceEvent.BARGE_IN in r.events for r in records),
         "turns": len(records),
-        "reply_sec": round(records[0].text.get("frames_played", 0) * 0.02, 2) if records else 0,
+        "reply_sec": round(records[0].text.get("frames_played", 0) * PLAY_FRAME_SEC, 2) if records else 0,
         "completed": bool(records) and TraceEvent.PLAY_LAST in records[0].events,
         "user_dbfs": round(level_in_speech(mic.user, active_range(mic.user)), 1),
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
@@ -523,7 +506,7 @@ async def eval_asr_set(stt, set_dir: Path, out: Path, *, stt2=None, lang: str = 
     rows = []
     for i, item in enumerate(items):
         pcm = read_wav_16k_mono(set_dir / item["file"])
-        seconds = item["seconds"] if item["seconds"] is not None else len(pcm) / 2 / SAMPLE_RATE
+        seconds = item["seconds"] if item["seconds"] is not None else len(pcm) / (SAMPLE_WIDTH * SAMPLE_RATE)
         stt.reset()
         t0 = now()
         for frame in iter_frames(pcm):

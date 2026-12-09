@@ -16,9 +16,11 @@ from .config import ServicesConfig
 from .eot import EOTModel
 from .llm import LLM
 from .stt import STT, OfflineSTT
-from .tracing import now
 from .tts import TTS
 from .vad import VAD
+
+
+DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
 
 class ServiceSetupError(Exception):

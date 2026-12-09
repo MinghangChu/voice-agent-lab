@@ -39,7 +39,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable
 
-from .audio import FRAME_BYTES, FRAME_SEC, PLAY_FRAME_SEC, SAMPLE_RATE
+from .audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE, frames_for, rms_db
 from .config import SessionConfig
 from .endpoint import Endpointer
 from .entity import looks_like_entity_tail
@@ -52,7 +52,7 @@ from .sources import AudioSource
 from .stt import STT, OfflineSTT
 from .tts import TTS
 from .tracing import TraceEvent, TurnTrace, now
-from .vad import VAD, rms_db
+from .vad import VAD
 
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
@@ -130,10 +130,6 @@ async def _feed(source: AudioSource, ctx: _Ctx) -> None:
         await ctx.up.put(Item(now(), None))
 
 
-def _frames(sec: float) -> int:
-    return max(1, round(sec / FRAME_SEC))
-
-
 def _utterance_start(preroll, at: int, level_db: float, max_quiet: int = 2) -> int:
     """这句话是从哪一帧开始的：从判开口的位置 at 往前找。
 
@@ -172,7 +168,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
     概率达到阈值立刻判说完；一直没达到，到 min_silence 照样判说完（兜底，和不开模型时一样）。
     """
     guard, policy = config.guard, config.eot_policy
-    preroll: deque[tuple[int, float, bytes]] = deque(maxlen=_frames(config.preroll_sec))
+    preroll: deque[tuple[int, float, bytes]] = deque(maxlen=frames_for(config.preroll_sec))
     base_threshold = vad.threshold
     level = guard.min_dbfs if guard.min_dbfs is not None else -45.0   # 多响才算「用户在说话」
     idx = 0

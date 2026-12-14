@@ -12,7 +12,7 @@ from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
-from .llm import ToolCall, ToolSpec
+from ..services.llm import ToolCall, ToolSpec
 
 
 class Tool:

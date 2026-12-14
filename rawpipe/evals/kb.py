@@ -3,7 +3,7 @@
 import re
 from typing import Any, Sequence
 
-from .agent import Agent, Retrieved
+from ..dialog.agent import Agent, Retrieved
 
 REFUSALS = ("没有找到", "查不到", "不确定", "不知道", "没有相关", "没有这个信息", "无法确认", "暂无",
             "不做", "不负责", "不提供", "只提供", "帮您转", "转人工")

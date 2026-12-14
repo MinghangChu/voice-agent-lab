@@ -1,4 +1,4 @@
-"""评测集与跑数：W2 的端点集、打断集、回声对照组，以及 ASR 评测集（CER / WER）。
+"""评测集与跑数：W2 的端点集、打断集、回声对照组。
 
 全部是脚本模拟（本机没有声卡）：
 
@@ -14,32 +14,35 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-import numpy as np
-
-from . import model_dirs
-from .audio import (
+from ..audio.format import (
     FRAME_SEC,
     PLAY_FRAME_SEC,
     SAMPLE_RATE,
     SAMPLE_WIDTH,
-    db_to_gain,
-    float_to_pcm,
     iter_frames,
     read_wav_16k_mono,
-    resample,
-    rms_db,
     write_wav,
 )
-from .audio import trim_silence as trim_silence_array
-from .config import SessionConfig
-from .endpoint import Endpointer, segments_from_flags
-from .metrics import cer, wer
-from .services import Services
-from .session import EventKind, run_session
-from .sim import SimMic, silence
-from .sinks import FileSink
-from .tracing import TraceEvent, TraceWriter, format_session_table, now
-from .vad import SileroVAD
+from ..audio.sim import SimMic, silence
+from ..audio.sinks import FileSink
+from ..core import model_dirs
+from ..core.config import SessionConfig
+from ..core.tracing import TraceEvent, TraceWriter, format_session_table, now
+from ..dialog.session import EventKind, run_session
+from ..endpointing.detector import Endpointer
+from ..endpointing.vad import SileroVAD
+from ..services.factory import Services
+from .common import (
+    active_range,
+    lead_silence,
+    level_in_speech,
+    mean,
+    oracle_segments,
+    save_json,
+    use_voice,
+    utterance_pcm,
+)
+from .metrics import cer
 
 # 用户用的音色。助手默认是 zf_xiaoxiao，两者要分开，听文件时才分得清谁在说
 USER_VOICES = ["zm_yunxi", "zm_yunxia", "zm_yunjian", "zm_yunyang", "zf_xiaobei", "zf_xiaoyi"]
@@ -94,92 +97,11 @@ BARGEIN_SET = [
 ]
 
 
-# ---------------------------------------------------------------- 小工具
-
-def synth_16k(tts, text: str) -> bytes:
-    """用 kokoro 合成一句话，转成 16k 单声道 16bit。"""
-    pcm = tts.synth_sync(text)
-    x = np.frombuffer(pcm, np.int16)
-    return np.round(resample(x, tts.sample_rate, SAMPLE_RATE)).astype(np.int16).tobytes()
-
-
-def use_voice(tts, name: str) -> None:
-    tts.set_speaker(name)
-
-
-def trim_silence(pcm: bytes, floor_db: float = -45.0, keep_sec: float = 0.03) -> bytes:
-    """裁掉一段音频首尾的静音，两头各留 keep_sec。"""
-    x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-    return float_to_pcm(trim_silence_array(x, SAMPLE_RATE, floor_db, keep_sec))
-
-
-def utterance_pcm(tts, text: str, pause: float | None) -> bytes:
-    """合成一句。「|」处分成几段分别合成，中间拼 pause 秒静音。
-
-    每段合成出来的音频首尾各带约 0.1 秒静音，不裁掉的话实际停顿会比 pause 长出 0.15–0.35 秒，
-    标签就和事实对不上了。所以拼接之前先裁掉每段首尾的静音。
-    """
-    parts = text.split("|")
-    tracks = []
-    for j, part in enumerate(parts):
-        clip = synth_16k(tts, part)
-        tracks.append(trim_silence(clip) if len(parts) > 1 else clip)
-        if j < len(parts) - 1:
-            tracks.append(silence(pause))
-    return b"".join(tracks)
-
-
-def level_in_speech(buf: np.ndarray, segs: list[list[float]]) -> float:
-    """一条声轨在指定的那几段时间里的电平。"""
-    picked = np.concatenate([buf[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)] for a, b in segs]) if segs else buf[:0]
-    return rms_db(picked.astype(np.int16).tobytes())
-
-
-def lead_silence(pcm: bytes) -> float:
-    """一段音频开头有多长的静音（到第一个高于 -45dBFS 的采样点）。"""
-    x = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
-    loud = np.flatnonzero(np.abs(x) > db_to_gain(-45.0))
-    return loud[0] / SAMPLE_RATE if len(loud) else 0.0
-
-
-def active_range(buf: np.ndarray) -> list[list[float]]:
-    """一条声轨里有信号的时间范围 [[起点秒, 终点秒]]；全是 0 就返回空。"""
-    idx = np.flatnonzero(buf)
-    return [[idx[0] / SAMPLE_RATE, (idx[-1] + 1) / SAMPLE_RATE]] if len(idx) else []
-
-
-def save_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def mean(xs: list) -> float | None:
-    return float(np.mean(xs)) if len(xs) else None
-
-
-# ---------------------------------------------------------------- oracle
-
-def oracle_segments(model_path: Path, pcm: bytes) -> list[list[float]]:
-    """离线跑一遍 Silero，得到「哪里真的有人声」：[[起点秒, 终点秒], ...]。
-
-    间隔小于 0.1 秒的段合并成一段（Silero 在句内的小停顿处会抖一下）。
-    """
-    vad = SileroVAD(model_path)
-    flags = [vad.feed(f) for f in iter_frames(pcm)]
-    merged: list[list[float]] = []
-    for a, b in segments_from_flags(flags):
-        if merged and a - merged[-1][1] < 0.1:
-            merged[-1][1] = b
-        else:
-            merged.append([a, b])
-    return merged
-
-
 # ---------------------------------------------------------------- 端点集
 
 def make_endpoint_set(root: Path, out: Path) -> dict:
     """生成端点集：30 个单句 WAV、一条拼好的长音频 session.wav、oracle。"""
-    from .tts import SherpaTTS
+    from ..services.tts import SherpaTTS
 
     tts = SherpaTTS(root / model_dirs.TTS_SHERPA, speaker=ASSISTANT_VOICE)
     out.mkdir(parents=True, exist_ok=True)
@@ -346,7 +268,7 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
 
 def make_bargein_set(root: Path, out: Path) -> list[dict]:
     """生成打断集：每例一句提问、一句插话。同一个例子里两句话是同一个音色（都是用户说的）。"""
-    from .tts import SherpaTTS
+    from ..services.tts import SherpaTTS
 
     tts = SherpaTTS(root / model_dirs.TTS_SHERPA, speaker=ASSISTANT_VOICE)
     out.mkdir(parents=True, exist_ok=True)
@@ -481,81 +403,3 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
         "echo_dbfs": round(level_in_speech(mic.room, active_range(mic.room)), 1),
         "guard": config.guard.model_dump(),
     }
-
-
-# ---------------------------------------------------------------- ASR 评测集
-
-def load_asr_set(set_dir: Path) -> list[dict]:
-    """读数据集目录下的 manifest.json。
-
-    格式是一个列表（或 {"items": [...]}），每条至少要有 file 和 text：
-        [{"file": "test/0000.wav", "text": "参考文本", "seconds": 10.4}]
-    file 相对数据集目录（也可以写绝对路径）；seconds 可有可无，缺了按音频长度算。
-    """
-    path = set_dir / "manifest.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    items = data["items"] if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        raise ValueError(f"{path} 应该是列表，或包含 items 列表的对象")
-    out = []
-    for i, item in enumerate(items):
-        if not isinstance(item, dict) or "file" not in item or "text" not in item:
-            raise ValueError(f"{path} 第 {i} 条缺少 file 或 text：{item!r}")
-        out.append({"file": item["file"], "text": item["text"], "seconds": item.get("seconds")})
-    return out
-
-
-async def eval_asr_set(stt, set_dir: Path, out: Path, *, stt2=None, lang: str = "zh",
-                       limit: int = 0, stt_name: str = "") -> dict:
-    """逐条跑识别，和参考文本比较：中文算 CER，英语算 WER。
-
-    stt 是流式模型（SherpaSTT），stt2 是可选的离线模型（2-pass）。两边都按整段音频喂，
-    不跑 VAD——和会话里 VAD 截出一句话的口径不同，这里的数字用来比较模型本身。
-    结果（含每条的参考和识别文本）写到 out/result.json。
-    """
-    items = load_asr_set(set_dir)
-    if limit > 0:
-        items = items[:limit]
-    if not items:
-        raise ValueError(f"{set_dir}/manifest.json 里没有样本")
-    metric = wer if lang == "en" else cer
-    rows = []
-    for i, item in enumerate(items):
-        pcm = read_wav_16k_mono(set_dir / item["file"])
-        seconds = item["seconds"] if item["seconds"] is not None else len(pcm) / (SAMPLE_WIDTH * SAMPLE_RATE)
-        stt.reset()
-        t0 = now()
-        for frame in iter_frames(pcm):
-            await stt.feed(frame)
-        hyp = await stt.finish()
-        ms = (now() - t0) * 1000
-        row = {"file": item["file"], "seconds": round(seconds, 2), "ref": item["text"],
-               "hyp": hyp, "error": round(metric(item["text"], hyp), 4), "ms": round(ms, 1)}
-        if stt2 is not None:
-            t0 = now()
-            hyp2 = await stt2.recognize(pcm)
-            ms2 = (now() - t0) * 1000
-            row.update({"hyp2": hyp2, "error2": round(metric(item["text"], hyp2), 4),
-                        "ms2": round(ms2, 1)})
-        rows.append(row)
-        if (i + 1) % 20 == 0 or i + 1 == len(items):
-            print(f"  {i + 1}/{len(items)}", flush=True)
-
-    def summary(error_key: str, ms_key: str) -> dict:
-        errors = [r[error_key] for r in rows]
-        times = [r[ms_key] for r in rows]
-        return {
-            "error_mean": float(np.mean(errors)), "error_median": float(np.median(errors)),
-            "ms_mean": float(np.mean(times)), "ms_p95": float(np.percentile(times, 95)),
-        }
-
-    result = {
-        "set": str(set_dir), "lang": lang, "metric": "wer" if lang == "en" else "cer",
-        "n": len(rows),
-        "models": {"stream": stt_name or None, "two_pass": stt2.kind if stt2 is not None else None},
-        "stream": summary("error", "ms"),
-        "two_pass": summary("error2", "ms2") if stt2 is not None else None,
-        "rows": rows,
-    }
-    save_json(out / "result.json", result)
-    return result

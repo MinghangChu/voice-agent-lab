@@ -11,7 +11,7 @@ import wave
 import numpy as np
 import pytest
 
-from rawpipe import evals
+from rawpipe.evals import asr as evals
 
 SR = 16000
 

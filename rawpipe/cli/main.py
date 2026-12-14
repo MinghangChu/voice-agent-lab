@@ -3,7 +3,9 @@
 import argparse
 import sys
 
-from . import __version__
+from .. import __version__
+from ..core.config import RawpipeConfig, find_config_path, load_config
+from ..services.factory import DEFAULT_MODELS_DIR, ServiceSetupError
 from .commands import (
     cmd_check,
     cmd_eval_asr,
@@ -19,8 +21,6 @@ from .commands import (
     cmd_serve,
     cmd_session,
 )
-from .config import RawpipeConfig, find_config_path, load_config
-from .services import DEFAULT_MODELS_DIR, ServiceSetupError
 
 
 def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:

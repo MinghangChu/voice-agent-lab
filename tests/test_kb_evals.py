@@ -1,6 +1,6 @@
 """知识问答评测的打分规则。"""
 
-from rawpipe.kb_evals import answer_missing_points, fabricates, refused
+from rawpipe.evals.kb import answer_missing_points, fabricates, refused
 
 POINTS = [["七天", "7天"], ["无理由", "七天无理由"]]
 

@@ -8,11 +8,20 @@ import sys
 import time
 from pathlib import Path
 
-from . import agent_evals, checks, evals, kb_evals, model_dirs, server
-from .audio import read_wav_16k_mono, write_wav
-from .config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
-from .report import asr_summary, asr_table, case_line, case_row
-from .services import (
+from ..audio.format import read_wav_16k_mono, write_wav
+from ..audio.sim import SimMic
+from ..audio.sinks import FileSink
+from ..core import model_dirs
+from ..core.config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
+from ..core.tracing import TraceEvent, TraceWriter, format_session_table, render_table
+from ..dialog.session import run_session
+from ..evals import asr as asr_evals
+from ..evals import kb as kb_evals
+from ..evals import session as session_evals
+from ..evals import tools as tool_evals
+from ..evals.common import save_json
+from ..server import websocket as server
+from ..services.factory import (
     DEFAULT_MODELS_DIR,
     Services,
     build_agent,
@@ -24,11 +33,9 @@ from .services import (
     require_models,
     resolve_tts_backend,
 )
-from .session import run_session
-from .sim import SimMic
-from .sinks import FileSink
-from .tracing import TraceEvent, TraceWriter, format_session_table, render_table
-from .tts import KOKORO_TORCH_MODEL, default_speaker_for
+from ..services.tts import KOKORO_TORCH_MODEL, default_speaker_for
+from . import checks
+from .report import asr_summary, asr_table, case_line, case_row
 
 
 def services_config(args: argparse.Namespace, cfg: RawpipeConfig | None) -> ServicesConfig:
@@ -145,7 +152,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
 def cmd_make_endpoint_set(args: argparse.Namespace) -> None:
     root = services_config(args, args.cfg).models_root
     require_models(root, model_dirs.TTS_SHERPA, model_dirs.VAD)
-    ds = evals.make_endpoint_set(root, Path(args.out))
+    ds = session_evals.make_endpoint_set(root, Path(args.out))
     n_pause = sum(1 for u in ds["utterances"] if u["has_pause"])
     print(f"{len(ds['utterances'])} 句，其中 {n_pause} 句带句中停顿；整段 {ds['seconds']:.0f}s，"
           f"oracle 检出 {len(ds['speech'])} 段语音 -> {args.out}")
@@ -154,7 +161,7 @@ def cmd_make_endpoint_set(args: argparse.Namespace) -> None:
 def cmd_make_bargein_set(args: argparse.Namespace) -> None:
     root = services_config(args, args.cfg).models_root
     require_models(root, model_dirs.TTS_SHERPA)
-    cases = evals.make_bargein_set(root, Path(args.out))
+    cases = session_evals.make_bargein_set(root, Path(args.out))
     print(f"{len(cases)} 例 -> {args.out}")
     for c in cases:
         print(f"  {c['id']:2d}  播出 {c['offset']}s 后插话：{c['interrupt']}")
@@ -165,9 +172,9 @@ def cmd_eval_sweep(args: argparse.Namespace) -> None:
     root = services_config(args, args.cfg).models_root
     require_models(root, model_dirs.VAD)
     set_dir = Path(args.set)
-    ds = evals.load_endpoint_set(set_dir)
+    ds = session_evals.load_endpoint_set(set_dir)
     pcm = read_wav_16k_mono(set_dir / "session.wav")
-    rows = evals.sweep_endpoint(pcm, root / model_dirs.VAD / "model.onnx", ds,
+    rows = session_evals.sweep_endpoint(pcm, root / model_dirs.VAD / "model.onnx", ds,
                                 silences=[float(x) for x in args.silences.split(",")],
                                 thresholds=[float(x) for x in args.thresholds.split(",")])
     header = ("阈值", "min_silence", "截断率", "误断率", "端点延迟ms", "开口延迟ms", "截断的句子")
@@ -180,7 +187,7 @@ def cmd_eval_sweep(args: argparse.Namespace) -> None:
             lat, on, " ".join(x[:-4] for x in r["truncated"]) or "-"))
     print("\n截断率 = 截断的句数 / 30；误断率 = 误触发次数 / 静音区间数（oracle 语音段数 + 1）")
     out = out_dir(args.out, "sweep")
-    evals.save_json(out / "sweep.json", rows)
+    save_json(out / "sweep.json", rows)
     print(f"结果：{out / 'sweep.json'}")
 
 
@@ -189,7 +196,7 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
     out = out_dir(args.out, "endpoint")
     print(f"min_silence={config.min_silence_sec}s  阈值={setup.vad_threshold}  回声={args.echo_db}dB  "
           f"{model_labels(setup, services, config.eot_policy)}  输出：{out}", flush=True)
-    score = asyncio.run(evals.eval_endpoint(
+    score = asyncio.run(session_evals.eval_endpoint(
         services, config, Path(args.set), out, echo_db=parse_db(args.echo_db)))
     print()
     print(score["table"])
@@ -208,18 +215,18 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
 def cmd_eval_bargein(args: argparse.Namespace) -> None:
     _, services, config = session_setup(args)
     out = out_dir(args.out, "bargein")
-    cases = evals.load_bargein_set(Path(args.set))
+    cases = session_evals.load_bargein_set(Path(args.set))
     ids = [int(x) for x in args.cases.split(",")] if args.cases else [c["id"] for c in cases]
     print(f"回声={args.echo_db}dB  输出：{out}", flush=True)
     results = []
     for case in cases:
         if case["id"] not in ids:
             continue
-        r = asyncio.run(evals.run_bargein_case(
+        r = asyncio.run(session_evals.run_bargein_case(
             services, config, case, Path(args.set), out, echo_db=parse_db(args.echo_db)))
         results.append(r)
         print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + case_line(r), flush=True)
-    evals.save_json(out / "bargein.json", results)
+    save_json(out / "bargein.json", results)
     print()
     row_fmt = "%-4s %-7s %-8s %-8s %-7s %-7s %-8s %-8s %-5s %s"
     print(row_fmt % ("例", "播出s", "判开口", "停播", "清掉s", "字错率", "LLM停", "TTS停", "成功", "说明"))
@@ -240,12 +247,12 @@ def cmd_eval_echo(args: argparse.Namespace) -> None:
 async def _echo_main(args: argparse.Namespace) -> None:
     _, services, config = session_setup(args)
     set_dir = Path(args.set)
-    question = read_wav_16k_mono(set_dir / evals.load_bargein_set(set_dir)[0]["question_file"])
+    question = read_wav_16k_mono(set_dir / session_evals.load_bargein_set(set_dir)[0]["question_file"])
 
     async def run_all(runs: list[tuple[str, float | None, SessionConfig]], out: Path) -> list[dict]:
         results = []
         for label, echo_db, run_config in runs:
-            r = await evals.run_echo_control(services, run_config, question, out, echo_db=echo_db)
+            r = await session_evals.run_echo_control(services, run_config, question, out, echo_db=echo_db)
             r["label"] = label
             results.append(r)
             print(f"  {label:<22s} 回声电平 {r['echo_dbfs']:6.1f}dBFS  回复 {r['reply_sec']:4.1f}s  "
@@ -274,7 +281,7 @@ async def _echo_main(args: argparse.Namespace) -> None:
     bad = [r for r in results if r["self_interrupted"]]
     print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
     print(f"结果：{out / 'echo.json'}")
-    evals.save_json(out / "echo.json", results)
+    save_json(out / "echo.json", results)
 
 
 def cmd_eval_asr(args: argparse.Namespace) -> None:
@@ -289,7 +296,7 @@ def cmd_eval_asr(args: argparse.Namespace) -> None:
     metric_label = "词错误率" if lang == "en" else "字错误率"
     print(f"数据集={set_dir}  语言={lang}  指标={metric_label}  "
           f"二次识别={setup.asr_two_pass}  输出：{out}", flush=True)
-    result = asyncio.run(evals.eval_asr_set(stt, set_dir, out, stt2=stt2, lang=lang,
+    result = asyncio.run(asr_evals.eval_asr_set(stt, set_dir, out, stt2=stt2, lang=lang,
                                             limit=args.limit, stt_name=model_dirs.ASR[lang]))
     print()
     print(asr_table(result, metric_label))
@@ -381,7 +388,7 @@ def cmd_eval_tools(args: argparse.Namespace) -> None:
     agent = build_agent(setup, build_llm(setup))
     out = out_dir(args.out, "tools")
     print(f"场景={setup.profile}  评测集={args.set}  输出：{out}", flush=True)
-    results = agent_evals.run_tools(agent, cases)
+    results = tool_evals.run_tools(agent, cases)
     for r in results:
         rejected = f"  拦下 {r['rejected']} 次没有依据的调用" if r["rejected"] else ""
         print(f"  {r['id']:<10s} {'通过' if r['ok'] else '失败'}  {'；'.join(r['problems'])}{rejected}", flush=True)
@@ -395,7 +402,7 @@ def cmd_eval_tools(args: argparse.Namespace) -> None:
     n_ok = sum(1 for r in results if r["ok"])
     n_rejected = sum(r["rejected"] for r in results)
     print(f"\n通过 {n_ok}/{len(results)}；拦下 {n_rejected} 次没有依据的调用")
-    evals.save_json(out / "tools.json", results)
+    save_json(out / "tools.json", results)
     print(f"结果：{out / 'tools.json'}")
 
 
@@ -418,5 +425,5 @@ def cmd_eval_rag(args: argparse.Namespace) -> None:
     print(f"范围内 {result['n']} 题：检索召回 {result['recall']}/{result['n']}，"
           f"答非所问 {result['off_topic']}/{result['n']}（{result['off_topic_rate']:.0%}）")
     print(f"范围外 {result['n_out']} 题：编造 {result['fabricated']}/{result['n_out']}")
-    evals.save_json(out / "rag.json", result)
+    save_json(out / "rag.json", result)
     print(f"结果：{out / 'rag.json'}")

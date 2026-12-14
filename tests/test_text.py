@@ -1,5 +1,5 @@
-from rawpipe.metrics import cer, wer
-from rawpipe.tts import clean_for_tts
+from rawpipe.evals.metrics import cer, wer
+from rawpipe.services.tts import clean_for_tts
 
 
 def test_wer_counts_word_errors_after_normalization():

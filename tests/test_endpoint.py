@@ -1,6 +1,6 @@
 """端点检测器的防抖规则。只喂有声/无声的帧序列，不需要任何模型。"""
 
-from rawpipe.endpoint import Endpointer, segments_from_flags
+from rawpipe.endpointing.detector import Endpointer, segments_from_flags
 
 
 def run(ep: Endpointer, n_speech: int, n_silence: int, tail_speech: int = 0) -> list[tuple[str, int]]:

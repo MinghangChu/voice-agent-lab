@@ -15,7 +15,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio import SAMPLE_RATE, pcm_to_float
+from ..audio.format import SAMPLE_RATE, pcm_to_float
 
 
 @runtime_checkable

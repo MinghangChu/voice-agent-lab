@@ -15,7 +15,7 @@
 把原因作为结果交还给模型，由它向用户询问。
 
 停止开关在两处生效：一轮生成结束之后（置位就不再执行工具），一个工具执行完之后（置位就不再生成）。
-生成过程中的停止由大模型自己处理（见 llm.py 的 should_stop）。
+生成过程中的停止由大模型自己处理（见 services/llm.py 的 should_stop）。
 """
 
 import asyncio
@@ -26,8 +26,8 @@ from typing import AsyncIterator, Sequence
 
 from pydantic import ValidationError
 
+from ..services.llm import LLM, Message, ToolCall, ToolCallStarted, ToolRecord
 from .kb import Hit, KnowledgeBase
-from .llm import LLM, Message, ToolCall, ToolCallStarted, ToolRecord
 from .tools import Tool
 
 DEFAULT_MAX_ROUNDS = 3

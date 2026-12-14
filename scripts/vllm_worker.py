@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """vLLM worker：在 vLLM 自己的 Python 环境里加载模型，按行 JSON 处理生成请求。
 
-由 rawpipe/vllm_client.py 启动，协议见那个文件的说明。
+由 rawpipe/services/vllm_client.py 启动，协议见那个文件的说明。
 stdout 只写协议；vLLM 自己的日志走 stderr。
 """
 

@@ -1,4 +1,4 @@
-"""用假服务测浏览器通道（server.py）：网页、麦克风输入端、播放中打断、断线。不需要模型。
+"""用假服务测浏览器通道（server/websocket.py）：网页、麦克风输入端、播放中打断、断线。不需要模型。
 
 也不依赖浏览器：客户端就是 websockets 库本身，按网页的协议说话——先发 start，
 再发二进制的麦克风帧，收二进制的回复和 JSON 的控制消息。
@@ -14,16 +14,16 @@ import numpy as np
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError
 
-from rawpipe import server
-from rawpipe.agent import Agent
-from rawpipe.audio import FRAME_BYTES
-from rawpipe.config import BargeGuard, SessionConfig
-from rawpipe.llm import FakeLLM
-from rawpipe.services import Services
-from rawpipe.stt import FakeSTT
-from rawpipe.tracing import load_traces
-from rawpipe.tts import FakeTTS
-from rawpipe.vad import FakeVAD
+from rawpipe.audio.format import FRAME_BYTES
+from rawpipe.core.config import BargeGuard, SessionConfig
+from rawpipe.core.tracing import load_traces
+from rawpipe.dialog.agent import Agent
+from rawpipe.endpointing.vad import FakeVAD
+from rawpipe.server import websocket as server
+from rawpipe.services.factory import Services
+from rawpipe.services.llm import FakeLLM
+from rawpipe.services.stt import FakeSTT
+from rawpipe.services.tts import FakeTTS
 
 SEC = 0.032
 LOUD = (5000 * np.ones(FRAME_BYTES // 2, np.int16)).tobytes()
@@ -238,7 +238,7 @@ def test_one_browser_at_a_time_and_release_on_disconnect(tmp_path):
 
 
 def test_the_page_is_told_which_tools_were_called():
-    from rawpipe.tracing import TurnTrace
+    from rawpipe.core.tracing import TurnTrace
 
     outbox: asyncio.Queue = asyncio.Queue()
     on_event = server.page_events(outbox)

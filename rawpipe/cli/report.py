@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .tracing import render_table
+from ..core.tracing import render_table
 
 
 def opt(x, fmt="{:.0f}"):

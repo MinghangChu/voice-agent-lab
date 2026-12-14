@@ -8,8 +8,8 @@ import textwrap
 
 import pytest
 
-from rawpipe.llm import ToolCall, ToolCallError, ToolCallStarted, ToolSpec
-from rawpipe.vllm_client import VLLMPipeLLM
+from rawpipe.services.llm import ToolCall, ToolCallError, ToolCallStarted, ToolSpec
+from rawpipe.services.vllm_client import VLLMPipeLLM
 
 FAKE_WORKER = textwrap.dedent('''
     import json, os, sys, threading, time

@@ -3,7 +3,7 @@
 服务器没有声卡，麦克风和扬声器都在你自己的电脑上（浏览器里）：
 
     浏览器麦克风 ──16k/16bit/单声道，每帧 32ms──► MicSource ─┐
-                                                            ├─► run_session（session.py）
+                                                            ├─► run_session（dialog/session.py）
     浏览器扬声器 ◄──24k/16bit/单声道，每帧 20ms── NetSink ◄──┘
 
 协议（同一条连接）：
@@ -33,12 +33,12 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Headers, Response
 
-from .audio import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample, write_wav
-from .config import SessionConfig
-from .services import Services
-from .session import EventKind, Item, run_session
-from .sources import sleep_until
-from .tracing import TraceWriter, TurnTrace, format_session_table, now
+from ..audio.format import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample, write_wav
+from ..audio.sources import sleep_until
+from ..core.config import SessionConfig
+from ..core.tracing import TraceWriter, TurnTrace, format_session_table, now
+from ..dialog.session import EventKind, Item, run_session
+from ..services.factory import Services
 
 PAGE = Path(__file__).parent / "web" / "index.html"
 START_TIMEOUT = 30.0      # 连上之后多久不发 start 就断开

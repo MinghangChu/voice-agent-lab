@@ -30,36 +30,49 @@
 ```
 voice-agent-lab/
 ├── rawpipe/                 管道实现
-│   ├── audio.py             音频格式、定长帧、WAV 读写、重采样、裁静音、电平
-│   ├── metrics.py           字错误率（中文）/ 词错误率（英语）
-│   ├── config.py            会话参数和服务的构造参数；YAML 配置文件
-│   ├── tracing.py           埋点与耗时表
-│   ├── sentence.py          流式切句器
-│   ├── sources.py           音频输入端接口
-│   ├── services.py          服务的构造工厂：按参数建出识别、生成、合成、端点检测等服务
-│   ├── model_dirs.py        模型目录名
-│   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
-│   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
-│   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析、系统提示词
-│   ├── agent.py             W4：回复的编排（检索、工具循环）
-│   ├── tools.py             W4：工具的定义方式（参数模型、校验、必须出自用户原话的参数）
-│   ├── business.py          W4：假的售后后端 + 查订单、建工单、转人工三个工具
-│   ├── kb.py                W4：知识库检索（向量、分数门槛）
-│   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro + 调用工具时的话术
-│   ├── checks.py            各模块的单独验证
-│   ├── cli.py               命令行入口：参数定义
-│   ├── commands.py          各命令的实现与参数合并
-│   ├── report.py            命令行报表
-│   ├── vad.py               W2：VAD 接口 + 能量 VAD + Silero
-│   ├── endpoint.py          W2：端点检测器（防抖）
-│   ├── eot.py               W11：语义端点模型接口 + VoxTurn 封装（可选）
-│   ├── session.py           W2：连续会话、状态机、打断
-│   ├── sim.py               W2：回声模拟麦克风（本机没有声卡）
-│   ├── evals.py             W2：端点集、打断集、回声对照组；ASR 评测集（CER/WER）
-│   ├── agent_evals.py       W4：工具调用评测
-│   ├── kb_evals.py          W4：知识问答评测
-│   ├── server.py            浏览器通道：WebSocket 服务，麦克风和扬声器在自己的电脑上
-│   └── web/index.html       浏览器页面：采集、播放、显示状态和对话
+│   ├── core/                跨层基础
+│   │   ├── config.py        会话参数和服务的构造参数；YAML 配置文件
+│   │   ├── model_dirs.py    模型目录名
+│   │   └── tracing.py       埋点与耗时表
+│   ├── audio/               音频格式与输入输出
+│   │   ├── format.py        音频格式、定长帧、WAV 读写、重采样、裁静音、电平
+│   │   ├── sources.py       音频输入端接口
+│   │   ├── sinks.py         音频输出端（文件版，按实时速度模拟播放）
+│   │   └── sim.py           W2：回声模拟麦克风（本机没有声卡）
+│   ├── endpointing/         端点检测（W2 / W10 / W11）
+│   │   ├── vad.py           W2：VAD 接口 + 能量 VAD + Silero
+│   │   ├── detector.py      W2：端点检测器（防抖）
+│   │   ├── eot.py           W11：语义端点模型接口 + VoxTurn 封装（可选）
+│   │   └── entity.py        W10：句尾实体保护
+│   ├── services/            模型适配与服务工厂
+│   │   ├── factory.py       服务的构造工厂：按参数建出识别、生成、合成、端点检测等服务
+│   │   ├── stt.py           STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
+│   │   ├── llm.py           LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析、系统提示词
+│   │   ├── vllm_client.py   vLLM 管道后端
+│   │   └── tts.py           TTS 接口 + 假实现 + sherpa / torch 两种 kokoro + 调用工具时的话术
+│   ├── dialog/              会话与回复编排
+│   │   ├── session.py       W2：连续会话、状态机、打断
+│   │   ├── sentence.py      流式切句器
+│   │   ├── agent.py         W4：回复的编排（检索、工具循环）
+│   │   ├── tools.py         W4：工具的定义方式（参数模型、校验、必须出自用户原话的参数）
+│   │   ├── business.py      W4：假的售后后端 + 查订单、建工单、转人工三个工具
+│   │   └── kb.py            W4：知识库检索（向量、分数门槛）
+│   ├── evals/               离线评测
+│   │   ├── session.py       W2：端点集、打断集、回声对照组
+│   │   ├── asr.py           ASR 评测集（CER / WER）
+│   │   ├── common.py        评测共用的小工具
+│   │   ├── tools.py         W4：工具调用评测
+│   │   ├── kb.py            W4：知识问答评测
+│   │   ├── metrics.py       字错误率（中文）/ 词错误率（英语）
+│   │   └── questions.py     5 段验收提问
+│   ├── cli/                 命令行
+│   │   ├── main.py          命令行入口：参数定义
+│   │   ├── commands.py      各命令的实现与参数合并
+│   │   ├── checks.py        各模块的单独验证
+│   │   └── report.py        命令行报表
+│   └── server/              浏览器通道
+│       ├── websocket.py     WebSocket 服务，麦克风和扬声器在自己的电脑上
+│       └── web/index.html   浏览器页面：采集、播放、显示状态和对话
 ├── pyproject.toml           代码风格和类型检查的配置
 ├── tests/                   单元测试（假服务，不需要模型）
 ├── scripts/download_models.py
@@ -345,7 +358,7 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
 ### 浏览器实时对话
 
 服务器没有声卡，但可以在自己的电脑上用浏览器说话：麦克风和扬声器在本地，三个模型在服务器上跑。
-`session.py` 没有改动，只是把输入、输出换成了 WebSocket（`rawpipe/server.py` 和 `rawpipe/web/index.html`）。
+`dialog/session.py` 没有改动，只是把输入、输出换成了 WebSocket（`rawpipe/server/websocket.py` 和 `rawpipe/server/web/index.html`）。
 
 服务监听在 `127.0.0.1:8000`，本地电脑通过 SSH 隧道访问。启动步骤、参数、运行约定和常见问题见
 [docs/服务启动与配置.md](docs/服务启动与配置.md)。

@@ -4,7 +4,7 @@ import wave
 import numpy as np
 import pytest
 
-from rawpipe.audio import (
+from rawpipe.audio.format import (
     FRAME_BYTES,
     FRAME_SEC,
     SAMPLE_RATE,
@@ -135,7 +135,7 @@ def test_trim_silence_short_input_is_returned_as_is():
 
 
 def test_trim_silence_pcm_wrapper_returns_pcm():
-    from rawpipe.evals import trim_silence as trim_pcm
+    from rawpipe.evals.common import trim_silence as trim_pcm
 
     pcm = np.zeros(SAMPLE_RATE, np.int16).tobytes()
     loud = (np.ones(SAMPLE_RATE // 4, np.int16) * 3000).tobytes()

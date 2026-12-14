@@ -1,6 +1,6 @@
 """命令行报表：ASR 评测表和打断评测表的列。"""
 
-from rawpipe.report import asr_summary, asr_table, case_line, case_row, opt
+from rawpipe.cli.report import asr_summary, asr_table, case_line, case_row, opt
 
 
 def test_opt_handles_missing_values():

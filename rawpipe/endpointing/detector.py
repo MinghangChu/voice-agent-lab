@@ -12,7 +12,7 @@ VAD 只回答「这一帧有没有声音」。它会在阈值附近抖动，用�
 min_speech 可以在运行中改（播放期间调大，用来防自打断），每次判断都用当时的值。
 """
 
-from .audio import FRAME_SEC, frames_for
+from ..audio.format import FRAME_SEC, frames_for
 
 
 class Endpointer:

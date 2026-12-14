@@ -1,6 +1,6 @@
 # 售后助手：带查订单、建工单、转人工三个工具和知识库（W4）。
 # 用法：python -m rawpipe serve --config configs/support.zh.yaml
-# 命令行显式给出的参数优先于这里的值；字段定义见 rawpipe/config.py。
+# 命令行显式给出的参数优先于这里的值；字段定义见 rawpipe/core/config.py。
 
 general:
   # chat：通用聊天助手（默认）；support：虚构扫地机品牌「小净」的售后助手。

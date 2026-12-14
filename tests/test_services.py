@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from rawpipe import model_dirs
-from rawpipe.config import ServicesConfig
-from rawpipe.llm import FakeLLM
-from rawpipe.services import (
+from rawpipe.core import model_dirs
+from rawpipe.core.config import ServicesConfig
+from rawpipe.endpointing.vad import EnergyVAD, FakeVAD, SileroVAD
+from rawpipe.services.factory import (
     ServiceSetupError,
     build_llm,
     build_services,
@@ -21,9 +21,9 @@ from rawpipe.services import (
     build_vad,
     resolve_tts_backend,
 )
-from rawpipe.stt import FakeSTT
-from rawpipe.tts import KOKORO_TORCH_MODEL, FakeTTS
-from rawpipe.vad import EnergyVAD, FakeVAD, SileroVAD
+from rawpipe.services.llm import FakeLLM
+from rawpipe.services.stt import FakeSTT
+from rawpipe.services.tts import KOKORO_TORCH_MODEL, FakeTTS
 
 
 def torch_model(root: Path, name: str = "tts-kokoro-82m-torch") -> None:

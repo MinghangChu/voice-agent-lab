@@ -1,9 +1,9 @@
 """语义端点模型：判断「用户这一轮说完了吗」（VoxTurn v1）。
 
-和 endpoint.py 的关系：
-    endpoint.py   只看 VAD 的有声 / 无声，静音达到 min_silence 就判说完。它不知道停顿是「想一下」还是「说完了」
+和 detector.py 的关系：
+    detector.py   只看 VAD 的有声 / 无声，静音达到 min_silence 就判说完。它不知道停顿是「想一下」还是「说完了」
     eot.py        静音达到 pause_sec 后，把这句话最近 8 秒的音频交给模型，返回「说完了」的概率。
-                  达到阈值立刻判说完，没达到就继续等（每 recheck_sec 再问一次），静音上限仍然是 endpoint.py 的 min_silence。
+                  达到阈值立刻判说完，没达到就继续等（每 recheck_sec 再问一次），静音上限仍然是 detector.py 的 min_silence。
                   什么时候问、阈值多少，见 config.EOTPolicy
 
 VoxTurn（https://huggingface.co/AustinXiao/voxturn，CC BY-NC 4.0，仅限非商业使用）：
@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .audio import SAMPLE_RATE, pcm_to_float
+from ..audio.format import SAMPLE_RATE, pcm_to_float
 
 WINDOW_SEC = 8                      # 模型只看最近 8 秒
 WINDOW_SAMPLES = WINDOW_SEC * SAMPLE_RATE

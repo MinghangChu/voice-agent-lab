@@ -2,7 +2,7 @@
 
 import pytest
 
-from rawpipe.entity import looks_like_entity_tail
+from rawpipe.endpointing.entity import looks_like_entity_tail
 
 
 @pytest.mark.parametrize("text", [

@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from rawpipe.kb import Entry, Hit, KnowledgeBase
+from rawpipe.dialog.kb import Entry, Hit, KnowledgeBase
 
 VECTORS = {"充电": (1.0, 0.0), "边刷": (1.0, -1.0), "保修": (1.0, 1.0)}
 

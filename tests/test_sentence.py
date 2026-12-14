@@ -1,4 +1,4 @@
-from rawpipe.sentence import SentenceSplitter
+from rawpipe.dialog.sentence import SentenceSplitter
 
 
 def feed(text: str, step: int = 1) -> list[str]:

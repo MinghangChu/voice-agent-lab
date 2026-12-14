@@ -1,10 +1,10 @@
-"""工具调用和知识问答的评测：问题以文本直接交给编排，不经过语音。"""
+"""工具调用评测：问题以文本直接交给编排，不经过语音。"""
 
 import asyncio
 from typing import Any, Sequence
 
-from .agent import Agent
-from .llm import Conversation, ToolRecord
+from ..dialog.agent import Agent
+from ..services.llm import Conversation, ToolRecord
 
 
 def score_tools(calls: Sequence[ToolRecord], expect: Sequence[dict], allow: Sequence[str]) -> list[str]:

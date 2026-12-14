@@ -7,9 +7,10 @@ from typing import AsyncIterator
 import pytest
 from pydantic import BaseModel
 
-from rawpipe.agent import Agent, Retrieved
-from rawpipe.kb import Entry, Hit
-from rawpipe.llm import (
+from rawpipe.dialog.agent import Agent, Retrieved
+from rawpipe.dialog.kb import Entry, Hit
+from rawpipe.dialog.tools import Tool
+from rawpipe.services.llm import (
     LLM,
     Conversation,
     FakeLLM,
@@ -21,7 +22,6 @@ from rawpipe.llm import (
     ToolSpec,
     tool_definitions,
 )
-from rawpipe.tools import Tool
 
 CALL = '{"name": "get_order", "arguments": {"order_id": "20261209001", "note": "他说「坏了」，要退货"}}'
 

@@ -1,7 +1,7 @@
 """工具调用评测的打分规则。"""
 
-from rawpipe.agent_evals import score_tools
-from rawpipe.llm import ToolRecord
+from rawpipe.evals.tools import score_tools
+from rawpipe.services.llm import ToolRecord
 
 EXPECT = [{"name": "get_order", "arguments": {"order_id": "20261209001"}}]
 

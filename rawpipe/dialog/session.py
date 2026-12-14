@@ -40,21 +40,21 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
+from ..audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE, frames_for, rms_db
+from ..audio.sinks import AudioSink
+from ..audio.sources import AudioSource
+from ..core.config import SessionConfig
+from ..core.tracing import TraceEvent, TurnTrace, now
+from ..endpointing.detector import Endpointer
+from ..endpointing.entity import looks_like_entity_tail
+from ..endpointing.eot import WINDOW_BYTES, EOTModel
+from ..endpointing.vad import VAD
+from ..services.factory import Services
+from ..services.llm import LLM, Conversation, ToolCallStarted, ToolRecord
+from ..services.stt import STT, OfflineSTT
+from ..services.tts import TTS, Filler
 from .agent import Agent, AnswerItem, Retrieved, ToolCalled
-from .audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE, frames_for, rms_db
-from .config import SessionConfig
-from .endpoint import Endpointer
-from .entity import looks_like_entity_tail
-from .eot import WINDOW_BYTES, EOTModel
-from .llm import LLM, Conversation, ToolCallStarted, ToolRecord
 from .sentence import SentenceSplitter
-from .services import Services
-from .sinks import AudioSink
-from .sources import AudioSource
-from .stt import STT, OfflineSTT
-from .tracing import TraceEvent, TurnTrace, now
-from .tts import TTS, Filler
-from .vad import VAD
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
 
@@ -496,7 +496,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
     conversation 是这次会话的对话历史；不传就新建一份。会话结束时它里面是完整的问答（被打断的轮次
     只含实际播出去的部分）。
 
-    services.eot 是可选的语义端点模型（见 eot.py）：给了的话，静音达到 eot_policy.pause_sec 后由模型判断是否说完，
+    services.eot 是可选的语义端点模型（见 endpointing/eot.py）：给了的话，静音达到 eot_policy.pause_sec 后由模型判断是否说完，
     min_silence_sec 退为兜底的上限。
 
     services.two_pass 是可选的离线识别模型（见 stt.SherpaOfflineSTT）：判说完后把整句音频再识别一遍，

@@ -12,16 +12,16 @@ import numpy as np
 import pytest
 from pydantic import BaseModel
 
-from rawpipe.agent import Agent
-from rawpipe.audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
-from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig
-from rawpipe.llm import Conversation, FakeLLM, ToolCall, ToolCallStarted
-from rawpipe.services import Services
-from rawpipe.session import run_session
-from rawpipe.stt import FakeSTT
-from rawpipe.tools import Tool
-from rawpipe.tts import FILLER_TEXT, FakeTTS, Filler
-from rawpipe.vad import FakeVAD
+from rawpipe.audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
+from rawpipe.core.config import BargeGuard, EOTPolicy, SessionConfig
+from rawpipe.dialog.agent import Agent
+from rawpipe.dialog.session import run_session
+from rawpipe.dialog.tools import Tool
+from rawpipe.endpointing.vad import FakeVAD
+from rawpipe.services.factory import Services
+from rawpipe.services.llm import Conversation, FakeLLM, ToolCall, ToolCallStarted
+from rawpipe.services.stt import FakeSTT
+from rawpipe.services.tts import FILLER_TEXT, FakeTTS, Filler
 
 TEXT1 = "你好，请介绍一下你自己。"
 TEXT2 = "那打断是怎么做的？"
@@ -372,7 +372,7 @@ class ThreadLLM:
     async def stream(self, messages, *, tools=(), context=None, should_stop=None):
         import time
 
-        from rawpipe.tracing import now
+        from rawpipe.core.tracing import now
 
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
@@ -641,7 +641,7 @@ def amps(n: int, values: list[int]) -> list[tuple[int, float, bytes]]:
 
 
 def testutterance_start_walks_back_over_loud_frames():
-    from rawpipe.session import utterance_start
+    from rawpipe.dialog.session import utterance_start
 
     # 「等一等」的「等」字有一帧偏轻：判开口的位置落在它后面，往前找要把开头找回来
     pre = amps(20, [0, 0, 3000, 3000, 3000, 3000, 3000, 3000, 3000, 200, 3000, 3000])
@@ -701,7 +701,7 @@ def test_entity_hold_off_cuts_at_the_normal_threshold():
     assert all(r["asr_text"] == "13800138000" for r in records)
 
 
-# ---------------------------------------------------------------- 语义端点模型（eot.py 的接入）
+# ---------------------------------------------------------------- 语义端点模型（endpointing/eot.py 的接入）
 
 class FakeEOT:
     """按固定概率回答「说完了」。记录每次判断时拿到的音频长度和语言。"""
@@ -778,8 +778,8 @@ def test_eot_model_is_not_asked_before_pause_sec():
 
 def test_eval_entry_points_pass_the_endpoint_model_and_language(tmp_path):
     """回声评测和会话走同一个入口：services.eot、config 原样生效，不会被入口丢掉。"""
-    from rawpipe import evals
-    from rawpipe.sim import silence
+    from rawpipe.audio.sim import silence
+    from rawpipe.evals import session as evals
 
     eot = FakeEOT(0.9)
     stt, llm, tts = services([TEXT1], reply="好。")

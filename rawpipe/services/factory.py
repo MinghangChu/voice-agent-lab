@@ -1,8 +1,8 @@
 """一次会话用到的全部服务，以及按构造参数建出它们的工厂。
 
 会话只认 Services 这个对象，不关心各个服务是怎么构造出来的。
-构造参数是 config.ServicesConfig；模型目录名在 model_dirs.py。
-模型类都在各自的模块里（stt.py、llm.py、tts.py、vad.py、eot.py），用到时才导入，
+构造参数是 core/config.py 的 ServicesConfig；模型目录名在 core/model_dirs.py。
+模型类都在各自的模块里（stt.py、llm.py、tts.py、endpointing/vad.py、endpointing/eot.py），用到时才导入，
 所以用假服务时不需要装 torch、sherpa-onnx 这些依赖。
 """
 
@@ -13,14 +13,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import model_dirs
-from .agent import Agent
-from .config import ServicesConfig
-from .eot import EOTModel
+from ..core import model_dirs
+from ..core.config import ServicesConfig
+from ..dialog.agent import Agent
+from ..endpointing.eot import EOTModel
+from ..endpointing.vad import VAD
 from .llm import LLM
 from .stt import STT, OfflineSTT
 from .tts import TTS, Filler
-from .vad import VAD
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -149,7 +149,7 @@ def build_tts(config: ServicesConfig):
 
 
 def build_vad(config: ServicesConfig):
-    from .vad import EnergyVAD, FakeVAD, SileroVAD
+    from ..endpointing.vad import EnergyVAD, FakeVAD, SileroVAD
 
     if config.vad == "energy":
         return EnergyVAD()
@@ -180,7 +180,7 @@ def build_eot(config: ServicesConfig):
     """语义端点模型。不用（none）或者用假服务时返回 None，这时只按静音时长判说完。"""
     if config.fake or config.eot_model == "none":
         return None
-    from .eot import build_eot as build_model
+    from ..endpointing.eot import build_eot as build_model
 
     try:
         model = build_model(
@@ -199,7 +199,7 @@ def build_eot(config: ServicesConfig):
 def build_kb(config: ServicesConfig):
     from sentence_transformers import SentenceTransformer
 
-    from .kb import ENTRIES_FILE, KnowledgeBase
+    from ..dialog.kb import ENTRIES_FILE, KnowledgeBase
 
     require_models(config.models_root, model_dirs.KB_EMBEDDING)
     model = _load("知识库检索模型", lambda: SentenceTransformer(
@@ -210,7 +210,7 @@ def build_kb(config: ServicesConfig):
 def build_agent(config: ServicesConfig, llm: LLM) -> Agent:
     if config.profile == "chat":
         return Agent(llm)
-    from .business import SupportDesk, support_tools
+    from ..dialog.business import SupportDesk, support_tools
 
     return Agent(llm, support_tools(SupportDesk.load()), kb=build_kb(config))
 

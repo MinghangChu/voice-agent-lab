@@ -62,7 +62,7 @@ LLM(model=..., dtype="float16", gpu_memory_utilization=0.9, max_model_len=2048,
 
 **已经实现：vLLM 作为独立子进程，通过 stdin/stdout 管道流式收发 token，不用 HTTP。**
 
-- `rawpipe/vllm_client.py`：`VLLMPipeLLM`，和 `LocalQwenLLM` 同一个接口；负责启动 worker、发送请求、解析 `<tool_call>`、中止。
+- `rawpipe/services/vllm_client.py`：`VLLMPipeLLM`，和 `LocalQwenLLM` 同一个接口；负责启动 worker、发送请求、解析 `<tool_call>`、中止。
 - `scripts/vllm_worker.py`：在 vLLM 的环境里运行，加载模型、套用对话模板、流式返回 token。
 - 开关：全局参数 `--llm-backend vllm`，worker 的 Python 用环境变量 `RAWPIPE_VLLM_PYTHON` 或 YAML 的 `llm.python`。
 - 项目 `.venv` 保持 transformers 5.20.2，不装 vLLM，不存在依赖冲突。

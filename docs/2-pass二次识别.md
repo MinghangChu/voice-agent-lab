@@ -56,15 +56,15 @@ VAD ──► 端点检测 ──► 流式 STT（partial，边说边出）─�
 
 | 文件 | 内容 |
 |---|---|
-| `rawpipe/stt.py` | `SherpaOfflineSTT`：SenseVoice / Paraformer 的离线封装，`recognize(pcm)` |
-| `rawpipe/session.py` | `_listen` 攒整句音频（`utt_full`）；`run_session` 在 `utterance_end` 时跑第二遍 |
-| `rawpipe/cli.py` | `--asr-2pass` / `--asr-2pass-threads` / `--asr-2pass-itn`，`build_stt2()` |
-| `rawpipe/config.py` | YAML 的 `asr` 段（`two_pass` / `threads` / `itn`） |
-| `rawpipe/checks.py` | `cer()` / `wer()`；`check asr --asr-2pass`：同一段音频跑两遍，打印字错误率对比 |
-| `rawpipe/evals.py` | `eval_asr_set()`：数据集批量评测（CER/WER、两遍对比、结果落盘） |
-| `rawpipe/cli.py` | `eval-asr` 命令 |
+| `rawpipe/services/stt.py` | `SherpaOfflineSTT`：SenseVoice / Paraformer 的离线封装，`recognize(pcm)` |
+| `rawpipe/dialog/session.py` | `_listen` 攒整句音频（`utt_full`）；`run_session` 在 `utterance_end` 时跑第二遍 |
+| `rawpipe/cli/main.py` | `--asr-2pass` / `--asr-2pass-threads` / `--asr-2pass-itn`，`build_stt2()` |
+| `rawpipe/core/config.py` | YAML 的 `asr` 段（`two_pass` / `threads` / `itn`） |
+| `rawpipe/cli/checks.py` | `cer()` / `wer()`；`check asr --asr-2pass`：同一段音频跑两遍，打印字错误率对比 |
+| `rawpipe/evals/asr.py` | `eval_asr_set()`：数据集批量评测（CER/WER、两遍对比、结果落盘） |
+| `rawpipe/cli/main.py` | `eval-asr` 命令 |
 | `scripts/make_asr_manifest.py` | 从 Full-Duplex-Bench 子集生成评测清单 |
-| `rawpipe/server.py` | 把 `two_pass` 传给会话（浏览器对话） |
+| `rawpipe/server/websocket.py` | 把 `two_pass` 传给会话（浏览器对话） |
 | `tests/test_session.py`、`tests/test_server.py` | 替换文本、静音不跑第二遍、第二遍为空保留流式、网页收到第二遍文本 |
 
 ## 模型与下载
@@ -164,7 +164,7 @@ python -m rawpipe --lang en eval-asr \
 
 `eval-asr` 把整段音频同时喂给两边，不跑 VAD；`--limit` 可以只跑前 N 条，`--errors N` 打印错误最多的 N 条。
 结果（含每条的参考和识别文本）写在 `runs/asr/<时间戳>/result.json`。中文算 CER，英语算 WER；
-WER 是小写、去标点、按空白切词后算编辑距离（`rawpipe/checks.py`），有单元测试。
+WER 是小写、去标点、按空白切词后算编辑距离（`rawpipe/cli/checks.py`），有单元测试。
 
 ### 纯静音和噪声
 

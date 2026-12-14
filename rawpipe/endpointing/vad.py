@@ -5,7 +5,7 @@
     reset()               清掉内部状态
     last                  上一帧的分数。Silero 是 0~1 的概率，能量 VAD 是 dBFS
 
-阈值和防抖不在这里做，在 endpoint.py 的端点检测器里。
+阈值和防抖不在这里做，在 detector.py 的端点检测器里。
 VAD 只回答「这一帧有没有声音」，「开口」「说完」是端点检测器的事。
 
 三个实现：
@@ -20,7 +20,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio import FRAME_SAMPLES, SAMPLE_RATE, iter_frames, rms_db
+from ..audio.format import FRAME_SAMPLES, SAMPLE_RATE, iter_frames, rms_db
 
 
 @runtime_checkable

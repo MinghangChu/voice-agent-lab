@@ -14,20 +14,20 @@ select = ["E", "F", "W", "I"]
 [tool.mypy]
 python_version = "3.10"
 files = [
-    "rawpipe/config.py",
-    "rawpipe/model_dirs.py",
-    "rawpipe/metrics.py",
-    "rawpipe/tracing.py",
-    "rawpipe/services.py",
-    "rawpipe/llm.py",
-    "rawpipe/tools.py",
-    "rawpipe/agent.py",
-    "rawpipe/business.py",
-    "rawpipe/kb.py",
-    "rawpipe/agent_evals.py",
-    "rawpipe/kb_evals.py",
-    "rawpipe/vllm_client.py",
-    "rawpipe/session.py",
+    "rawpipe/core/config.py",
+    "rawpipe/core/model_dirs.py",
+    "rawpipe/evals/metrics.py",
+    "rawpipe/core/tracing.py",
+    "rawpipe/services/factory.py",
+    "rawpipe/services/llm.py",
+    "rawpipe/dialog/tools.py",
+    "rawpipe/dialog/agent.py",
+    "rawpipe/dialog/business.py",
+    "rawpipe/dialog/kb.py",
+    "rawpipe/evals/tools.py",
+    "rawpipe/evals/kb.py",
+    "rawpipe/services/vllm_client.py",
+    "rawpipe/dialog/session.py",
 ]
 follow_imports = "skip"
 check_untyped_defs = true

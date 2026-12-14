@@ -2,8 +2,8 @@
 
 import pytest
 
-from rawpipe.business import Order, SupportDesk, support_tools
-from rawpipe.llm import ToolCall
+from rawpipe.dialog.business import Order, SupportDesk, support_tools
+from rawpipe.services.llm import ToolCall
 
 ORDER = {"order_id": "20261209001", "item": "小净 X1 扫地机器人", "amount": 2499, "status": "已发货",
          "tracking": "顺丰 SF1234567890", "placed_at": "2026-12-09"}

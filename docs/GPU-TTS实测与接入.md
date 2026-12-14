@@ -45,7 +45,7 @@ torch 版原始输出每句带约 **0.39~0.41s 前静音 + 0.69~0.81s 后静音*
 - 不裁剪：**约 0.45~0.52s**，短句几乎和 sherpa 打平；
 - 裁剪（-45dB 阈值、20ms 余量，耗时约 0.4ms）：**约 80~130ms**。
 
-`rawpipe/tts.py` 的 `trim_silence()` 做这件事；`KokoroTorchTTS` 在 PCM 转换前调用它。
+`rawpipe/services/tts.py` 的 `trim_silence()` 做这件事；`KokoroTorchTTS` 在 PCM 转换前调用它。
 裁剪后音频长度也和 sherpa 接近：3 字 0.63s vs 0.88s，35 字 5.75s vs 6.38s。
 
 ### 和 LLM 共驻
@@ -68,7 +68,7 @@ v1.0 的 legacy G2P 会把 `Python` / `OK` / `AI` 原样留在音素串里，不
 
 ## 接入
 
-- `rawpipe/tts.py` 新增 `KokoroTorchTTS`，接口和 `SherpaTTS` 一致：
+- `rawpipe/services/tts.py` 新增 `KokoroTorchTTS`，接口和 `SherpaTTS` 一致：
   `sample_rate`、`synthesize()`、`synth_sync()`、`set_speaker()`，以及打断统计用的
   `synthesizing` / `generate_ends`。
 - 模型目录 `tts-kokoro-82m-torch/`：`kokoro-v1_0.pth`、`config.json`、`voices/<音色>.pt`。

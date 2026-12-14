@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from .audio import SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter
+from .format import SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter
 from .sources import sleep_until
 
 

@@ -1,7 +1,7 @@
 # VoxTurn 中文默认配置。
 # 用法：python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint
 #       python -m rawpipe serve --config configs/voxturn.zh.yaml
-# 命令行显式给出的参数优先于这里的值；字段定义和校验规则见 rawpipe/config.py。
+# 命令行显式给出的参数优先于这里的值；字段定义和校验规则见 rawpipe/core/config.py。
 
 models:
   # 模型根目录，等价于 --models-dir。

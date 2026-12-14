@@ -1,10 +1,10 @@
 """接口一致性：假实现满足协议，会话依赖的属性都齐全。"""
 
-from rawpipe.eot import EOTModel
-from rawpipe.llm import LLM, Conversation, FakeLLM
-from rawpipe.stt import STT, FakeSTT, OfflineSTT
-from rawpipe.tts import TTS, FakeTTS
-from rawpipe.vad import VAD, EnergyVAD, FakeVAD
+from rawpipe.endpointing.eot import EOTModel
+from rawpipe.endpointing.vad import VAD, EnergyVAD, FakeVAD
+from rawpipe.services.llm import LLM, Conversation, FakeLLM
+from rawpipe.services.stt import STT, FakeSTT, OfflineSTT
+from rawpipe.services.tts import TTS, FakeTTS
 
 
 class FakeTwoPass:

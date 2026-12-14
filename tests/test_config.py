@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from rawpipe.cli import build_parser
-from rawpipe.commands import serve_address, services_config, session_config
-from rawpipe.config import BargeGuard, EOTPolicy, ServicesConfig, SessionConfig, find_config_path, load_config
+from rawpipe.cli.commands import serve_address, services_config, session_config
+from rawpipe.cli.main import build_parser
+from rawpipe.core.config import BargeGuard, EOTPolicy, ServicesConfig, SessionConfig, find_config_path, load_config
 
 
 def write_config(tmp_path, data: dict):

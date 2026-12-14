@@ -28,9 +28,9 @@ from typing import AsyncIterator, Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames, trim_silence
-from .model_dirs import TTS_TORCH, TTS_TORCH_ZH
-from .tracing import now
+from ..audio.format import PLAY_FRAME_SEC, SAMPLE_RATE, float_to_pcm, iter_frames, trim_silence
+from ..core.model_dirs import TTS_TORCH, TTS_TORCH_ZH
+from ..core.tracing import now
 
 # kokoro-multi-lang-v1_0 的中文音色（编号见 sherpa-onnx 文档）
 KOKORO_ZH_SPEAKERS = {

@@ -1,4 +1,4 @@
-from rawpipe.tracing import format_session_table, segment_ms
+from rawpipe.core.tracing import format_session_table, segment_ms
 
 TURN = {
     "turn": 1,
@@ -37,7 +37,7 @@ def test_session_table_marks_interrupted_turns():
 def test_events_are_named_by_their_enum_and_serialize_as_strings():
     import json
 
-    from rawpipe.tracing import TraceEvent, TurnTrace
+    from rawpipe.core.tracing import TraceEvent, TurnTrace
 
     trace = TurnTrace(1)
     trace.mark(TraceEvent.TURN_START)
@@ -53,14 +53,14 @@ def test_events_are_named_by_their_enum_and_serialize_as_strings():
 def test_state_log_kinds_serialize_as_strings():
     import json
 
-    from rawpipe.session import EventKind
+    from rawpipe.dialog.session import EventKind
 
     row = [0.0, "听", EventKind.SPEECH_START, "用户在说"]
     assert json.loads(json.dumps(row))[2] == "speech_start"
 
 
 def test_render_table_aligns_by_display_width():
-    from rawpipe.tracing import render_table
+    from rawpipe.core.tracing import render_table
 
     def disp(s: str) -> int:
         return sum(2 if ord(c) > 0x2E7F else 1 for c in s)

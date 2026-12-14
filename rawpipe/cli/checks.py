@@ -10,12 +10,12 @@ from pathlib import Path
 
 import numpy as np
 
-from . import model_dirs
-from .audio import FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, iter_frames, read_wav_16k_mono, resample
-from .endpoint import segments_from_flags
-from .metrics import cer
-from .questions import QUESTIONS
-from .tracing import now
+from ..audio.format import FRAME_SEC, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, iter_frames, read_wav_16k_mono, resample
+from ..core import model_dirs
+from ..core.tracing import now
+from ..endpointing.detector import segments_from_flags
+from ..evals.metrics import cer
+from ..evals.questions import QUESTIONS
 
 
 async def check_asr(stt, questions_dir: Path, realtime: bool, stt2=None) -> None:
@@ -134,7 +134,7 @@ def make_questions(tts, out: Path) -> None:
 
 def check_vad(root: Path, wavs: list[Path]) -> None:
     """W2：单独验证 VAD。两个实现各跑一遍，对比检出的语音段；再看静音、噪声、单帧耗时。"""
-    from .vad import EnergyVAD, SileroVAD, vad_cost
+    from ..endpointing.vad import EnergyVAD, SileroVAD, vad_cost
 
     t0 = now()
     silero = SileroVAD(root / model_dirs.VAD / "model.onnx")

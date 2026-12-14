@@ -25,8 +25,8 @@ import time
 from pathlib import Path
 from typing import IO, AsyncIterator, Sequence
 
+from ..core.tracing import now
 from .llm import LLMItem, Message, ToolCallStream, ToolSpec, system_text, tool_definitions
-from .tracing import now
 
 READY_TIMEOUT = 180.0      # vLLM 加载模型 + 捕获 CUDA Graph，本机约 25 秒
 

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence, runtime_checkable
 
-from .tracing import now
+from ..core.tracing import now
 
 # 语音场景对回答的要求：短、口语化、没有书面符号。回答越短，首句越快出来。
 DEFAULT_SYSTEM_PROMPT = (

@@ -295,6 +295,19 @@ python -m rawpipe --lang en serve                                        # 浏�
 转人工时先调用工具，知识问答在生成前从 `data/kb/entries.json` 检索一条最相关的资料放进提示词。
 调用工具期间先播一句「好的，请稍等。」。默认的 `chat` 场景行为不变。
 
+```
+判说完
+  │
+  ├─ 检索：从知识库取最相关的一条（分数低于门槛按「没有资料」处理）
+  ▼
+组装消息：系统提示词 + 对话历史 + 参考资料 + 用户这句话（+ 三个工具的定义）
+  │
+  ▼
+大模型生成 ──► 文字 ──► 切句 ──► 合成 ──► 下行队列 ──► 播放
+  ▲
+  └── 工具调用 ──► 执行工具 ──► 结果加回消息（最多 3 轮）
+```
+
 ```bash
 python scripts/download_models.py --only kb-embedding       # 知识库检索模型，95MB
 python -m rawpipe --profile support session <wav> --asr-2pass sensevoice

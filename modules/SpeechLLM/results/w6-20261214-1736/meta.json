@@ -1,0 +1,32 @@
+{
+  "collected_at": "2026-12-14T09:35:48Z",
+  "endpoint": "https://hf-mirror.com",
+  "git_commit": "775b01b",
+  "environment": {
+    "python": "3.10.8",
+    "platform": "Linux-5.4.0-182-generic-x86_64-with-glibc2.35"
+  },
+  "constraints": {
+    "vram_gb": 11.0,
+    "disk_free_gb": 29.0,
+    "tier_a_gb": 8.0,
+    "tier_b_gb": 11.0
+  },
+  "weights": {
+    "architecture": 0.3,
+    "latency": 0.25,
+    "resource": 0.2,
+    "license": 0.1,
+    "community": 0.15
+  },
+  "sensitivity": {
+    "delta": 0.05,
+    "baseline_top": "minicpm-o-4.5",
+    "scenario_count": 20,
+    "flips": []
+  },
+  "candidate_count": 9,
+  "core_count": 8,
+  "reference_count": 1,
+  "report_generated_at": "2026-12-14T09:36:33Z"
+}

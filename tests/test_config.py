@@ -26,6 +26,9 @@ def test_empty_config_uses_defaults(tmp_path):
     assert cfg.eot.threshold is None
     assert cfg.eot.fast is None
     assert cfg.endpoint.min_silence is None            # 没写的项不带默认值
+    assert cfg.endpoint.max_utterance is None
+    assert cfg.endpoint.preroll is None
+    assert cfg.guard.tail is None
     assert cfg.general.lang is None
     assert cfg.asr.two_pass is None
     assert cfg.asr.threads is None
@@ -115,6 +118,24 @@ def test_cli_overrides_yaml(tmp_path):
     assert config.eot_policy.threshold == 0.75 and config.splitter.first_max == 20
 
 
+def test_yaml_overrides_max_utterance_preroll_and_guard_tail(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "endpoint": {"max_utterance": 20.0, "preroll": 0.5},
+        "guard": {"tail": 0.1},
+    }))
+    config = session_of(serve(cfg), cfg)
+    assert (config.max_utterance_sec, config.preroll_sec, config.guard.tail_sec) == (20.0, 0.5, 0.1)
+
+
+def test_cli_overrides_yaml_for_max_utterance_preroll_and_guard_tail(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "endpoint": {"max_utterance": 20.0, "preroll": 0.5},
+        "guard": {"tail": 0.1},
+    }))
+    config = session_of(serve(cfg, "--max-utterance", "15", "--preroll", "0.2", "--guard-tail", "0"), cfg)
+    assert (config.max_utterance_sec, config.preroll_sec, config.guard.tail_sec) == (15.0, 0.2, 0.0)
+
+
 def test_cli_switches_off_a_guard_layer(tmp_path):
     cfg = load_config(write_config(tmp_path, {"guard": {"threshold": 0.6, "db": -40}}))
     config = session_of(serve(cfg, "--no-threshold"), cfg)
@@ -131,6 +152,9 @@ def test_first_sentence_length_defaults_by_language(lang, default):
 @pytest.mark.parametrize("data", [
     {"endpoint": {"min_speech": 0}},
     {"endpoint": {"min_silence": 1.5, "entity_silence": 0}},
+    {"endpoint": {"max_utterance": 0}},
+    {"endpoint": {"preroll": -1}},
+    {"guard": {"tail": -0.1}},
     {"eot": {"recheck_sec": 0}},
     {"eot": {"threshold": 1.5}},
 ])

@@ -49,11 +49,14 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `endpoint.vad_threshold` | `--threshold` | `0.5` |
 | `endpoint.min_speech` | `--min-speech` | `0.12` |
 | `endpoint.min_silence` | `--min-silence` | `2.0` |
+| `endpoint.max_utterance` | `--max-utterance` | `30.0` |
+| `endpoint.preroll` | `--preroll` | `1.0` |
 | `endpoint.entity_silence` | `--entity-silence` | `3.0` |
 | `endpoint.entity_hold` | `--entity-hold` / `--no-entity-hold` | `true` |
 | `guard.min_speech` | `--guard-min-speech` | `0.2` |
 | `guard.threshold` | `--guard-threshold` / `--no-threshold` | `0.5`（`null` 关掉这一层） |
 | `guard.db` | `--guard-db` / `--no-energy` | `-35.0`（`null` 关掉这一层） |
+| `guard.tail` | `--guard-tail` | `0.3` |
 | `eot.model` | `--eot-model` | `none` |
 | `eot.pause_sec` | `--eot-pause` | `0.2` |
 | `eot.recheck_sec` | `--eot-recheck` | `0.25` |
@@ -81,4 +84,4 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `fixed-silence.yaml` | 不开端点模型，固定静音 2.0 秒的对照组 |
 | `support.zh.yaml` | W4 售后助手：`general.profile: support`，二次识别建议开启 |
 | `support.vllm.yaml` | 同上，再加 `llm.backend: vllm`（需要 vLLM 环境，见 docs/vLLM可行性验证.md） |
-| `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存） |
+| `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存）；写出全部可配置项，可当完整模板 |

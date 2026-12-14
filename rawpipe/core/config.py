@@ -220,6 +220,7 @@ class GuardConfig(_Section):
         default=None, description="播放期间的 VAD 阈值，等价于 --guard-threshold；null 等价于 --no-threshold")
     db: float | None = Field(
         default=None, description="播放期间的能量门槛（dBFS），等价于 --guard-db；null 等价于 --no-energy")
+    tail: float | None = Field(default=None, description="播放结束后关口继续生效多久，等价于 --guard-tail")
 
 
 class SplitterConfig(_Section):
@@ -234,6 +235,8 @@ class EndpointConfig(_Section):
     vad_threshold: float | None = Field(default=None, description="Silero 判「有声」的概率门槛，等价于 --threshold")
     min_speech: float | None = Field(default=None, description="连续有声多久才算开口，等价于 --min-speech")
     min_silence: float | None = Field(default=None, description="开口后连续无声多久才算说完，等价于 --min-silence")
+    max_utterance: float | None = Field(default=None, description="一句话最长多久，到了强制判说完，等价于 --max-utterance")
+    preroll: float | None = Field(default=None, description="开口之前缓存多长的音频，等价于 --preroll")
     entity_silence: float | None = Field(
         default=None, description="句尾像数字、邮箱、地址时，静音放宽到这个上限，等价于 --entity-silence")
     entity_hold: bool | None = Field(default=None, description="是否启用句尾实体保护，等价于 --entity-hold")
@@ -296,9 +299,11 @@ class RawpipeConfig(_Section):
     def session_overrides(self) -> dict:
         """YAML 里写出来的会话参数，按 SessionConfig 的结构返回。没写的项不在返回值里。"""
         overrides = _renamed(self.endpoint, {"min_speech": "min_speech_sec", "min_silence": "min_silence_sec",
+                                             "max_utterance": "max_utterance_sec", "preroll": "preroll_sec",
                                              "entity_silence": "entity_silence_sec", "entity_hold": "entity_hold"})
         for key, section, names in (
-            ("guard", self.guard, {"min_speech": "min_speech_sec", "threshold": "vad_threshold", "db": "min_dbfs"}),
+            ("guard", self.guard, {"min_speech": "min_speech_sec", "threshold": "vad_threshold", "db": "min_dbfs",
+                                   "tail": "tail_sec"}),
             ("eot_policy", self.eot, {"pause_sec": "pause_sec", "recheck_sec": "recheck_sec", "threshold": "threshold"}),
             ("splitter", self.splitter, {"first_max": "first_max", "soft_min": "soft_min"}),
         ):

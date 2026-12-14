@@ -106,6 +106,10 @@ def add_session_args(p) -> None:
                    help="连续有声多久才算开口（默认 0.12s）")
     p.add_argument("--min-silence", dest="min_silence_sec", type=float,
                    help="开口后连续无声多久才算说完（默认 2.0s）")
+    p.add_argument("--max-utterance", dest="max_utterance_sec", type=float,
+                   help="一句话最长多久，到了强制判说完（默认 30s）")
+    p.add_argument("--preroll", dest="preroll_sec", type=float,
+                   help="开口之前缓存多长的音频，用来找回这句话的开头（默认 1.0s）")
     p.add_argument("--entity-silence", dest="entity_silence_sec", type=float,
                    help="句尾像数字/邮箱/地址时，静音放宽到这个上限（默认 3.0s）")
     p.add_argument("--entity-hold", action=argparse.BooleanOptionalAction,
@@ -129,6 +133,7 @@ def add_session_args(p) -> None:
     p.add_argument("--guard-min-speech", type=float, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
     p.add_argument("--guard-threshold", type=float, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
     p.add_argument("--guard-db", type=float, help="防自打断·能量门槛：播放中低于这个 dBFS 不算语音（默认 -35）")
+    p.add_argument("--guard-tail", type=float, help="防自打断·尾音：播放结束后关口继续生效多久（默认 0.3s）")
     p.add_argument("--no-energy", action="store_true", help="关掉能量门槛这一层")
     p.add_argument("--no-threshold", action="store_true", help="关掉阈值这一层")
 

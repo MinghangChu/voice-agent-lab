@@ -333,9 +333,12 @@ def session_config(args: argparse.Namespace, cfg: RawpipeConfig | None, lang: st
         guard["min_dbfs"] = None
     elif args.guard_db is not None:
         guard["min_dbfs"] = args.guard_db
+    if args.guard_tail is not None:
+        guard["tail_sec"] = args.guard_tail
     cli = {
         "lang": lang,
         "min_speech_sec": args.min_speech_sec, "min_silence_sec": args.min_silence_sec,
+        "max_utterance_sec": args.max_utterance_sec, "preroll_sec": args.preroll_sec,
         "entity_hold": args.entity_hold, "entity_silence_sec": args.entity_silence_sec,
         "guard": guard,
         "eot_policy": _given({"pause_sec": args.eot_pause, "recheck_sec": args.eot_recheck,

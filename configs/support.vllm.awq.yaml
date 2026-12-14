@@ -2,20 +2,85 @@
 # 用法：python -m rawpipe serve --config configs/support.vllm.awq.yaml
 # 前提：vLLM 独立环境（docs/vLLM可行性验证.md），AWQ 权重下载到 llm-qwen3-4b-instruct-2507-awq。
 # 显存：vLLM 0.6 × 11GB ≈ 6.6GB，合成约 0.6GB，端点模型约 1.46GB，合计约 8.7GB。
+# 这里写出全部可配置项，字段的含义和取值范围见 configs/README.md 与 rawpipe/core/config.py。
+
+models:
+  # 模型根目录，等价于 --models-dir；显式写出，避免受环境变量影响。
+  root: /root/autodl-tmp/voice-agent-models
 
 general:
+  # 售后助手只支持中文。
+  lang: zh
+  # true 表示不加载模型、用假服务联调通道。
+  fake: false
   profile: support
 
-asr:
-  two_pass: sensevoice
+server:
+  # 服务只监听本机，本地电脑通过 SSH 隧道访问。
+  host: 127.0.0.1
+  port: 8000
+  # 每次会话的记录保存在 <out>/live/<月日-时分秒>/ 下。
+  out: runs
+
+tts:
+  # null：按语言和模型版本取默认（有 v1.1-zh 时中文用 zf_001，只有 v1.0 时用 zf_xiaoxiao）；
+  # 可选音色用 python -m rawpipe check tts 试听。
+  speaker: null
+  # auto：GPU 版模型可用就用 torch，否则退回 sherpa（CPU）。
+  backend: auto
+  device: cuda
+
+guard:
+  # 助手说话期间的三道防自打断关口，见 rawpipe/core/config.py 的 BargeGuard。
+  min_speech: 0.2
+  threshold: 0.5
+  db: -35.0
+  # 播放结束后，关口继续生效多久。
+  tail: 0.3
+
+splitter:
+  # 首句最多 24 字（中文默认）；soft_min 为 2 表示遇到逗号就切。
+  first_max: 24
+  soft_min: 2
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  # 开了语义端点模型时，这是兜底的静音上限。
+  min_silence: 2.0
+  # 一句话最长多久，到了强制判说完。
+  max_utterance: 30.0
+  # 开口之前缓存多长的音频，用来找回这句话的开头。
+  preroll: 1.0
+  # 句尾像数字、订单号时，静音放宽到这个上限。
+  entity_silence: 3.0
+  entity_hold: true
 
 eot:
   model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.25
+  threshold: 0.8
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf
+
+asr:
+  # 二次识别把「二零二六…」这类读法规整成数字，订单号才能和用户说的一致。
+  two_pass: sensevoice
+  threads: 4
+  # null：按语言取默认（中文开、英语关）。
+  itn: null
 
 llm:
   backend: vllm
   model_dir: llm-qwen3-4b-instruct-2507-awq
+  # vLLM worker 的 Python；也可以用环境变量 RAWPIPE_VLLM_PYTHON。
   python: /root/autodl-tmp/venv-vllm/bin/python
+  worker: scripts/vllm_worker.py
+  # 4B AWQ 与语义端点模型同开时的标定值：上下文 4096，显存预分配 0.6。
   max_model_len: 4096
-  max_num_batched_tokens: 4096
   gpu_memory_utilization: 0.6
+  max_num_batched_tokens: 4096

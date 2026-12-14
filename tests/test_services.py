@@ -13,6 +13,7 @@ from rawpipe.config import ServicesConfig
 from rawpipe.llm import FakeLLM
 from rawpipe.services import (
     ServiceSetupError,
+    build_llm,
     build_services,
     build_stt,
     build_tts,
@@ -44,6 +45,24 @@ def test_fake_services_load_no_model(tmp_path):
     assert isinstance(services.stt, FakeSTT) and isinstance(services.llm, FakeLLM) and isinstance(services.tts, FakeTTS)
     assert isinstance(services.vad, EnergyVAD)
     assert services.two_pass is None and services.eot is None
+
+
+def test_a_quantized_model_directory_is_only_for_the_vllm_backend(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAWPIPE_VLLM_PYTHON", raising=False)
+    (tmp_path / "llm-awq").mkdir()
+    with pytest.raises(ServiceSetupError, match="只用于 vllm"):
+        build_llm(ServicesConfig(models_root=tmp_path, llm_model_dir="llm-awq"))
+    fake = build_llm(ServicesConfig(models_root=tmp_path, fake=True, llm_backend="vllm", llm_model_dir="llm-awq"))
+    assert isinstance(fake, FakeLLM)
+
+
+def test_the_vllm_backend_needs_a_python_and_keeps_the_fake_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAWPIPE_VLLM_PYTHON", raising=False)
+    (tmp_path / model_dirs.LLM).mkdir()
+    with pytest.raises(ServiceSetupError, match="RAWPIPE_VLLM_PYTHON"):
+        build_llm(ServicesConfig(models_root=tmp_path, llm_backend="vllm"))
+    fake = build_llm(ServicesConfig(models_root=tmp_path, fake=True, llm_backend="vllm"))
+    assert isinstance(fake, FakeLLM)
 
 
 def test_vad_kinds(tmp_path, monkeypatch):

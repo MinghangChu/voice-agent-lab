@@ -118,6 +118,26 @@ class TTS(Protocol):
     def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]: ...
 
 
+FILLER_TEXT = "好的，请稍等。"
+
+
+class Filler:
+    """调用工具期间播的一句话。进程里只合成一次（第一次用到时），之后的回复直接复用音频帧。"""
+
+    def __init__(self, tts: TTS, text: str = FILLER_TEXT):
+        self.text = text
+        self._tts = tts
+        self._frames: list[bytes] | None = None
+        self._lock = asyncio.Lock()
+
+    async def frames(self) -> list[bytes]:
+        if self._frames is None:
+            async with self._lock:
+                if self._frames is None:
+                    self._frames = [frame async for frame in self._tts.synthesize(self.text)]
+        return self._frames
+
+
 class FakeTTS:
     """不加载模型的假实现：等一会儿（模拟合成耗时），然后吐出一段 440Hz 的哔声。"""
 

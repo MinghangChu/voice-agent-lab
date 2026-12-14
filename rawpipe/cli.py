@@ -10,7 +10,9 @@ from .commands import (
     cmd_eval_bargein,
     cmd_eval_echo,
     cmd_eval_endpoint,
+    cmd_eval_rag,
     cmd_eval_sweep,
+    cmd_eval_tools,
     cmd_make_bargein_set,
     cmd_make_endpoint_set,
     cmd_make_questions,
@@ -38,6 +40,15 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
                     help="TTS 后端（默认 auto）：auto 有 torch 模型就用 GPU，否则 sherpa（CPU）；sherpa（CPU）/ torch（GPU）")
     ap.add_argument("--tts-device", choices=["cuda", "cpu", "auto"],
                     help="torch 后端的设备（默认 cuda；不可用时自动回退 CPU）")
+    ap.add_argument("--llm-backend", choices=["local", "vllm"],
+                    help="生成后端（默认 local）：local 在进程内跑 transformers；vllm 通过管道调用独立环境里的 "
+                         "vLLM worker（需要环境变量 RAWPIPE_VLLM_PYTHON 指向 vLLM 环境的 Python）")
+    ap.add_argument("--llm-model-dir", dest="llm_model_dir",
+                    help="生成模型目录，相对模型根目录或绝对路径（默认 llm-qwen3-4b-instruct-2507）；"
+                         "量化模型（如 AWQ）只能配合 --llm-backend vllm")
+    ap.add_argument("--profile", choices=["chat", "support"],
+                    help="场景（默认 chat）：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工"
+                         "三个工具和知识库（只有中文，需要先下 kb-embedding 模型）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("check", help="单独验证一个模块")
@@ -54,6 +65,7 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
 
     add_w2_parsers(sub)
     add_eval_asr_parser(sub)
+    add_w4_parsers(sub)
     return ap
 
 
@@ -197,3 +209,15 @@ def add_w2_parsers(sub) -> None:
                    help="用平时的提示词（回答不超过两句话）。默认用长回答，回声暴露得更久")
     add_session_args(p)
     p.set_defaults(fn=cmd_eval_echo)
+
+
+def add_w4_parsers(sub) -> None:
+    p = sub.add_parser("eval-rag", help="知识问答评测：检索召回、答案是否符合要点、范围外的问题有没有编造")
+    p.add_argument("--set", dest="set", default="data/kb", help="评测集目录，里面要有 questions.json")
+    p.add_argument("--out", default="runs/w4", help="输出目录")
+    p.set_defaults(profile_eval="support", fn=cmd_eval_rag)
+
+    p = sub.add_parser("eval-tools", help="工具调用评测：查订单、建工单、转人工（文本直接输入，不经过语音）")
+    p.add_argument("--set", dest="set", default="data/tools", help="评测集目录，里面要有 tools_set.json")
+    p.add_argument("--out", default="runs/w4", help="输出目录")
+    p.set_defaults(profile_eval="support", fn=cmd_eval_tools)

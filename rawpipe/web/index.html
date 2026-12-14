@@ -56,6 +56,7 @@ const UPLINK_RATE = 16000;        // 麦克风的采样率。每帧 512 点 = 32
 const FRAME_SEC = 0.032;
 const PRE_ROLL = 0.08;            // 每段回复先攒这么多再开播（s）。网络抖动大、声音断续就调大
 const STATES = { "听": "在听，请说", "用户在说": "识别中…", "思考中": "思考中…", "助手在说": "助手在说（可以打断）" };
+const TOOL_NAMES = { get_order: "查询订单", create_ticket: "创建工单", transfer_to_agent: "转人工" };
 
 // 麦克风处理：攒够一帧（32ms）就交给主线程。跑在音频线程里，不做重活
 const WORKLET = `
@@ -153,6 +154,12 @@ function onMessage(ev) {
       break;
     case "reply":
       logLine("bot", msg.text + (msg.interrupted ? "　（被打断）" : ""));
+      break;
+    case "tools":
+      logLine("sys", "调用了：" + msg.items.map((t) => {
+        const args = Object.values(t.arguments || {}).join("，");
+        return (TOOL_NAMES[t.name] || t.name) + (args ? "（" + args + "）" : "") + (t.rejected ? "　未执行" : "");
+      }).join("；"));
       break;
     case "stop":
       stopPlayback();

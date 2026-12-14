@@ -8,6 +8,7 @@
     python scripts/download_models.py            # 默认全下（asr / tts / llm / vad / tts-torch / tts-torch-v11-zh）
     python scripts/download_models.py --only tts-torch
     python scripts/download_models.py --only tts-torch-v11-zh
+    python scripts/download_models.py --only kb-embedding      # W4：知识库检索模型，95MB
 环境变量 RAWPIPE_MODELS_DIR 可改存放目录（默认 /root/autodl-tmp/voice-agent-models）。
 
 已下载且大小一致的文件会跳过，中断后重跑即可续传。
@@ -42,6 +43,7 @@ TORCH_TTS_VOICES = ("zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
                     "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang")
 TORCH_TTS_EN_VOICES = ("af_heart", "am_adam", "bf_emma")     # 美式女声 / 美式男声 / 英式女声
 TORCH_TTS_V11_REPO = "hexgrad/Kokoro-82M-v1.1-zh"   # 中文专项：100 个中文音色 + 3 个英语女声
+BGE_REPO = "BAAI/bge-small-zh-v1.5"                 # W4：知识库检索用的中文向量模型（CPU）
 
 # 名称 -> (存放子目录, [(远端路径, 下载地址)])
 GROUPS = {
@@ -57,6 +59,8 @@ GROUPS = {
     "tts-torch": ("tts-kokoro-82m-torch", lambda p: f"{HF}/{TORCH_TTS_REPO}/resolve/main/{quote(p)}"),
     # 中文默认音色（v1.1-zh）：权重 327MB + 100 个中文音色，共约 394MB
     "tts-torch-v11-zh": ("tts-kokoro-v1_1-zh", lambda p: f"{HF}/{TORCH_TTS_V11_REPO}/resolve/main/{quote(p)}"),
+    # W4：知识库检索模型，95MB。只要 safetensors 权重和分词器，不要仓库里的旧版 pytorch_model.bin
+    "kb-embedding": ("bge-small-zh-v1.5", lambda p: f"{HF}/{BGE_REPO}/resolve/main/{quote(p)}"),
 }
 
 
@@ -149,6 +153,11 @@ def list_files(name: str) -> list[tuple[str, int]]:
     elif name == "tts-en-voices":
         # 和 tts-torch 放在同一个目录，只多下几个英语音色
         listing = [(p, s) for p, s in hf_files(TORCH_TTS_REPO) if p in {f"voices/{v}.pt" for v in TORCH_TTS_EN_VOICES}]
+    elif name == "kb-embedding":
+        wanted = {"config.json", "config_sentence_transformers.json", "modules.json", "sentence_bert_config.json",
+                  "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "vocab.txt",
+                  "1_Pooling/config.json", "model.safetensors"}
+        listing = [(p, s) for p, s in hf_files(BGE_REPO) if p in wanted]
     elif name in ("asr-2pass-sensevoice", "asr-2pass-paraformer"):
         # 只要 int8 的离线模型、词表和许可证，不要 fp32 的 model.onnx（860MB 以上）
         repo = ASR2_SENSEVOICE_REPO if name == "asr-2pass-sensevoice" else ASR2_PARAFORMER_REPO

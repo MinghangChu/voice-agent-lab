@@ -130,6 +130,10 @@ def page_events(outbox: asyncio.Queue):
         if kind in (EventKind.PLAY_DONE, EventKind.BARGE_IN) and trace.text.get("reply_raw"):
             send({"type": "reply", "text": trace.text["reply_raw"],
                   "interrupted": kind == EventKind.BARGE_IN})
+        if kind in (EventKind.PLAY_DONE, EventKind.BARGE_IN) and trace.text.get("tools"):
+            send({"type": "tools", "items": [{"name": t["name"], "arguments": t["arguments"],
+                                              "rejected": t.get("rejected", False)}
+                                             for t in trace.text["tools"]]})
         if kind == EventKind.BARGE_IN:
             # 这里返回之后，状态机才会取消播放 worker 并清队列，所以之后不会再有这次的音频进来。
             # 先发的音频网页照常收到，收到 stop 之后一起清掉

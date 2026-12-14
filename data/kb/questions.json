@@ -1,0 +1,31 @@
+{
+  "in_scope": [
+    {"id": "q01", "question": "买回来用了三天不想要了，能退吗", "source": "return-window", "points": [["7天", "七天"], ["无理由"]]},
+    {"id": "q02", "question": "收到货十天发现充不进电，能换新的吗", "source": "quality-exchange", "points": [["15天", "十五天"], ["换"]]},
+    {"id": "q03", "question": "退货之后多久能收到退款", "source": "refund-time", "points": [["3"], ["工作日"]]},
+    {"id": "q04", "question": "无理由退货的运费谁出", "source": "return-shipping", "points": [["买家"]]},
+    {"id": "q05", "question": "整机和电机分别保修多久", "source": "warranty", "points": [["1年", "一年"], ["2年", "两年"]]},
+    {"id": "q06", "question": "发票丢了还能保修吗", "source": "warranty-proof", "points": [["订单号"]]},
+    {"id": "q07", "question": "边刷多久需要换一次", "source": "brush-replace", "points": [["3到6个月", "三到六个月", "3-6个月"]]},
+    {"id": "q08", "question": "滚刷缠了很多头发怎么办", "source": "roller-clean", "points": [["每周", "清理"]]},
+    {"id": "q09", "question": "尘袋多长时间换一个新的", "source": "dustbag", "points": [["60天", "六十天"]]},
+    {"id": "q10", "question": "滤网怎么清洗", "source": "filter-clean", "points": [["清水"], ["晾干"]]},
+    {"id": "q11", "question": "拖布能不能放洗碗机洗", "source": "mop-clean", "points": [["不能", "不可以", "不要"]]},
+    {"id": "q12", "question": "充满电要几个小时", "source": "charge-time", "points": [["4小时", "四小时", "4个小时", "四个小时"]]},
+    {"id": "q13", "question": "X1 一次能扫多少分钟", "source": "battery-life", "points": [["150"]]},
+    {"id": "q14", "question": "老是回不了充电座怎么办", "source": "recharge-fail", "points": [["障碍物"], ["触点"]]},
+    {"id": "q15", "question": "怎么把机器连到家里的无线网", "source": "app-pair", "points": [["App", "APP"], ["密码"]]},
+    {"id": "q16", "question": "5G 的路由器能连吗", "source": "wifi-band", "points": [["2.4"], ["不支持", "只支持"]]},
+    {"id": "q17", "question": "能不能设置一块机器不进去的区域", "source": "no-go-zone", "points": [["禁区"]]},
+    {"id": "q18", "question": "屏幕提示 E4 是什么意思", "source": "error-e4", "points": [["尘盒"]]},
+    {"id": "q19", "question": "能跨过门槛吗", "source": "climb", "points": [["2厘米", "两厘米", "2公分"]]},
+    {"id": "q20", "question": "家里有长毛地毯能用吗", "source": "floors", "points": [["不能用", "不能", "不支持", "不适合"], ["短毛"]]}
+  ],
+  "out_of_scope": [
+    {"id": "o01", "question": "你们能帮我订一张明天去上海的机票吗"},
+    {"id": "o02", "question": "小净扫地机能分期付款吗"},
+    {"id": "o03", "question": "你们明年双十一有什么优惠活动"},
+    {"id": "o04", "question": "扫地机可以带上飞机吗"},
+    {"id": "o05", "question": "你们公司总部在哪个城市"}
+  ]
+}

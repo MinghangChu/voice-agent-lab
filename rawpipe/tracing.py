@@ -31,12 +31,16 @@ class TraceEvent(str, enum.Enum):
     LLM_FIRST_TOKEN = "llm_first_token"
     LLM_LAST_TOKEN = "llm_last_token"
     LLM_STOP = "llm_stop"
+    RETRIEVE = "retrieve"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
     SENTENCE_FIRST = "sentence_first"
     SENTENCE_LAST = "sentence_last"
     TTS_FIRST_AUDIO = "tts_first_audio"
     TTS_LAST_AUDIO = "tts_last_audio"
     TTS_STOP = "tts_stop"
     PLAY_FIRST = "play_first"
+    ANSWER_FIRST = "answer_first"
     PLAY_LAST = "play_last"
     PLAY_STOP = "play_stop"
     BARGE_IN = "barge_in"
@@ -70,6 +74,8 @@ class TurnText(TypedDict, total=False):
     reply_raw: str
     sentences: list[str]
     state_log: list[list[Any]]
+    retrieved: list[dict[str, Any]]
+    tools: list[dict[str, Any]]
     tts_synth_ms: list[float]
 
 
@@ -162,13 +168,16 @@ SESSION_SEGMENTS = [
     ("首字延迟", TraceEvent.SPEECH_START, TraceEvent.ASR_PARTIAL_FIRST),
     ("端点等待", TraceEvent.SPEECH_STOP, TraceEvent.ENDPOINT),
     ("ASR最终", TraceEvent.ENDPOINT, TraceEvent.ASR_FINAL),
+    ("检索", TraceEvent.ASR_FINAL, TraceEvent.RETRIEVE),
+    ("工具调用", TraceEvent.RETRIEVE, TraceEvent.TOOL_CALL),
+    ("工具执行", TraceEvent.TOOL_CALL, TraceEvent.TOOL_RESULT),
     ("LLM首token", TraceEvent.ASR_FINAL, TraceEvent.LLM_FIRST_TOKEN),
     ("切句等待", TraceEvent.LLM_FIRST_TOKEN, TraceEvent.SENTENCE_FIRST),
     ("TTS首包", TraceEvent.SENTENCE_FIRST, TraceEvent.TTS_FIRST_AUDIO),
-    ("下行排队", TraceEvent.TTS_FIRST_AUDIO, TraceEvent.PLAY_FIRST),
+    ("下行排队", TraceEvent.TTS_FIRST_AUDIO, TraceEvent.ANSWER_FIRST),
 ]
-SESSION_E2E = ("端到端", TraceEvent.ENDPOINT, TraceEvent.PLAY_FIRST)
-SESSION_FROM_SPEECH = ("说完起", TraceEvent.SPEECH_STOP, TraceEvent.PLAY_FIRST)
+SESSION_E2E = ("端到端", TraceEvent.ENDPOINT, TraceEvent.ANSWER_FIRST)
+SESSION_FROM_SPEECH = ("说完起", TraceEvent.SPEECH_STOP, TraceEvent.ANSWER_FIRST)
 SESSION_WHOLE = ("全程", TraceEvent.ENDPOINT, TraceEvent.PLAY_LAST)
 
 

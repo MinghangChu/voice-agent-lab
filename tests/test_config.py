@@ -160,14 +160,19 @@ def test_models_root_from_cli_then_yaml_then_environment(tmp_path, monkeypatch):
 def test_yaml_overrides_service_defaults(tmp_path):
     cfg = load_config(write_config(tmp_path, {
         "models": {"root": "/models"},
-        "general": {"lang": "en", "fake": True},
+        "general": {"lang": "en", "fake": True, "profile": "support"},
+        "llm": {"backend": "vllm", "model_dir": "llm-awq", "python": "/opt/vllm/bin/python", "max_model_len": 1536,
+                "gpu_memory_utilization": 0.7, "max_num_batched_tokens": 1024},
         "endpoint": {"vad": "energy", "vad_threshold": 0.6},
         "tts": {"speaker": "am_adam", "backend": "torch", "device": "cpu"},
         "asr": {"two_pass": "sensevoice", "threads": 2, "itn": False},
         "eot": {"model": "voxturn", "fast": False, "device": "cpu", "model_dir": "vox"},
     }))
     assert services_config(serve(cfg), cfg) == ServicesConfig(
-        models_root=Path("/models"), lang="en", fake=True, vad="energy", vad_threshold=0.6,
+        models_root=Path("/models"), lang="en", fake=True, profile="support",
+        llm_backend="vllm", llm_model_dir="llm-awq", vllm_python="/opt/vllm/bin/python",
+        vllm_max_model_len=1536, vllm_gpu_memory_utilization=0.7, vllm_max_num_batched_tokens=1024,
+        vad="energy", vad_threshold=0.6,
         tts_backend="torch", tts_device="cpu", speaker="am_adam",
         asr_two_pass="sensevoice", asr_threads=2, asr_itn=False,
         eot_model="voxturn", eot_fast=False, eot_device="cpu", eot_model_dir="vox")
@@ -177,15 +182,27 @@ def test_cli_overrides_yaml_for_services(tmp_path):
     cfg = load_config(write_config(tmp_path, {
         "models": {"root": "/models"}, "general": {"lang": "en", "fake": True}, "tts": {"backend": "torch"}}))
     args = build_parser(cfg).parse_args([
-        "--models-dir", "/cli", "--lang", "zh", "--tts-backend", "sherpa", "serve", "--no-fake",
+        "--models-dir", "/cli", "--lang", "zh", "--profile", "chat", "--llm-backend", "vllm",
+        "--llm-model-dir", "llm-awq",
+        "--tts-backend", "sherpa", "serve", "--no-fake",
         "--vad", "fake", "--vad-script", "1-3", "--threshold", "0.7",
         "--asr-2pass", "paraformer", "--asr-2pass-threads", "3", "--asr-2pass-itn",
         "--eot-model", "voxturn", "--no-eot-fast", "--eot-device", "cpu", "--eot-model-dir", "v"])
     config = services_config(args, cfg)
     assert (config.models_root, config.lang, config.fake, config.tts_backend) == (Path("/cli"), "zh", False, "sherpa")
-    assert (config.vad, config.vad_script, config.vad_threshold) == ("fake", "1-3", 0.7)
+    assert (config.vad, config.profile, config.llm_backend, config.llm_model_dir) == ("fake", "chat", "vllm", "llm-awq")
+    assert (config.vad_script, config.vad_threshold) == ("1-3", 0.7)
     assert (config.asr_two_pass, config.asr_threads, config.asr_itn) == ("paraformer", 3, True)
     assert (config.eot_model, config.eot_fast, config.eot_device, config.eot_model_dir) == ("voxturn", False, "cpu", "v")
+
+
+def test_the_w4_evaluations_run_in_the_support_profile_by_default(tmp_path):
+    parser = build_parser(None)
+    assert [services_config(parser.parse_args([cmd]), None).profile for cmd in ("eval-tools", "eval-rag")] == [
+        "support", "support"]
+    assert services_config(parser.parse_args(["--profile", "chat", "eval-rag"]), None).profile == "chat"
+    cfg = load_config(write_config(tmp_path, {"general": {"profile": "chat"}}))
+    assert services_config(build_parser(cfg).parse_args(["eval-rag"]), cfg).profile == "chat"
 
 
 def test_fake_is_only_an_option_where_it_applies(tmp_path):

@@ -15,6 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError
 
 from rawpipe import server
+from rawpipe.agent import Agent
 from rawpipe.audio import FRAME_BYTES
 from rawpipe.config import BargeGuard, SessionConfig
 from rawpipe.llm import FakeLLM
@@ -44,7 +45,7 @@ def fake_services():
 
 def open_server(services, tmp_path, two_pass=None):
     stt, llm, tts, vad = services
-    services = Services(stt, llm, tts, vad, two_pass=two_pass)
+    services = Services(stt, llm, tts, vad, agent=Agent(llm), two_pass=two_pass)
     config = SessionConfig(
         min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
         guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
@@ -234,3 +235,20 @@ def test_one_browser_at_a_time_and_release_on_disconnect(tmp_path):
             assert msg == {"type": "done"}                       # 开麦、立刻关麦
             await ws.wait_closed()
     asyncio.run(main())
+
+
+def test_the_page_is_told_which_tools_were_called():
+    from rawpipe.tracing import TurnTrace
+
+    outbox: asyncio.Queue = asyncio.Queue()
+    on_event = server.page_events(outbox)
+    trace = TurnTrace(0)
+    trace.events["turn_start"] = 0.0
+    trace.text["state_log"] = [[0, "思考中", "play_done", "听"]]
+    trace.text["tools"] = [{"name": "get_order", "arguments": {"order_id": "20261209001"}, "ms": 0.0}]
+    on_event("play_done", trace)
+    messages = []
+    while not outbox.empty():
+        messages.append(json.loads(outbox.get_nowait()[1]))
+    assert {"type": "tools", "items": [{"name": "get_order", "arguments": {"order_id": "20261209001"},
+                                       "rejected": False}]} in messages

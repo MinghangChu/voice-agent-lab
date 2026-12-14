@@ -29,6 +29,14 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `models.root` | `--models-dir` | `$RAWPIPE_MODELS_DIR` 或 `/root/autodl-tmp/voice-agent-models` |
 | `general.lang` | `--lang` | `zh` |
 | `general.fake` | `--fake` / `--no-fake` | `false` |
+| `general.profile` | `--profile` | `chat`（`support` 是带工具和知识库的售后助手） |
+| `llm.backend` | `--llm-backend` | `local`（`vllm` 走独立环境的管道，需要 `llm.python` 或 `RAWPIPE_VLLM_PYTHON`） |
+| `llm.model_dir` | `--llm-model-dir` | `null`（默认 `llm-qwen3-4b-instruct-2507`；量化模型只能配合 vllm） |
+| `llm.python` | —（环境变量 `RAWPIPE_VLLM_PYTHON`） | `null` |
+| `llm.worker` | — | `scripts/vllm_worker.py` |
+| `llm.max_model_len` | — | `2048` |
+| `llm.gpu_memory_utilization` | — | `0.88`（本机 11GB 卡标定） |
+| `llm.max_num_batched_tokens` | — | `2048` |
 | `server.host` | `serve --host` | `127.0.0.1` |
 | `server.port` | `serve --port` | `8000` |
 | `server.out` | `serve --out` | `runs` |
@@ -71,3 +79,6 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `voxturn.zh.conservative.yaml` | 严苛集/长停顿：0.9 / 0.3 / 0.5 / 兜底 2.5 |
 | `voxturn.zh.aggressive.yaml` | 简单集/短停顿：0.6 / 0.2 / 0.2 / 兜底 1.5 |
 | `fixed-silence.yaml` | 不开端点模型，固定静音 2.0 秒的对照组 |
+| `support.zh.yaml` | W4 售后助手：`general.profile: support`，二次识别建议开启 |
+| `support.vllm.yaml` | 同上，再加 `llm.backend: vllm`（需要 vLLM 环境，见 docs/vLLM可行性验证.md） |
+| `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存） |

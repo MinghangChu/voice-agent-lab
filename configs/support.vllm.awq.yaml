@@ -1,0 +1,21 @@
+# 售后助手 + vLLM + 4-bit AWQ 模型 + 语义端点模型（W4 的显存实验配置）。
+# 用法：python -m rawpipe serve --config configs/support.vllm.awq.yaml
+# 前提：vLLM 独立环境（docs/vLLM可行性验证.md），AWQ 权重下载到 llm-qwen3-4b-instruct-2507-awq。
+# 显存：vLLM 0.6 × 11GB ≈ 6.6GB，合成约 0.6GB，端点模型约 1.46GB，合计约 8.7GB。
+
+general:
+  profile: support
+
+asr:
+  two_pass: sensevoice
+
+eot:
+  model: voxturn
+
+llm:
+  backend: vllm
+  model_dir: llm-qwen3-4b-instruct-2507-awq
+  python: /root/autodl-tmp/venv-vllm/bin/python
+  max_model_len: 4096
+  max_num_batched_tokens: 4096
+  gpu_memory_utilization: 0.6

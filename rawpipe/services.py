@@ -7,17 +7,19 @@
 """
 
 import importlib.util
+import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import model_dirs
+from .agent import Agent
 from .config import ServicesConfig
 from .eot import EOTModel
 from .llm import LLM
 from .stt import STT, OfflineSTT
-from .tts import TTS
+from .tts import TTS, Filler
 from .vad import VAD
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
@@ -35,6 +37,8 @@ class Services:
     vad: VAD                       # 语音活动检测
     two_pass: OfflineSTT | None = None     # 可选的离线识别
     eot: EOTModel | None = None            # 可选的语义端点模型
+    agent: Agent = field(kw_only=True)     # 回复的编排：生成、执行工具调用
+    filler: Filler | None = None           # 调用工具期间播的一句话
 
 
 def require_models(root: Path, *dirs: str) -> None:
@@ -71,9 +75,30 @@ def build_llm(config: ServicesConfig):
     if config.fake:
         from .llm import FakeLLM
         return FakeLLM()
-    require_models(config.models_root, model_dirs.LLM)
-    model_dir = config.models_root / model_dirs.LLM
-    prompt = system_prompt(config.lang, config.long_replies)
+    llm_dir = config.llm_model_dir or model_dirs.LLM
+    require_models(config.models_root, llm_dir)
+    model_dir = config.models_root / llm_dir
+    prompt = system_prompt(config.lang, config.long_replies, config.profile)
+    if config.llm_backend != "vllm" and config.llm_model_dir:
+        raise ServiceSetupError("llm.model_dir / --llm-model-dir 只用于 vllm 后端；local 后端加载不了量化模型")
+    if config.llm_backend == "vllm":
+        python = config.vllm_python or os.environ.get("RAWPIPE_VLLM_PYTHON")
+        if not python:
+            raise ServiceSetupError("--llm-backend vllm 需要 vLLM worker 的 Python：设置环境变量 "
+                                    "RAWPIPE_VLLM_PYTHON，或 YAML 的 llm.python")
+        worker = Path(config.vllm_worker)
+        if not worker.is_absolute():
+            worker = Path(__file__).resolve().parents[1] / worker
+        if not Path(python).is_file():
+            raise ServiceSetupError(f"找不到 vLLM 的 Python：{python}")
+        if not worker.is_file():
+            raise ServiceSetupError(f"找不到 vLLM worker 脚本：{worker}")
+        from .vllm_client import VLLMPipeLLM
+        return _load("LLM(vLLM)", lambda: VLLMPipeLLM(
+            model_dir, python=python, worker=worker, system_prompt=prompt,
+            max_model_len=config.vllm_max_model_len,
+            gpu_memory_utilization=config.vllm_gpu_memory_utilization,
+            max_num_batched_tokens=config.vllm_max_num_batched_tokens))
     return _load("LLM", lambda: LocalQwenLLM(model_dir, system_prompt=prompt))
 
 
@@ -171,7 +196,28 @@ def build_eot(config: ServicesConfig):
     return model
 
 
+def build_kb(config: ServicesConfig):
+    from sentence_transformers import SentenceTransformer
+
+    from .kb import ENTRIES_FILE, KnowledgeBase
+
+    require_models(config.models_root, model_dirs.KB_EMBEDDING)
+    model = _load("知识库检索模型", lambda: SentenceTransformer(
+        str(config.models_root / model_dirs.KB_EMBEDDING), device="cpu"))
+    return KnowledgeBase.from_json(ENTRIES_FILE, lambda texts: model.encode(list(texts), batch_size=64))
+
+
+def build_agent(config: ServicesConfig, llm: LLM) -> Agent:
+    if config.profile == "chat":
+        return Agent(llm)
+    from .business import SupportDesk, support_tools
+
+    return Agent(llm, support_tools(SupportDesk.load()), kb=build_kb(config))
+
+
 def build_services(config: ServicesConfig) -> Services:
     """建齐一次会话要用的服务。模型只加载一次，所有会话共用。"""
-    return Services(build_stt(config), build_llm(config), build_tts(config), build_vad(config),
-                    build_two_pass(config), build_eot(config))
+    llm = build_llm(config)
+    tts = build_tts(config)
+    return Services(build_stt(config), llm, tts, build_vad(config), build_two_pass(config), build_eot(config),
+                    agent=build_agent(config, llm), filler=Filler(tts) if config.profile == "support" else None)

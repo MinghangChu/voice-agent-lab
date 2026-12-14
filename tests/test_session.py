@@ -10,14 +10,17 @@ from collections import defaultdict
 
 import numpy as np
 import pytest
+from pydantic import BaseModel
 
+from rawpipe.agent import Agent
 from rawpipe.audio import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
 from rawpipe.config import BargeGuard, EOTPolicy, SessionConfig
-from rawpipe.llm import Conversation, FakeLLM
+from rawpipe.llm import Conversation, FakeLLM, ToolCall, ToolCallStarted
 from rawpipe.services import Services
 from rawpipe.session import run_session
 from rawpipe.stt import FakeSTT
-from rawpipe.tts import FakeTTS
+from rawpipe.tools import Tool
+from rawpipe.tts import FILLER_TEXT, FakeTTS, Filler
 from rawpipe.vad import FakeVAD
 
 TEXT1 = "你好，请介绍一下你自己。"
@@ -68,9 +71,11 @@ class TaggedTTS(FakeTTS):
     def __init__(self):
         super().__init__(synth_delay=0.01, sec_per_char=0.2)
         self.n_sentences = 0
+        self.texts: list[str] = []
 
     async def synthesize(self, text: str, should_stop=None):
         self.n_sentences += 1
+        self.texts.append(text)
         await asyncio.sleep(0.01)
         f = frame(self.n_sentences * 100)
         for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
@@ -130,16 +135,17 @@ class Src:
 
 
 def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None,
-       conversation=None, **config_kw):
+       conversation=None, tools=(), filler=None, **config_kw):
     """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。
 
-    config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口。
+    config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口；tools 是这一轮能调用的工具。
     """
     if not hasattr(source, "frames"):
         source = Src(source)
 
     async def main():
-        services = Services(stt, llm, tts, FakeVAD(segments), two_pass=two_pass, eot=eot)
+        services = Services(stt, llm, tts, FakeVAD(segments), agent=Agent(llm, tools), two_pass=two_pass, eot=eot,
+                            filler=filler)
         config = SessionConfig(**{"min_silence_sec": 0.6, **config_kw})
         if guard is not None:
             config.guard = guard
@@ -363,7 +369,7 @@ class ThreadLLM:
         self.steps: list[int] = []
         self.generating = False
 
-    async def stream(self, prompt, *, history=(), should_stop=None):
+    async def stream(self, messages, *, tools=(), context=None, should_stop=None):
         import time
 
         from rawpipe.tracing import now
@@ -428,7 +434,7 @@ def test_interrupt_stops_the_generation_thread():
     llm = ThreadLLM()
     async def main():
         records = await asyncio.wait_for(
-            run_session(Src(frames()), sink, Services(stt, llm, tts, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)])),
+            run_session(Src(frames()), sink, Services(stt, llm, tts, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]), agent=Agent(llm)),
                         SessionConfig(min_silence_sec=0.6), on_event=hook), 5)
         return [r.events for r in records]
 
@@ -577,7 +583,7 @@ def test_sink_crash_surfaces():
 
 def test_llm_crash_surfaces():
     class BrokenLLM:
-        async def stream(self, prompt, *, history=(), should_stop=None):
+        async def stream(self, messages, *, tools=(), context=None, should_stop=None):
             raise RuntimeError("llm down")
             yield ""
 
@@ -612,9 +618,9 @@ def test_llm_receives_the_previous_turns():
             super().__init__(reply=REPLY, first_token_delay=0.01, token_interval=0.001)
             self.seen = []
 
-        async def stream(self, prompt, *, history=(), should_stop=None):
-            self.seen.append(list(history))
-            async for ch in super().stream(prompt, history=history, should_stop=should_stop):
+        async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+            self.seen.append(list(messages[:-1]))
+            async for ch in super().stream(messages, should_stop=should_stop):
                 yield ch
 
     start2 = (nf(0.96) + nf(2.0)) * SEC
@@ -778,9 +784,148 @@ def test_eval_entry_points_pass_the_endpoint_model_and_language(tmp_path):
     eot = FakeEOT(0.9)
     stt, llm, tts = services([TEXT1], reply="好。")
     question = silence(0.5) + frame(3000) * nf(0.5) + frame(0) * nf(2.5)
-    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), eot=eot)
+    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), agent=Agent(llm), eot=eot)
     config = SessionConfig(lang="en", min_silence_sec=2.0, eot_policy=EOTPolicy(threshold=0.5))
 
     result = asyncio.run(evals.run_echo_control(services_, config, question, tmp_path, echo_db=None))
 
     assert result["turns"] == 1 and eot.calls[0][1] == "en"
+
+
+# ---------------------------------------------------------------- 工具调用
+
+class OrderArgs(BaseModel):
+    order_id: str
+
+
+def order_tool(order) -> Tool:
+    return Tool("get_order", "按订单号查订单", OrderArgs, order)
+
+
+class OrderTool:
+    """把查到的订单号记下来，返回一个固定的订单状态。"""
+
+    def __init__(self):
+        self.order_ids: list[str] = []
+
+    def __call__(self, args: OrderArgs):
+        self.order_ids.append(args.order_id)
+        return {"status": "已发货"}
+
+
+def test_a_tool_call_precedes_the_reply_and_is_written_to_history():
+    """回复之前先查订单：调用和结果进历史，时间线上有 tool_call、tool_result，回复照常播出。"""
+    order = OrderTool()
+    stt, tts = ScriptedSTT([TEXT1]), TaggedTTS()
+    llm = FakeLLM(reply=REPLY, first_token_delay=0.05, token_interval=0.005,
+                  calls=[ToolCall("get_order", {"order_id": "20261209001"})])
+    conv = Conversation()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), tools=[order_tool(order)],
+                 conversation=conv)
+
+    record = records[0]
+    assert order.order_ids == ["20261209001"]
+    names = list(record["events_ms"])
+    chain = ["asr_final", "llm_first_token", "tool_call", "tool_result", "sentence_first", "play_first"]
+    assert [names.index(a) < names.index(b) for a, b in zip(chain, chain[1:])]
+    assert [{k: v for k, v in t.items() if k not in ("ms", "rejected")} for t in record["tools"]] == [
+        {"name": "get_order", "arguments": {"order_id": "20261209001"}}]
+    assert [(m["role"], m.get("content")) for m in conv.messages] == [
+        ("user", TEXT1), ("assistant", ""), ("tool", '{"status": "已发货"}'), ("assistant", REPLY)]
+    assert conv.messages[1]["tool_calls"][0]["function"]["name"] == "get_order"
+
+
+def test_a_tool_call_plays_a_filler_before_the_answer():
+    order = OrderTool()
+    stt, tts = ScriptedSTT([TEXT1]), TaggedTTS()
+    llm = FakeLLM(reply="好。", first_token_delay=0.05, token_interval=0.005,
+                  calls=[ToolCall("get_order", {"order_id": "20261209001"})])
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(),
+                 tools=[order_tool(order)], filler=Filler(tts))
+
+    record = records[0]
+    assert tts.texts[0] == FILLER_TEXT                     # 第一段合成的是话术
+    assert "tool_result" in record["events_ms"]
+    assert record["frames_played"] > 0 and record["frames_produced"] > 0
+
+
+class TalkThenCallLLM(FakeLLM):
+    """先说一句话，再调用工具；拿到结果之后按 FakeLLM 的方式回复。"""
+
+    async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+        if messages[-1]["role"] == "user":
+            for ch in "我帮您查一下。":
+                yield ch
+            yield ToolCallStarted()
+            yield ToolCall("get_order", {"order_id": "20261209001"})
+            return
+        async for item in super().stream(messages, tools=tools, context=context, should_stop=should_stop):
+            yield item
+
+
+def test_no_filler_when_the_model_has_already_started_talking():
+    order = OrderTool()
+    stt, tts = ScriptedSTT([TEXT1]), TaggedTTS()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    records = go(frames(), [(0.0, 0.96)], stt, TalkThenCallLLM(reply="好。", first_token_delay=0.05,
+                                                               token_interval=0.005),
+                 tts, GateSink(), Hook(), tools=[order_tool(order)], filler=Filler(tts))
+    assert FILLER_TEXT not in tts.texts
+    assert tts.texts[0] == "我帮您查一下。"
+    assert "tool_result" in records[0]["events_ms"]
+
+
+def test_barge_in_during_the_filler_keeps_the_question_for_continuation():
+    """话术播出时用户插话：按「还没出声」处理，两段文本拼接，没播的答案丢掉。"""
+    hook = Hook()
+    sink = GateSink(block_after=1)                # 话术的第一帧之后卡住
+    order = OrderTool()
+    stt, llm, tts = services([TEXT1, TEXT2], reply="好。")
+    llm.calls = [ToolCall("get_order", {"order_id": "20261209001"})]
+    conv = Conversation()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 1)          # 话术开始播
+        for _ in range(nf(0.64)):
+            yield frame(3000)
+        for _ in range(nf(1.0)):
+            yield frame(0)
+        await hook.wait("play_first", 2)
+        sink.release.set()
+        await hook.wait("play_done", 1)
+
+    start2 = (nf(0.96) + nf(1.0)) * SEC
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.64)], stt, llm, tts, sink, hook,
+                 conversation=conv, tools=[order_tool(order)], filler=Filler(tts))
+
+    assert records[0]["interrupted"] is True
+    assert records[1]["prompt"] == TEXT1 + TEXT2 and records[1]["merged_prefix"] == TEXT1
+    roles = [m["role"] for m in conv.messages]
+    assert roles == ["user", "assistant", "tool", "assistant", "user", "assistant", "tool", "assistant"]
+    assert conv.messages[3]["content"] == FILLER_TEXT              # 话术作为播出去的话写进历史
+    assert conv.messages[4]["content"] == TEXT1 + TEXT2 and conv.messages[-1]["content"] == "好。"
+    assert set(sink.tags) == {1, 2} and sink.tags.count(2) == frames_of("好。")   # 旧答案一帧都没播

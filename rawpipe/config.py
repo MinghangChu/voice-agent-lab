@@ -121,6 +121,17 @@ class ServicesConfig(_Model):
     tts_device       torch 后端跑在哪里；cuda 不可用时自动回退 CPU
     speaker          音色；None 表示按语言和模型版本取默认
     long_replies     用长回答的提示词（打断评测需要）
+    profile          场景：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工三个工具
+    llm_backend      生成后端：local 在进程内跑 transformers；vllm 通过管道调用独立环境的 vLLM worker
+    llm_model_dir    生成模型目录（相对模型根目录，也可以写绝对路径）；默认 llm-qwen3-4b-instruct-2507。
+                     量化模型（如 AWQ）只能配合 vllm 后端
+    vllm_python      vLLM worker 用的 Python，默认环境变量 RAWPIPE_VLLM_PYTHON
+    vllm_worker      worker 脚本，默认 scripts/vllm_worker.py（相对仓库根目录）
+    vllm_max_model_len             vLLM 的上下文长度，显存有限，默认 2048
+    vllm_gpu_memory_utilization    vLLM 预分配的显存比例。默认 0.88 是在本机 11GB 卡上标定的：
+                                   4B 权重 + 2048 上下文的 KV 正好放得下（KV 容量约 2900 token），
+                                   还留得下合成（约 0.6GB）；语义端点模型（1.46GB）放不下，不能同时开
+    vllm_max_num_batched_tokens    vLLM 单批最大 token 数
     asr_two_pass     二次识别的离线模型；none 表示只用流式识别
     asr_threads      二次识别的线程数
     asr_itn          二次识别是否做数字规整；None 表示按语言取默认（中文开、英语关）
@@ -141,6 +152,14 @@ class ServicesConfig(_Model):
     tts_device: Literal["cuda", "cpu", "auto"] = "cuda"
     speaker: str | None = None
     long_replies: bool = False
+    profile: Literal["chat", "support"] = "chat"
+    llm_backend: Literal["local", "vllm"] = "local"
+    llm_model_dir: str | None = None
+    vllm_python: str | None = None
+    vllm_worker: str = "scripts/vllm_worker.py"
+    vllm_max_model_len: int = Field(default=2048, ge=512)
+    vllm_gpu_memory_utilization: float = Field(default=0.88, gt=0.0, le=1.0)
+    vllm_max_num_batched_tokens: int = Field(default=2048, ge=512)
     asr_two_pass: Literal["none", "sensevoice", "paraformer"] = "none"
     asr_threads: int = Field(default=4, ge=1, le=16)
     asr_itn: bool | None = None
@@ -177,6 +196,8 @@ class ModelsConfig(_Section):
 class GeneralConfig(_Section):
     lang: Literal["zh", "en"] | None = Field(default=None, description="等价于 --lang")
     fake: bool | None = Field(default=None, description="等价于 --fake：用假服务，不加载模型")
+    profile: Literal["chat", "support"] | None = Field(
+        default=None, description="等价于 --profile：chat 是通用聊天助手，support 是带工具和知识库的售后助手")
 
 
 class ServerConfig(_Section):
@@ -244,8 +265,25 @@ class ASRConfig(_Section):
     )
 
 
+class LLMConfig(_Section):
+    backend: Literal["local", "vllm"] | None = Field(default=None, description="等价于 --llm-backend")
+    model_dir: str | None = Field(
+        default=None, description="模型目录，等价于 --llm-model-dir；默认 llm-qwen3-4b-instruct-2507。量化模型只能配合 vllm")
+    python: str | None = Field(default=None, description="vLLM worker 的 Python，等价于环境变量 RAWPIPE_VLLM_PYTHON")
+    worker: str | None = Field(default=None, description="worker 脚本，默认 scripts/vllm_worker.py")
+    max_model_len: int | None = Field(default=None, ge=512, description="vLLM 的上下文长度")
+    gpu_memory_utilization: float | None = Field(default=None, gt=0.0, le=1.0, description="vLLM 预分配的显存比例")
+    max_num_batched_tokens: int | None = Field(default=None, ge=512, description="vLLM 单批最大 token 数")
+
+    @field_validator("python", "worker", "model_dir")
+    @classmethod
+    def _expand(cls, value: str | None) -> str | None:
+        return _expand_path(value)
+
+
 class RawpipeConfig(_Section):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     general: GeneralConfig = Field(default_factory=GeneralConfig)
     endpoint: EndpointConfig = Field(default_factory=EndpointConfig)
     eot: EOTConfig = Field(default_factory=EOTConfig)
@@ -274,7 +312,12 @@ class RawpipeConfig(_Section):
         overrides = _renamed(self.models, {"root": "models_root"})
         overrides.update(_renamed(self.endpoint, {"vad": "vad", "vad_threshold": "vad_threshold"}))
         for section, names in (
-            (self.general, {"lang": "lang", "fake": "fake"}),
+            (self.general, {"lang": "lang", "fake": "fake", "profile": "profile"}),
+            (self.llm, {"backend": "llm_backend", "model_dir": "llm_model_dir", "python": "vllm_python",
+                        "worker": "vllm_worker",
+                        "max_model_len": "vllm_max_model_len",
+                        "gpu_memory_utilization": "vllm_gpu_memory_utilization",
+                        "max_num_batched_tokens": "vllm_max_num_batched_tokens"}),
             (self.tts, {"speaker": "speaker", "backend": "tts_backend", "device": "tts_device"}),
             (self.asr, {"two_pass": "asr_two_pass", "threads": "asr_threads", "itn": "asr_itn"}),
             (self.eot, {"model": "eot_model", "fast": "eot_fast", "device": "eot_device",

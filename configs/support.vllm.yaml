@@ -1,0 +1,18 @@
+# 售后助手 + vLLM 后端（W4）。vLLM 跑在独立环境里，通过管道接入，不开 HTTP 服务。
+# 用法：RAWPIPE_VLLM_PYTHON=/root/autodl-tmp/venv-vllm/bin/python \
+#       python -m rawpipe serve --config configs/support.vllm.yaml
+# 环境搭建见 docs/vLLM可行性验证.md。
+
+general:
+  profile: support
+
+asr:
+  two_pass: sensevoice
+
+llm:
+  backend: vllm
+  # worker 的 Python。也可以不写，用环境变量 RAWPIPE_VLLM_PYTHON。
+  python: /root/autodl-tmp/venv-vllm/bin/python
+  # 本机 11GB 卡上的标定值：4B 权重 + 2048 上下文放得下，还能留出 GPU 合成的空间。
+  max_model_len: 2048
+  gpu_memory_utilization: 0.88

@@ -4,24 +4,27 @@
 
 - **W1**：最小级联闭环。上行、下行两个队列，打通「采集 → 流式 STT → 流式 LLM → 流式 TTS → 播放」。
 - **W2**：在链路上加了 VAD 端点检测和打断状态机。「说完了」由静音时长判定，助手说话时用户插话可以打断。
+- **W4**：售后助手场景。大模型可以调用查订单、建工单、转人工三个工具，知识问答在生成前先检索本地知识库；
+  调用工具时播一句「好的，请稍等」。默认仍是通用聊天，`--profile support` 开启。
 - **W11（可选）**：接入 VoxTurn 语义端点模型，停顿时由模型判断说完没有；默认关闭，行为与 W2 相同。
 - **二次识别（2-pass，可选）**：流式识别边说边出 partial；判说完后用离线模型把整句话再认一遍，用它去回复。
   默认关闭（`--asr-2pass none`）。英语真人录音（CANDOR 216 条）词错误率 39.3% → 14.0%，
   中文真人朗读（FLEURS 400 条）字错误率 11.5% → 7.2%；代价是判说完后多约 100–150ms。
 
-三个模型（另有可选的端点模型和二次识别模型）全部跑在本机（RTX 2080 Ti + CPU），不需要云 API、不需要 key。
+三个模型（另有可选的端点模型、二次识别模型和知识库检索模型）全部跑在本机（RTX 2080 Ti + CPU），不需要云 API、不需要 key。
 
 ## 代码仓介绍
 
 | 项 | 说明 |
 |---|---|
-| 对应计划 | `plan.xlsx` 的 W1、W2（阶段一：搭通实时语音链路） |
+| 对应计划 | `plan.xlsx` 的 W1–W4（阶段一：搭通实时语音链路） |
 | ASR | sherpa-onnx 流式 Zipformer 中文 int8（167MB，CPU，流式） |
 | ASR 二次识别（可选） | SenseVoice int8（239MB，中英日韩粤）或 Paraformer int8（223MB，中文），CPU 离线识别 |
 | LLM | Qwen3-4B-Instruct-2507（8.06GB，fp16，GPU） |
 | TTS | kokoro（24kHz）。两种后端：sherpa-onnx CPU（W1/W2 原来的默认）或官方 torch 实现 + GPU（`--tts-backend torch`，实测 56–109ms/句；auto 默认优先用它） |
 | VAD（W2） | Silero VAD 的 ONNX 模型（2.2MB，CPU，逐帧推理） |
 | 端点模型（W11，可选） | VoxTurn v1（Qwen3-ASR-0.6B + LoRA，约 1.55GB 显存；CC BY-NC 4.0，仅限非商业使用） |
+| 知识库检索（W4，可选） | bge-small-zh-v1.5（95MB，CPU），只在 `--profile support` 时加载 |
 | 运行环境 | Python 3.10，项目内独立虚拟环境 `.venv`；模型在 `/root/autodl-tmp/voice-agent-models/` |
 
 ```
@@ -37,8 +40,12 @@ voice-agent-lab/
 │   ├── model_dirs.py        模型目录名
 │   ├── sinks.py             音频输出端（文件版，按实时速度模拟播放）
 │   ├── stt.py               STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
-│   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen
-│   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro
+│   ├── llm.py               LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析、系统提示词
+│   ├── agent.py             W4：回复的编排（检索、工具循环）
+│   ├── tools.py             W4：工具的定义方式（参数模型、校验、必须出自用户原话的参数）
+│   ├── business.py          W4：假的售后后端 + 查订单、建工单、转人工三个工具
+│   ├── kb.py                W4：知识库检索（向量、分数门槛）
+│   ├── tts.py               TTS 接口 + 假实现 + sherpa / torch 两种 kokoro + 调用工具时的话术
 │   ├── checks.py            各模块的单独验证
 │   ├── cli.py               命令行入口：参数定义
 │   ├── commands.py          各命令的实现与参数合并
@@ -49,6 +56,8 @@ voice-agent-lab/
 │   ├── session.py           W2：连续会话、状态机、打断
 │   ├── sim.py               W2：回声模拟麦克风（本机没有声卡）
 │   ├── evals.py             W2：端点集、打断集、回声对照组；ASR 评测集（CER/WER）
+│   ├── agent_evals.py       W4：工具调用评测
+│   ├── kb_evals.py          W4：知识问答评测
 │   ├── server.py            浏览器通道：WebSocket 服务，麦克风和扬声器在自己的电脑上
 │   └── web/index.html       浏览器页面：采集、播放、显示状态和对话
 ├── pyproject.toml           代码风格和类型检查的配置
@@ -58,6 +67,9 @@ voice-agent-lab/
 ├── data/questions/          W1 的 5 段提问音频
 ├── data/endpoint/           W2 的端点测试集（30 句，脚本生成）
 ├── data/bargein/            W2 的打断测试集（10 例，脚本生成）
+├── data/business/           W4 的订单数据（假的售后后端）
+├── data/tools/              W4 的工具调用评测集（23 例）
+├── data/kb/                 W4 的知识库条目和问答评测集（20 + 5 题）
 └── runs/                    每次运行的日志和回复音频
 ```
 
@@ -124,6 +136,9 @@ python -m rawpipe eval-echo                           # W2：回声对照组
 python -m rawpipe eval-asr --set <数据集目录>          # ASR 评测集：中文 CER / 英语 WER
 
 python -m rawpipe serve                                # 浏览器实时对话：在自己的电脑上说话（见下面「浏览器实时对话」）
+
+python -m rawpipe eval-tools                           # W4：工具调用评测（23 例，文本直接输入）
+python -m rawpipe eval-rag                             # W4：知识问答评测（20 题范围内 + 5 题范围外）
 ```
 
 | 命令 | 作用 |
@@ -140,6 +155,8 @@ python -m rawpipe serve                                # 浏览器实时对话�
 | `python -m rawpipe eval-echo` | W2：只放回声不插话，看会不会自己打断自己；`--layers` 逐层关闭 |
 | `python -m rawpipe eval-asr --set <目录>` | 数据集评测：中文算 CER、英语算 WER；加 `--asr-2pass` 两遍对比 |
 | `python -m rawpipe serve` | 浏览器实时对话：一条连接就是一次会话；`--fake` 不加载模型，只试通道 |
+| `python -m rawpipe eval-tools` | W4：工具调用评测，逐例检查该调的工具和参数 |
+| `python -m rawpipe eval-rag` | W4：知识问答评测，检索召回、答非所问率、范围外的问题有没有编造 |
 
 常用参数：
 
@@ -147,6 +164,8 @@ python -m rawpipe serve                                # 浏览器实时对话�
 - `--speaker zm_010`：换 kokoro 音色（中文默认 v1.1-zh 的 `zf_001`，共 100 个中文音色）
 - `--tts-backend auto|sherpa|torch`：TTS 后端（默认 auto；全局参数，写在子命令前面）
 - `--tts-device cuda|cpu|auto`：torch 后端的设备（默认 cuda，不可用时自动回退 CPU）
+- `--llm-backend local|vllm`：生成后端（默认 local）；vllm 需要 `RAWPIPE_VLLM_PYTHON` 指向 vLLM 环境的 Python，
+  见 [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)
 - `RAWPIPE_MODELS_DIR`：换模型目录
 
 ### GPU 版 TTS（可选）
@@ -270,6 +289,46 @@ python -m rawpipe --lang en serve                                        # 浏�
 - 输入的 WAV 现在也支持 32 位浮点采样（评测集多是这种格式），之前只支持 16 位整数。
 - `check asr`、`check tts`、端点集和打断集这几个命令仍然是中文的，没有跟着换。
 
+### 工具调用与知识库（W4）
+
+`--profile support` 把通用聊天助手换成售后助手（虚构的扫地机品牌「小净」）：系统提示词要求涉及订单、工单、
+转人工时先调用工具，知识问答在生成前从 `data/kb/entries.json` 检索一条最相关的资料放进提示词。
+调用工具期间先播一句「好的，请稍等。」。默认的 `chat` 场景行为不变。
+
+```bash
+python scripts/download_models.py --only kb-embedding       # 知识库检索模型，95MB
+python -m rawpipe --profile support session <wav> --asr-2pass sensevoice
+python -m rawpipe --profile support serve --asr-2pass sensevoice
+python -m rawpipe eval-tools
+python -m rawpipe eval-rag
+```
+
+生成后端可以换成独立环境里的 vLLM（通过管道，不开 HTTP 服务）：
+
+```bash
+export RAWPIPE_VLLM_PYTHON=/root/autodl-tmp/venv-vllm/bin/python
+python -m rawpipe --llm-backend vllm --profile support serve --asr-2pass sensevoice
+```
+
+实测工具调用一轮的端到端从 2777ms 降到 2158ms（写工具调用 1810→870ms），知识问答 1408→836ms；
+启动多约 48 秒。fp16 模型放不下语义端点模型；要同时开 EOT 和 GPU 合成，用 4-bit AWQ：
+
+```bash
+# AWQ 权重 2.67GB，下载方式和校验见 docs/vLLM可行性验证.md 第 8 节
+python -m rawpipe --config configs/support.vllm.awq.yaml serve
+```
+
+AWQ 实测（vLLM + EOT + GPU 合成同开，约 8.7GB）：工具调用 23/23、知识问答 0/20 答非所问，工具调用一轮端到端 2086ms，
+EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)。
+
+- 售后场景建议开 `--asr-2pass sensevoice`：流式识别会把订单号读成中文数字，第二遍的数字规整能把
+  「二零二六…」变成 2026…；模型编造的订单号会被「必须出自用户原话」的检查拦下，不会真的去查。
+- 订单号、问题描述、转人工原因分别由三个工具的参数模型校验；参数不合法或工具不存在时调用不执行，
+  错误交还给模型，由它向用户询问。
+- 2026-12-11 实测：工具调用 23/23 正确；知识问答检索召回 20/20、答非所问 0/20，范围外 5 题里 2 题编造；
+  换 vLLM 后工具调用一轮端到端 2158ms、知识问答 836ms、闲聊 646ms；换 4-bit AWQ 后可以同时开 EOT 和 GPU 合成。
+  打断 10/10，停播 203–403ms。数据和已知问题见 [docs/工具调用与知识库.md](docs/工具调用与知识库.md)。
+
 ### 浏览器实时对话
 
 服务器没有声卡，但可以在自己的电脑上用浏览器说话：麦克风和扬声器在本地，三个模型在服务器上跑。
@@ -291,5 +350,8 @@ python -m rawpipe --lang en serve                                        # 浏�
 - [docs/2-pass二次识别.md](docs/2-pass二次识别.md)：二次识别的接入方式、模型对比、实测数据、许可与已知问题
 - [docs/服务启动与配置.md](docs/服务启动与配置.md)：浏览器对话服务的启动步骤、参数与 YAML 配置、运行约定、输出和常见问题
 - [docs/代码结构优化.md](docs/代码结构优化.md)：结构重构的问题清单、设计决定、实施步骤与验证记录
-- [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的实施步骤（计划，尚未开始）：迁移 Pipecat、已核实的事实、对照笔记的骨架、待确认的决定
-- [study/W1-学习路线.md](study/W1-学习路线.md)、[study/W2-学习路线.md](study/W2-学习路线.md)：写完之后自己学一遍的路线
+- [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的计划和 Pipecat 源码笔记（已跳过，功能在 `rawpipe/` 上继续扩展）
+- [docs/W4-实施步骤.md](docs/W4-实施步骤.md)：W4 的实施步骤、决定、验收记录
+- [docs/工具调用与知识库.md](docs/工具调用与知识库.md)：工具调用、知识库检索、话术的设计取舍、评测与延迟数据、已知问题
+- [docs/真机抽测记录.md](docs/真机抽测记录.md)：真机端点、打断、外放和售后助手的回填表格
+- [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)：vLLM 后端的安装、基准、管道接入方式、接入后的实测与限制

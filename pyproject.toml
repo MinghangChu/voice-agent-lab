@@ -19,6 +19,14 @@ files = [
     "rawpipe/metrics.py",
     "rawpipe/tracing.py",
     "rawpipe/services.py",
+    "rawpipe/llm.py",
+    "rawpipe/tools.py",
+    "rawpipe/agent.py",
+    "rawpipe/business.py",
+    "rawpipe/kb.py",
+    "rawpipe/agent_evals.py",
+    "rawpipe/kb_evals.py",
+    "rawpipe/vllm_client.py",
     "rawpipe/session.py",
 ]
 follow_imports = "skip"

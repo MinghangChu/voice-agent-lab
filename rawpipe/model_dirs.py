@@ -10,7 +10,8 @@ VAD = "vad-silero"
 TTS_SHERPA = "tts-kokoro-multi-lang-v1_0"
 TTS_TORCH = "tts-kokoro-82m-torch"
 TTS_TORCH_ZH = "tts-kokoro-v1_1-zh"
+KB_EMBEDDING = "bge-small-zh-v1.5"
 
 
 def all_directories() -> list[str]:
-    return [*ASR.values(), *ASR_TWO_PASS.values(), LLM, VAD, TTS_SHERPA, TTS_TORCH, TTS_TORCH_ZH]
+    return [*ASR.values(), *ASR_TWO_PASS.values(), LLM, VAD, TTS_SHERPA, TTS_TORCH, TTS_TORCH_ZH, KB_EMBEDDING]

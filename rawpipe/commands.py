@@ -2,18 +2,20 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import time
 from pathlib import Path
 
-from . import checks, evals, model_dirs, server
+from . import agent_evals, checks, evals, kb_evals, model_dirs, server
 from .audio import read_wav_16k_mono, write_wav
 from .config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
 from .report import asr_summary, asr_table, case_line, case_row
 from .services import (
     DEFAULT_MODELS_DIR,
     Services,
+    build_agent,
     build_llm,
     build_services,
     build_stt,
@@ -25,7 +27,7 @@ from .services import (
 from .session import run_session
 from .sim import SimMic
 from .sinks import FileSink
-from .tracing import TraceEvent, TraceWriter, format_session_table
+from .tracing import TraceEvent, TraceWriter, format_session_table, render_table
 from .tts import KOKORO_TORCH_MODEL, default_speaker_for
 
 
@@ -40,6 +42,8 @@ def services_config(args: argparse.Namespace, cfg: RawpipeConfig | None) -> Serv
         values.pop("fake", None)
     given = {name: value for name, value in vars(args).items()
              if name in ServicesConfig.model_fields and value is not None}
+    if "profile" not in values and (fallback := getattr(args, "profile_eval", None)):
+        values["profile"] = fallback         # eval-tools / eval-rag 默认跑售后助手；--profile 和 YAML 优先
     root = given.get("models_root") or values.get("models_root") or os.environ.get("RAWPIPE_MODELS_DIR") or DEFAULT_MODELS_DIR
     return ServicesConfig.model_validate({**values, **given, "models_root": Path(root)})
 
@@ -368,3 +372,51 @@ def model_labels(setup: ServicesConfig, services: Services, policy: EOTPolicy) -
     return f"端点模型={eot}  二次识别={two_pass}"
 
 
+
+
+def cmd_eval_tools(args: argparse.Namespace) -> None:
+    """工具调用评测：问题以文本直接交给售后助手，检查该调的工具都调了、参数都对。"""
+    setup = services_config(args, args.cfg)
+    cases = json.loads((Path(args.set) / "tools_set.json").read_text(encoding="utf-8"))
+    agent = build_agent(setup, build_llm(setup))
+    out = out_dir(args.out, "tools")
+    print(f"场景={setup.profile}  评测集={args.set}  输出：{out}", flush=True)
+    results = agent_evals.run_tools(agent, cases)
+    for r in results:
+        rejected = f"  拦下 {r['rejected']} 次没有依据的调用" if r["rejected"] else ""
+        print(f"  {r['id']:<10s} {'通过' if r['ok'] else '失败'}  {'；'.join(r['problems'])}{rejected}", flush=True)
+    print()
+    header = ["例", "说了什么", "调用的工具", "回复"]
+    rows = [[r["id"], " / ".join(r["turns"]),
+             "、".join(f"{c['name']}({c['arguments']})" + ("（已拦下）" if c["rejected"] else "")
+                       for c in r["calls"]) or "不调用",
+             " / ".join(r["replies"])] for r in results]
+    print(render_table(header, rows))
+    n_ok = sum(1 for r in results if r["ok"])
+    n_rejected = sum(r["rejected"] for r in results)
+    print(f"\n通过 {n_ok}/{len(results)}；拦下 {n_rejected} 次没有依据的调用")
+    evals.save_json(out / "tools.json", results)
+    print(f"结果：{out / 'tools.json'}")
+
+
+def cmd_eval_rag(args: argparse.Namespace) -> None:
+    """知识问答评测：20 道范围内看召回和答案，5 道范围外看有没有如实说不知道。"""
+    setup = services_config(args, args.cfg)
+    cases = json.loads((Path(args.set) / "questions.json").read_text(encoding="utf-8"))
+    agent = build_agent(setup, build_llm(setup))
+    out = out_dir(args.out, "rag")
+    print(f"评测集={args.set}  输出：{out}", flush=True)
+    result = asyncio.run(kb_evals.eval_rag(agent, cases))
+    for r in result["in_scope"]:
+        mark = "好" if r["on_topic"] else "答非所问"
+        recall = "召回" if r["recalled"] else "没召回"
+        print(f"  {r['id']}  {recall}  {mark}  取回 {','.join(r['hits'])}  问：{r['question']}", flush=True)
+    for r in result["out_of_scope"]:
+        mark = "如实说不知道" if r["refused"] else "编造"
+        print(f"  {r['id']}  {mark}  问：{r['question']}", flush=True)
+    print()
+    print(f"范围内 {result['n']} 题：检索召回 {result['recall']}/{result['n']}，"
+          f"答非所问 {result['off_topic']}/{result['n']}（{result['off_topic_rate']:.0%}）")
+    print(f"范围外 {result['n_out']} 题：编造 {result['fabricated']}/{result['n_out']}")
+    evals.save_json(out / "rag.json", result)
+    print(f"结果：{out / 'rag.json'}")

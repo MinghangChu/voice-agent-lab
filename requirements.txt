@@ -32,6 +32,9 @@ peft==0.21.3
 # YAML 配置（--config / RAWPIPE_CONFIG）和字段校验。
 pyyaml==6.0.4
 pydantic==2.14.4
+# W4 知识库检索（--profile support）：bge-small-zh-v1.5 的编码。6.3.0 要求 transformers<6.0，和上面的 5.20.2 兼容。
+# 模型不在 PyPI，用 scripts/download_models.py --only kb-embedding 下（95MB）。
+sentence-transformers==6.3.0
 # 浏览器实时对话（python -m rawpipe serve）：一个 WebSocket 服务端，同时把网页发出去。
 # 只在 serve 时用到；其它命令不导入它
 websockets==16.1.1

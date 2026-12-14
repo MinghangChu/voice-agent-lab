@@ -1,0 +1,10 @@
+[
+  {"order_id": "20261209001", "item": "小净 X1 扫地机器人", "amount": 2499, "status": "已发货",
+   "tracking": "顺丰 SF1234567890", "placed_at": "2026-12-09"},
+  {"order_id": "20261202008", "item": "小净 S3 扫地机器人", "amount": 1799, "status": "待发货",
+   "tracking": null, "placed_at": "2026-12-02"},
+  {"order_id": "20261126003", "item": "小净边刷一对装", "amount": 39, "status": "已签收",
+   "tracking": "中通 ZT9876543210", "placed_at": "2026-11-26"},
+  {"order_id": "20261115012", "item": "小净 X1 尘袋套装（6 个）", "amount": 89, "status": "已签收",
+   "tracking": "中通 ZT1029384756", "placed_at": "2026-11-15"}
+]

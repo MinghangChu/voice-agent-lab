@@ -8,3 +8,4 @@ data/questions/
 .ipynb_checkpoints/
 data/endpoint/
 data/bargein/
+modules/SpeechLLM/out/

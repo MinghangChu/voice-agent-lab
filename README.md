@@ -378,6 +378,9 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
 - [docs/代码结构优化.md](docs/代码结构优化.md)：结构重构的问题清单、设计决定、实施步骤与验证记录
 - [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的计划和 Pipecat 源码笔记（已跳过，功能在 `rawpipe/` 上继续扩展）
 - [docs/W4-实施步骤.md](docs/W4-实施步骤.md)：W4 的实施步骤、决定、验收记录
+- [docs/W5-实施步骤.md](docs/W5-实施步骤.md)：W5 的实施步骤与决定（音频表征与 audio tokenizer）
+- [docs/W5-audio-tokenizer笔记.md](docs/W5-audio-tokenizer笔记.md)：音频离散 token、VQ/RVQ、语义/声学/统一 token 的笔记
+- [docs/W5-复现实验记录.md](docs/W5-复现实验记录.md)：EnCodec/Mimi/DAC/WavTokenizer 的重建、语义、码本与速度对比
 - [docs/工具调用与知识库.md](docs/工具调用与知识库.md)：工具调用、知识库检索、话术的设计取舍、评测与延迟数据、已知问题
 - [docs/真机抽测记录.md](docs/真机抽测记录.md)：真机端点、打断、外放和售后助手的回填表格
 - [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)：vLLM 后端的安装、基准、管道接入方式、接入后的实测与限制

@@ -1,0 +1,98 @@
+{
+  "run_id": "w5-20261214-1622",
+  "created_at": "2026-12-14T16:22:38",
+  "git_commit": "4c6fd6e",
+  "device": "cuda",
+  "gpu": "NVIDIA GeForce RTX 2080 Ti",
+  "versions": {
+    "python": "3.10.8",
+    "torch": "2.7.1+cu126",
+    "transformers": "5.20.2",
+    "torchaudio": "2.7.1+cu126"
+  },
+  "clips": 32,
+  "data": {
+    "candor_en_16k": 12,
+    "fleurs_zh_16k": 12,
+    "kokoro_zh_24k": 8
+  },
+  "command": "modules/SpeechLLM/run_w5.py run --out modules/SpeechLLM/results/w5-20261214-1622",
+  "models": {
+    "encodec": {
+      "spec": {
+        "name": "EnCodec",
+        "frame_rate_hz": 75.0,
+        "codebook_size": 1024,
+        "max_quantizers": 32,
+        "causal": true,
+        "license": "权重 CC-BY-NC 4.0，代码 MIT",
+        "weights_mb": 93,
+        "note": "官方带宽 1.5/3/6/12/24kbps"
+      },
+      "revision": "c1dbe2ae3f1de713481a3b3e7c47f357092ee040",
+      "code_revision": null,
+      "representative_q": 8,
+      "load_s": 3.36,
+      "encode_rtf": 0.0075,
+      "decode_rtf_8": 0.0045,
+      "peak_gb": 0.287
+    },
+    "mimi": {
+      "spec": {
+        "name": "Mimi",
+        "frame_rate_hz": 12.5,
+        "codebook_size": 2048,
+        "max_quantizers": 32,
+        "causal": true,
+        "license": "CC-BY 4.0",
+        "weights_mb": 385,
+        "note": "常用工作点 8 层 = 1.1kbps"
+      },
+      "revision": "89091b3e466eb6a9d11e537bf26b144f194978f7",
+      "code_revision": null,
+      "representative_q": 8,
+      "load_s": 0.507,
+      "encode_rtf": 0.0063,
+      "decode_rtf_8": 0.0031,
+      "peak_gb": 0.781
+    },
+    "dac": {
+      "spec": {
+        "name": "DAC",
+        "frame_rate_hz": 75.0,
+        "codebook_size": 1024,
+        "max_quantizers": 32,
+        "causal": false,
+        "license": "代码 MIT；权重以官方仓库为准",
+        "weights_mb": 299,
+        "note": "高保真声学 RVQ"
+      },
+      "revision": "6ba020b5ba7d9d8076fb90db7e67f27e31980f6e",
+      "code_revision": null,
+      "representative_q": 8,
+      "load_s": 0.327,
+      "encode_rtf": 0.009,
+      "decode_rtf_8": 0.013,
+      "peak_gb": 1.126
+    },
+    "wavtokenizer": {
+      "spec": {
+        "name": "WavTokenizer",
+        "frame_rate_hz": 75.0,
+        "codebook_size": 4096,
+        "max_quantizers": 1,
+        "causal": false,
+        "license": "MIT",
+        "weights_mb": 1585,
+        "note": "单码本 VQ，75 token/s、0.9kbps；官方代码固定 commit"
+      },
+      "revision": "917d513b3162144a78642448d3bb0516d1f51ed2",
+      "code_revision": "5cf440d91ac420ca338f117b7003a77450d64730",
+      "representative_q": 1,
+      "load_s": 2.172,
+      "encode_rtf": 0.0042,
+      "decode_rtf_8": 0.0023,
+      "peak_gb": 0.575
+    }
+  }
+}

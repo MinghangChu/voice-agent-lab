@@ -1,0 +1,4 @@
+# W5 额外依赖；torch / transformers / numpy / scipy / soundfile 用项目根目录的版本。
+pystoi==0.4.1
+torchaudio==2.7.1
+einops==0.8.2

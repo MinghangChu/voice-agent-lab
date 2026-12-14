@@ -1,0 +1,33 @@
+id,stratum,language,duration_s,sample_rate,text,text_sha256,source
+fleurs_0000,fleurs_zh_16k,zh,10.38,16000,这 并 不 是 告 别 这 是 一 个 篇 章 的 结 束 也 是 新 篇 章 的 开 始,0e786003da5706c4,fleurs/test/0000.wav
+fleurs_0037,fleurs_zh_16k,zh,9.78,16000,他 一 直 无 法 用 药 物 来 缓 解 疼 痛 因 为 比 赛 禁 止 参 赛 者 服 用 这 些 药 物,5d2d43a2724e32fc,fleurs/test/0037.wav
+fleurs_0073,fleurs_zh_16k,zh,9.36,16000,昨 天 马 尔 泰 利 在 由 9 名 成 员 组 成 的 新 临 时 选 举 委 员 会 cep 中 宣 誓 就 职,e79f0868fe98165e,fleurs/test/0073.wav
+fleurs_0106,fleurs_zh_16k,zh,9.54,16000,自 由 派 人 士 对 重 建 工 作 的 批 判 主 要 集 中 在 把 重 建 合 同 授 予 了 视 为 华 盛 顿 内 部 人 士 的 这 一 做 法,eb767e16c383c62d,fleurs/test/0106.wav
+fleurs_0144,fleurs_zh_16k,zh,13.90,16000,小 心 不 要 让 衣 服 变 得 太 热 这 可 能 会 产 生 收 缩 现 象 在 极 端 情 况 下 会 把 衣 服 烤 焦,cd40b2262d562a85,fleurs/test/0144.wav
+fleurs_0184,fleurs_zh_16k,zh,10.50,16000,除 去 表 示 您 的 sie 之 外 的 所 有 名 词 都 应 以 大 写 字 母 开 头 即 使 在 句 子 中 间 也 应 如 此,f0d3827324ef421a,fleurs/test/0184.wav
+fleurs_0221,fleurs_zh_16k,zh,14.64,16000," 文明”一词来自拉丁语 civilis”意为 公民的”与拉丁语""civis""意为 公民”及""civitas""意为 城市”或 城邦”都有关这也以某种方式定义了社会的规模",9d9eb3224c4b1c2a,fleurs/test/0221.wav
+fleurs_0259,fleurs_zh_16k,zh,7.62,16000,摩 尔 多 瓦 的 首 都 是 基 希 讷 乌 当 地 语 言 是 罗 马 尼 亚 语 但 俄 语 也 被 广 泛 使 用,57ffff1fe559865d,fleurs/test/0259.wav
+fleurs_0293,fleurs_zh_16k,zh,12.36,16000,基 什 内 尔 女 士 在 阿 根 廷 大 剧 院 宣 布 她 有 意 参 加 总 统 竞 选 2005 年 也 是 在 这 里 她 作 为 布 宜 诺 斯 艾 利 斯 省 代 表 开 始 竞 选 参 议 员,e5c2cbf181bb3ac5,fleurs/test/0293.wav
+fleurs_0330,fleurs_zh_16k,zh,12.24,16000,睡 眠 中 断 是 指 这 样 的 过 程 在 正 常 睡 眠 期 间 有 意 地 醒 来 并 且 在 短 时 间 之 后 10-60 分 钟 睡 着,bda4c9ca0b47d2ea,fleurs/test/0330.wav
+fleurs_0361,fleurs_zh_16k,zh,6.24,16000,把 滑 雪 路 线 想 象 成 类 似 的 徒 步 路 线,8950c2de18cf4c39,fleurs/test/0361.wav
+fleurs_0399,fleurs_zh_16k,zh,9.54,16000,西 藏 冥 想 的 核 心 活 动 是 天 瑜 伽 通 过 把 不 同 的 神 形 象 化 净 化 能 量 通 道 激 活 轮 穴 从 而 达 到 顿 悟 的 境 界,217acfe8e6575216,fleurs/test/0399.wav
+candor_2,candor_en_16k,en,9.60,16000,,414c80895e4112f7,candor/pause_handling/2/input.wav
+candor_18,candor_en_16k,en,9.28,16000,,d847f4b9a42d4e6e,candor/pause_handling/18/input.wav
+candor_40,candor_en_16k,en,9.76,16000,,3fed456d997818aa,candor/pause_handling/40/input.wav
+candor_55,candor_en_16k,en,8.32,16000,,bed6619aab937f3b,candor/pause_handling/55/input.wav
+candor_76,candor_en_16k,en,7.20,16000,,bd17cee1c198b2a8,candor/pause_handling/76/input.wav
+candor_95,candor_en_16k,en,8.16,16000,,42166845415a7d25,candor/pause_handling/95/input.wav
+candor_121,candor_en_16k,en,9.92,16000,,75adfc767ccff8a1,candor/pause_handling/121/input.wav
+candor_145,candor_en_16k,en,9.92,16000,,abd72bd8c1cf1b28,candor/pause_handling/145/input.wav
+candor_162,candor_en_16k,en,9.60,16000,,947261c4b19e3a51,candor/pause_handling/162/input.wav
+candor_186,candor_en_16k,en,8.32,16000,,8296c1878a688015,candor/pause_handling/186/input.wav
+candor_205,candor_en_16k,en,8.16,16000,,3972714701f42abf,candor/pause_handling/205/input.wav
+candor_216,candor_en_16k,en,8.64,16000,,6ea811a04acae0d6,candor/pause_handling/216/input.wav
+kokoro_zf_001,kokoro_zh_24k,zh,3.48,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zf_001.wav
+kokoro_zf_032,kokoro_zh_24k,zh,4.05,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zf_032.wav
+kokoro_zf_072,kokoro_zh_24k,zh,3.91,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zf_072.wav
+kokoro_zf_099,kokoro_zh_24k,zh,4.03,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zf_099.wav
+kokoro_zm_009,kokoro_zh_24k,zh,3.57,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zm_009.wav
+kokoro_zm_034,kokoro_zh_24k,zh,4.12,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zm_034.wav
+kokoro_zm_063,kokoro_zh_24k,zh,3.23,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zm_063.wav
+kokoro_zm_100,kokoro_zh_24k,zh,4.45,24000,你好，我是一个语音助手，很高兴认识你。,f78f7c49c56a218d,kokoro/voice_zm_100.wav

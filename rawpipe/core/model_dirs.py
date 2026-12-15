@@ -13,8 +13,9 @@ TTS_TORCH_ZH = "tts-kokoro-v1_1-zh"
 KB_EMBEDDING = "bge-small-zh-v1.5"
 EMOTION_ZH_BERT = "emotion-zh-bert"
 EMOTION_ZH_DEBERTA = "emotion-zh-deberta"
+SPEECH_EMOTION = "emotion2vec-plus-base"
 
 
 def all_directories() -> list[str]:
     return [*ASR.values(), *ASR_TWO_PASS.values(), LLM, VAD, TTS_SHERPA, TTS_TORCH, TTS_TORCH_ZH,
-            KB_EMBEDDING, EMOTION_ZH_BERT, EMOTION_ZH_DEBERTA]
+            KB_EMBEDDING, EMOTION_ZH_BERT, EMOTION_ZH_DEBERTA, SPEECH_EMOTION]

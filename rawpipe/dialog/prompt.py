@@ -7,6 +7,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence
 
+from ..services.emotion import EmotionResult
 from ..services.llm import Message
 
 
@@ -26,7 +27,8 @@ class TurnPrompt:
 
 
 class PromptSource(Protocol):
-    async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt: ...
+    async def for_turn(self, user_text: str, recent: Sequence[Message], *,
+                       audio_emotion: EmotionResult | None = None) -> TurnPrompt: ...
 
     async def opener(self, recent: Sequence[Message]) -> TurnPrompt | None: ...
 
@@ -36,7 +38,8 @@ class StaticPrompt:
     """固定系统提示词，用于 chat 和 support 场景。"""
     system: str
 
-    async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt:
+    async def for_turn(self, user_text: str, recent: Sequence[Message], *,
+                       audio_emotion: EmotionResult | None = None) -> TurnPrompt:
         return TurnPrompt(self.system)
 
     async def opener(self, recent: Sequence[Message]) -> TurnPrompt | None:

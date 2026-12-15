@@ -28,6 +28,7 @@ files = [
     "rawpipe/services/factory.py",
     "rawpipe/services/embeddings.py",
     "rawpipe/services/emotion.py",
+    "rawpipe/services/speech_emotion.py",
     "rawpipe/services/llm.py",
     "rawpipe/dialog/tools.py",
     "rawpipe/dialog/agent.py",
@@ -53,6 +54,7 @@ files = [
     "rawpipe/companion/prompt.py",
     "rawpipe/companion/extract.py",
     "rawpipe/companion/empathy.py",
+    "rawpipe/companion/emotion_fusion.py",
     "rawpipe/companion/service.py",
 ]
 follow_imports = "skip"

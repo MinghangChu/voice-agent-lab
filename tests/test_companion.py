@@ -440,6 +440,67 @@ def test_companion_low_confidence_emotion_is_neutral_but_traced(tmp_path):
         store.close()
 
 
+def test_companion_uses_audio_emotion_when_text_is_neutral_and_traces_both(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        text = ScriptedEmotion([EmotionResult("neutral", 0.99, {"neutral": 0.99})])
+        audio = EmotionResult("sad", 0.95, {"sad": 0.95, "neutral": 0.02})
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(), text)
+        turn = asyncio.run(backend.open("u1").for_turn("我没事", [], audio_emotion=audio))
+        trace = turn.trace["emotion"]
+        assert trace["label"] == "sad" and trace["source"] == "audio"
+        assert trace["strategy"] == "sad" and trace["speed"] == 0.92
+        assert trace["text"]["label"] == "neutral" and trace["audio"]["label"] == "sad"
+        assert "难过" in turn.system
+    finally:
+        store.close()
+
+
+def test_companion_keeps_confident_text_emotion_over_audio(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        text = ScriptedEmotion([EmotionResult("sad", 0.92, {"sad": 0.92})])
+        audio = EmotionResult("happy", 0.99, {"happy": 0.99})
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(), text)
+        turn = asyncio.run(backend.open("u1").for_turn("我很难过", [], audio_emotion=audio))
+        trace = turn.trace["emotion"]
+        assert trace["label"] == "sad" and trace["source"] == "text"
+        assert trace["audio"]["label"] == "happy"
+    finally:
+        store.close()
+
+
+def test_companion_audio_emotion_works_when_text_model_is_disabled(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        audio = EmotionResult("anxious", 0.9, {"anxious": 0.9, "neutral": 0.05})
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        turn = asyncio.run(backend.open("u1").for_turn("我没事", [], audio_emotion=audio))
+        trace = turn.trace["emotion"]
+        assert trace["label"] == "anxious" and trace["source"] == "audio"
+        assert trace["strategy"] == "anxious" and trace["low_confidence"] is False
+        assert trace["text"] is None and trace["audio"]["label"] == "anxious"
+    finally:
+        store.close()
+
+
+def test_companion_low_confidence_audio_uses_audio_threshold(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        audio = EmotionResult("sad", 0.55, {"sad": 0.55, "neutral": 0.05})
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        turn = asyncio.run(backend.open("u1").for_turn("我没事", [], audio_emotion=audio))
+        trace = turn.trace["emotion"]
+        assert trace["label"] == "sad" and trace["source"] == "audio"
+        assert trace["strategy"] == "neutral" and trace["low_confidence"] is True
+    finally:
+        store.close()
+
+
 def test_companion_crisis_guard_overrides_emotion(tmp_path):
     store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
     try:

@@ -657,7 +657,7 @@ def test_prompt_timings_and_context_land_in_the_turn():
     from rawpipe.dialog.prompt import TurnPrompt
 
     class TimedPrompt:
-        async def for_turn(self, user_text, recent):
+        async def for_turn(self, user_text, recent, *, audio_emotion=None):
             return TurnPrompt("你是语音助手。", {"emotion": {"strategy": "sad"}},
                               {"emotion": 0.012, "memory": 0.003}, SpeechStyle(speed=0.92))
 
@@ -686,7 +686,7 @@ def test_proactive_opener_speaks_first_when_user_is_silent():
             self.result = result
             self.opener_calls = 0
 
-        async def for_turn(self, user_text, recent):
+        async def for_turn(self, user_text, recent, *, audio_emotion=None):
             return TurnPrompt("你是语音助手。")
 
         async def opener(self, recent):
@@ -717,7 +717,7 @@ def test_proactive_opener_is_skipped_when_user_speaks_first():
         def __init__(self):
             self.opener_calls = 0
 
-        async def for_turn(self, user_text, recent):
+        async def for_turn(self, user_text, recent, *, audio_emotion=None):
             return TurnPrompt("你是语音助手。")
 
         async def opener(self, recent):

@@ -80,6 +80,11 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `companion.emotion.min_confidence` | — | `0.5`（低于它按中性处理） |
 | `companion.emotion.secondary_threshold` | — | `0.25`（次要情绪门槛） |
 | `companion.emotion.crisis_guard` | — | `true`（显式自伤表达切危机策略） |
+| `companion.speech_emotion.model` | `--speech-emotion-model` | `emotion2vec-plus-base`（`none` 关闭） |
+| `companion.speech_emotion.device` | — | `cuda`（`cpu` / `auto`） |
+| `companion.speech_emotion.min_confidence` | — | `0.6`（低于它不覆盖文本情绪） |
+| `companion.speech_emotion.margin` | — | `0.2`（主类至少要高出 neutral 这么多） |
+| `companion.speech_emotion.max_seconds` | — | `10`（最多分析最近多少秒音频） |
 | `endpoint.vad` | `--vad` | `silero` |
 | `endpoint.vad_threshold` | `--threshold` | `0.5` |
 | `endpoint.min_speech` | `--min-speech` | `0.12` |
@@ -120,6 +125,6 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `support.zh.yaml` | W4 售后助手：`general.profile: support`，二次识别建议开启 |
 | `support.vllm.yaml` | 同上，再加 `llm.backend: vllm`（需要 vLLM 环境，见 docs/vLLM可行性验证.md） |
 | `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存）；写出全部可配置项，可当完整模板 |
-| `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、情绪模型 |
-| `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 |
+| `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、文本/语音情绪模型 |
+| `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 + 语音情绪 |
 | `e2e-simplex.zh.yaml` | 路线 2：单工端到端 + VoxTurn（降显存配置，11GB 卡与端点模型同卡） |

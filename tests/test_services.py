@@ -20,6 +20,7 @@ from rawpipe.services.factory import (
     build_emotion_model,
     build_llm,
     build_services,
+    build_speech_emotion,
     build_stt,
     build_tts,
     build_two_pass,
@@ -29,6 +30,7 @@ from rawpipe.services.factory import (
 )
 from rawpipe.services.llm import FakeLLM
 from rawpipe.services.omni_engine import FakeOmniSimplexEngine
+from rawpipe.services.speech_emotion import FakeSpeechEmotionModel
 from rawpipe.services.stt import FakeSTT
 from rawpipe.services.tts import KOKORO_TORCH_MODEL, FakeTTS
 
@@ -63,6 +65,7 @@ def test_fake_companion_services_use_an_in_memory_store(tmp_path):
     assert cascade is not None
     assert cascade.companion is not None and cascade.prompt_source is None
     assert isinstance(cascade.emotion, FakeEmotionModel)
+    assert isinstance(cascade.speech_emotion, FakeSpeechEmotionModel)
     assert services.backchannel is not None
     prompt_source, companion = open_prompt_source(services, "u1")
     assert companion is not None and prompt_source is companion
@@ -78,6 +81,15 @@ def test_emotion_model_can_be_disabled_or_reports_a_missing_directory(tmp_path):
         build_emotion_model(ServicesConfig(models_root=tmp_path))
     fake = build_emotion_model(ServicesConfig(models_root=tmp_path, fake=True))
     assert isinstance(fake, FakeEmotionModel)
+
+
+def test_speech_emotion_model_can_be_disabled_or_reports_a_missing_directory(tmp_path):
+    assert build_speech_emotion(ServicesConfig(
+        models_root=tmp_path, companion={"speech_emotion": {"model": "none"}})) is None
+    with pytest.raises(ServiceSetupError, match=model_dirs.SPEECH_EMOTION):
+        build_speech_emotion(ServicesConfig(models_root=tmp_path))
+    fake = build_speech_emotion(ServicesConfig(models_root=tmp_path, fake=True))
+    assert isinstance(fake, FakeSpeechEmotionModel)
 
 
 def test_a_quantized_model_directory_is_only_for_the_vllm_backend(tmp_path, monkeypatch):

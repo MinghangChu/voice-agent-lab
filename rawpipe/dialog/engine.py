@@ -20,6 +20,7 @@ from typing import AsyncIterator, Callable, Protocol, runtime_checkable
 
 from ..core.config import SessionConfig
 from ..core.tracing import TurnTrace
+from ..services.emotion import EmotionResult
 from ..services.llm import ToolRecord
 from .conversation import Conversation
 from .prompt import PromptSource, TurnPrompt
@@ -31,6 +32,7 @@ class Utterance:
 
     pcm: bytes
     text: str | None = None
+    audio_emotion: EmotionResult | None = None
 
 
 @dataclass(frozen=True)

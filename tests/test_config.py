@@ -280,19 +280,25 @@ def test_companion_profile_and_settings_from_yaml_and_cli(tmp_path):
     cfg = load_config(write_config(tmp_path, {
         "general": {"profile": "companion"},
         "companion": {"db": "/tmp/mem.db", "persona": "xiaoman", "top_k": 3, "min_score": 0.4,
-                      "emotion": {"model": "emotion-zh-deberta", "min_confidence": 0.6}},
+                      "emotion": {"model": "emotion-zh-deberta", "min_confidence": 0.6},
+                      "speech_emotion": {"model": "none", "min_confidence": 0.7, "margin": 0.3,
+                                         "max_seconds": 8}},
     }))
     setup = services_config(build_parser(cfg).parse_args(["serve"]), cfg)
     assert setup.profile == "companion"
     assert (setup.companion.db, setup.companion.top_k, setup.companion.min_score) == ("/tmp/mem.db", 3, 0.4)
     assert (setup.companion.emotion.model, setup.companion.emotion.min_confidence) == (
         "emotion-zh-deberta", 0.6)
+    speech = setup.companion.speech_emotion
+    assert (speech.model, speech.min_confidence, speech.margin, speech.max_seconds) == ("none", 0.7, 0.3, 8)
 
     args = build_parser(cfg).parse_args(
-        ["--persona", "other", "--memory-db", "/tmp/cli.db", "--emotion-model", "none", "serve"])
+        ["--persona", "other", "--memory-db", "/tmp/cli.db", "--emotion-model", "none",
+         "--speech-emotion-model", "emotion2vec-plus-base", "serve"])
     setup = services_config(args, cfg)
     assert (setup.companion.persona, setup.companion.db) == ("other", "/tmp/cli.db")
     assert setup.companion.emotion.model == "none"
+    assert setup.companion.speech_emotion.model == "emotion2vec-plus-base"
 
 
 def test_serve_address_from_cli_or_yaml(tmp_path):
@@ -347,6 +353,7 @@ def test_extended_sections_values(tmp_path):
     {"eot": {"fast": "maybe"}},
     {"companion": {"top_k": 0}},
     {"companion": {"emotion": {"min_confidence": 1.5}}},
+    {"companion": {"speech_emotion": {"margin": 1.5}}},
     {"proactive": {"backchannel_interval_sec": 0.1}},
 ])
 def test_extended_out_of_range_is_rejected(tmp_path, data):
@@ -373,7 +380,6 @@ def test_serve_extended_sections_and_cli_override(tmp_path):
     config = session_of(overridden, cfg)
     assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=0.7, min_dbfs=-30.0)
     assert (config.splitter.first_max, config.splitter.soft_min) == (12, 1)
-
 
 def test_e2e_route_and_settings(tmp_path):
     cfg = load_config(write_config(tmp_path, {

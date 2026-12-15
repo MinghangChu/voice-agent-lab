@@ -27,7 +27,7 @@ class FakeCompanion:
     def __init__(self, traces: dict[str, dict] | None = None):
         self.traces = traces or {}
 
-    async def for_turn(self, user_text, recent) -> TurnPrompt:
+    async def for_turn(self, user_text, recent, *, audio_emotion=None) -> TurnPrompt:
         return TurnPrompt("你是小满。", self.traces.get(user_text, {}))
 
     async def finish(self, conversation, session) -> FinishReport:

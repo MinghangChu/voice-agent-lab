@@ -1,8 +1,9 @@
 # 陪伴助手演示配置：AWQ vLLM + 语义端点 + 情绪 + 主动开场 + 附和。
 # 用法：python -m rawpipe serve --config configs/companion.demo.yaml
 # 前提：vLLM 独立环境（docs/vLLM可行性验证.md）、AWQ 权重、VoxTurn 模型、
-#       bge-small-zh-v1.5 和 emotion-zh-bert 都已下载。
-# 显存：vLLM 0.6 × 11GB ≈ 6.6GB，TTS 约 0.6GB，端点模型约 1.46GB，情绪模型约 0.2GB，合计约 8.9GB。
+#       bge-small-zh-v1.5、emotion-zh-bert 和 emotion2vec-plus-base 都已下载。
+# 显存：vLLM 0.6 × 11GB ≈ 6.6GB，TTS 约 0.6GB，端点模型约 1.46GB，情绪模型约 0.2GB，
+#       语音情绪模型约 0.38GB，合计约 9.3GB。
 
 models:
   root: /root/autodl-tmp/voice-agent-models
@@ -99,3 +100,9 @@ companion:
     min_confidence: 0.5
     secondary_threshold: 0.25
     crisis_guard: true
+  speech_emotion:
+    model: emotion2vec-plus-base
+    device: cuda
+    min_confidence: 0.6
+    margin: 0.2
+    max_seconds: 10

@@ -30,6 +30,12 @@ from ..endpointing.vad import VAD
 from .embeddings import TextEmbedder, fake_text_embedder
 from .emotion import EMOTION_MODELS, EmotionModel, FakeEmotionModel, HuggingFaceEmotionModel
 from .llm import LLM
+from .speech_emotion import (
+    SPEECH_EMOTION_MODELS,
+    Emotion2VecModel,
+    FakeSpeechEmotionModel,
+    SpeechEmotionModel,
+)
 from .tts import Backchannel, Filler
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
@@ -237,6 +243,18 @@ def build_agent(config: ServicesConfig, llm: LLM, embedder: TextEmbedder | None 
                  kb=build_kb(config, embedder if embedder is not None else build_embedder(config)))
 
 
+def _resolve_model_device(device: str, label: str) -> str:
+    if device not in ("auto", "cuda"):
+        return device
+    import torch
+
+    if not torch.cuda.is_available():
+        if device == "cuda":
+            print(f"[{label}] CUDA 不可用，回退 CPU", file=sys.stderr)
+        return "cpu"
+    return "cuda"
+
+
 def build_emotion_model(config: ServicesConfig) -> EmotionModel | None:
     settings = config.companion.emotion
     if settings.model == "none":
@@ -247,17 +265,25 @@ def build_emotion_model(config: ServicesConfig) -> EmotionModel | None:
     if spec is None:
         raise ServiceSetupError(f"没有这个情绪模型：{settings.model}")
     require_models(config.models_root, spec.dir_name)
-    device = settings.device
-    if device in ("auto", "cuda"):
-        import torch
-        if device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        elif not torch.cuda.is_available():
-            print("[情绪模型] CUDA 不可用，回退 CPU", file=sys.stderr)
-            device = "cpu"
+    device = _resolve_model_device(settings.device, "情绪模型")
     return _load("情绪模型", lambda: HuggingFaceEmotionModel(
         config.models_root / spec.dir_name, spec, device=device,
         secondary_threshold=settings.secondary_threshold))
+
+
+def build_speech_emotion(config: ServicesConfig) -> SpeechEmotionModel | None:
+    settings = config.companion.speech_emotion
+    if settings.model == "none":
+        return None
+    if config.fake:
+        return FakeSpeechEmotionModel()
+    spec = SPEECH_EMOTION_MODELS.get(settings.model)
+    if spec is None:
+        raise ServiceSetupError(f"没有这个语音情绪模型：{settings.model}")
+    require_models(config.models_root, spec.dir_name)
+    device = _resolve_model_device(settings.device, "语音情绪模型")
+    return _load("语音情绪模型", lambda: Emotion2VecModel(
+        config.models_root / spec.dir_name, device=device, max_seconds=settings.max_seconds))
 
 
 def build_companion(config: ServicesConfig, llm: LLM, embedder: TextEmbedder,
@@ -306,10 +332,12 @@ def build_services(config: ServicesConfig) -> Services:
     tts = build_tts(config)
     companion: CompanionBackend | None = None
     emotion: EmotionModel | None = None
+    speech_emotion: SpeechEmotionModel | None = None
     backchannel: Backchannel | None = None
     if config.profile == "companion":
         embedder = build_embedder(config, config.companion.embedding_model)
         emotion = build_emotion_model(config)
+        speech_emotion = build_speech_emotion(config)
         companion = build_companion(config, llm, embedder, emotion)
         backchannel = Backchannel(tts)
         agent = Agent(llm)
@@ -325,6 +353,6 @@ def build_services(config: ServicesConfig) -> Services:
         filler = None
     engine = CascadeEngine(stt=build_stt(config), llm=llm, tts=tts, agent=agent,
                            two_pass=build_two_pass(config), filler=filler, prompt_source=prompt_source,
-                           companion=companion, emotion=emotion,
+                           companion=companion, emotion=emotion, speech_emotion=speech_emotion,
                            backchannel=backchannel)
     return Services(vad=build_vad(config), engine=engine, eot=build_eot(config), backchannel=backchannel)

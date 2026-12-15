@@ -134,6 +134,16 @@ class EmotionSettings(_Model):
     crisis_guard: bool = Field(default=True, description="显式自伤表达时切换到危机策略")
 
 
+class SpeechEmotionSettings(_Model):
+    """陪伴场景的语音情绪分类器参数。"""
+
+    model: Literal["none", "emotion2vec-plus-base"] = "emotion2vec-plus-base"
+    device: Literal["cuda", "cpu", "auto"] = "cuda"
+    min_confidence: float = Field(default=0.6, ge=0.0, le=1.0, description="语音情绪低于它不覆盖文本")
+    margin: float = Field(default=0.2, ge=0.0, le=1.0, description="语音情绪主类至少要高出 neutral 这么多")
+    max_seconds: float = Field(default=10.0, ge=0.1, description="最多分析最近多少秒的音频")
+
+
 class CompanionSettings(_Model):
     """陪伴场景：人设、记忆库和检索参数。"""
 
@@ -149,6 +159,7 @@ class CompanionSettings(_Model):
     dedupe_score: float = Field(default=0.93, ge=0.0, le=1.0, description="同 kind 记忆去重的余弦阈值")
     extract_chars: int = Field(default=12000, ge=1000, description="交给抽取器的对话字符上限")
     emotion: EmotionSettings = Field(default_factory=EmotionSettings)
+    speech_emotion: SpeechEmotionSettings = Field(default_factory=SpeechEmotionSettings)
 
     @field_validator("db", "persona_dir")
     @classmethod
@@ -407,6 +418,15 @@ class EmotionConfig(_Section):
     crisis_guard: bool | None = Field(default=None, description="显式自伤表达时切换到危机策略")
 
 
+class SpeechEmotionConfig(_Section):
+    model: Literal["none", "emotion2vec-plus-base"] | None = Field(
+        default=None, description="语音情绪模型；none 表示关闭，等价于 --speech-emotion-model")
+    device: Literal["cuda", "cpu", "auto"] | None = Field(default=None, description="语音情绪模型设备")
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="语音情绪置信度门槛")
+    margin: float | None = Field(default=None, ge=0.0, le=1.0, description="语音情绪高出 neutral 的最小差值")
+    max_seconds: float | None = Field(default=None, ge=0.1, description="最多分析最近多少秒的音频")
+
+
 class CompanionConfig(_Section):
     db: str | None = Field(default=None, description="记忆库路径；等价于 --memory-db")
     persona: str | None = Field(default=None, description="默认人设 id；等价于 --persona")
@@ -420,6 +440,7 @@ class CompanionConfig(_Section):
     dedupe_score: float | None = Field(default=None, ge=0.0, le=1.0, description="同 kind 记忆去重的余弦阈值")
     extract_chars: int | None = Field(default=None, ge=1000, description="交给抽取器的对话字符上限")
     emotion: EmotionConfig = Field(default_factory=EmotionConfig)
+    speech_emotion: SpeechEmotionConfig = Field(default_factory=SpeechEmotionConfig)
 
     @field_validator("db", "persona_dir")
     @classmethod

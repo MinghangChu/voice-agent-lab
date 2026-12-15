@@ -31,6 +31,7 @@
 | 知识库检索（W4，可选） | bge-small-zh-v1.5（95MB，CPU），只在 `--profile support` 时加载 |
 | 长期记忆检索（陪伴，可选） | 同一个 bge-small-zh-v1.5（95MB，CPU），只在 `--profile companion` 时加载 |
 | 情绪分类（陪伴，可选） | `emotion-zh-bert`（409MB，BERT-base）或 `emotion-zh-deberta`（1.1GB，mDeBERTa-v3-base），`download_models.py --only emotion-zh-bert` |
+| 语音情绪（陪伴，可选） | `emotion2vec-plus-base`（93M 参数，权重 1.12GB，FunASR 离线加载，GPU 约 0.38GB），`download_models.py --only emotion2vec-base` |
 | 运行环境 | Python 3.10，项目内独立虚拟环境 `.venv`；模型在 `/root/autodl-tmp/voice-agent-models/` |
 
 ```
@@ -53,7 +54,8 @@ voice-agent-lab/
 │   ├── services/            模型适配与服务工厂
 │   │   ├── factory.py       服务的构造工厂：按参数建出识别、生成、合成、端点检测等服务
 │   │   ├── embeddings.py    文本向量编码器；知识库和长期记忆共用
-│   │   ├── emotion.py       情绪分类模型适配；标签归一化
+│   │   ├── emotion.py       文本情绪分类模型适配；标签归一化
+│   │   ├── speech_emotion.py 语音情绪模型适配（emotion2vec_plus_base）
 │   │   ├── stt.py           STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   │   ├── llm.py           LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析
 │   │   ├── vllm_client.py   vLLM 管道后端
@@ -68,6 +70,7 @@ voice-agent-lab/
 │   │   ├── prompt.py        人设 + 关系 + 记忆提示词
 │   │   ├── extract.py       会话结束抽取（remember 工具）
 │   │   ├── empathy.py       情绪→共情策略、最小危机守卫
+│   │   ├── emotion_fusion.py 文本/语音情绪融合规则
 │   │   └── service.py       打开用户、每轮检索/情绪、会话结束整理
 │   ├── dialog/              会话与回复编排
 │   │   ├── session.py       W2：连续会话、状态机、打断；路线 1/2 共用
@@ -420,10 +423,11 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
 
 ```bash
 python scripts/download_models.py --only emotion-zh-bert
+python scripts/download_models.py --only emotion2vec-base
 python -m rawpipe --profile companion session 你的录音1.wav --user demo
 python -m rawpipe --profile companion session 你的录音2.wav --user demo
 python -m rawpipe --profile companion --config configs/companion.yaml serve
-python -m rawpipe serve --config configs/companion.demo.yaml   # 演示：AWQ + EOT + 主动开场 + 附和
+python -m rawpipe serve --config configs/companion.demo.yaml   # 演示：AWQ + EOT + 主动开场 + 附和 + 语音情绪
 python -m rawpipe memory --user demo list
 python -m rawpipe memory --user demo forget <id>
 python -m rawpipe memory --user demo clear --yes
@@ -433,13 +437,14 @@ python -m rawpipe eval-emotion --set data/emotion
 ```
 
 - 同一个 `--user` 跨会话共享记忆；不同 `--user` 互相隔离。浏览器页面把 `user_id` 存在 localStorage。
-- 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭），按情绪选共情策略和语速；
-  显式自伤表达会切到危机策略。语音副语言和情感 TTS 还没接。
+- 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭）和语音情绪分类
+  （`--speech-emotion-model` 选模型，`none` 关闭），两路结果融合后按情绪选共情策略和语速；
+  显式自伤表达会切到危机策略。语音情绪见 [docs/陪伴助手-情绪与共情.md](docs/陪伴助手-情绪与共情.md)。
 - 演示配置打开主动开场和用户说话时的短附和（`proactive.*`）；普通配置默认关闭。
   演示步骤和验收清单见 [docs/演示脚本.md](docs/演示脚本.md)。
 - `--fake` 时记忆库用内存、抽取关闭，不落盘。
 - 抽取出错会记在会话的 `extract_status` 里并打印，不会写入半套记忆。
-- 这一版的关系阶段由会话次数派生；情绪、主动搭话、声纹和情感 TTS 还没接。
+- 这一版的关系阶段由会话次数派生；声纹和情感 TTS 还没接。
 - 换了记忆库的向量模型以后先运行 `memory reindex`；字段、流程和已知限制见
   [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)。
 

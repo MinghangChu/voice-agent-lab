@@ -4,14 +4,16 @@
 会话状态机只通过 EngineSession 接口调用。行为与重构前保持一致。
 """
 
+import asyncio
 from dataclasses import dataclass
 from typing import AsyncIterator, Sequence
 
 from ..companion.service import CompanionBackend
 from ..core.config import SessionConfig
 from ..core.tracing import TraceEvent, TurnTrace, now
-from ..services.emotion import EmotionModel
+from ..services.emotion import EmotionModel, EmotionResult
 from ..services.llm import LLM, Message, ToolRecord
+from ..services.speech_emotion import SpeechEmotionModel
 from ..services.stt import STT, OfflineSTT
 from ..services.tts import TTS, Backchannel, Filler
 from .agent import Agent, Retrieved, ToolCalled, ToolCallStarted
@@ -36,6 +38,7 @@ class CascadeEngine:
     prompt_source: PromptSource | None = None
     companion: CompanionBackend | None = None
     emotion: EmotionModel | None = None
+    speech_emotion: SpeechEmotionModel | None = None
     backchannel: Backchannel | None = None
     supports_proactive = True
 
@@ -87,24 +90,37 @@ class CascadeSession:
 
     async def prepare_utterance(self, utterance: Utterance, *, trace: TurnTrace) -> Utterance:
         two_pass = self.engine.two_pass
+        speech_emotion = self.engine.speech_emotion
         text = utterance.text or ""
-        if two_pass is not None and text.strip() and utterance.pcm:
-            # 第二遍：离线模型看完整句话。放在状态机里跑而不是监听 worker 里，
-            # 这样等它的这 100ms 里 VAD 照样在判开口，新的 speech_start 只是排队等着
-            t0 = now()
-            alt = await two_pass.recognize(utterance.pcm)
-            trace.busy("stt2", now() - t0)
-            trace.mark(TraceEvent.ASR_2PASS)
-            trace.text["asr_2pass_ms"] = round((now() - t0) * 1000, 1)
-            trace.text["asr_1pass"] = text
-            if alt.strip():
-                text = alt
-            else:
+
+        async def finish_asr() -> str:
+            if two_pass is not None and text.strip() and utterance.pcm:
+                # 第二遍：离线模型看完整句话。放在状态机里跑而不是监听 worker 里，
+                # 这样等它的这 100ms 里 VAD 照样在判开口，新的 speech_start 只是排队等着
+                t0 = now()
+                alt = await two_pass.recognize(utterance.pcm)
+                trace.busy("stt2", now() - t0)
+                trace.mark(TraceEvent.ASR_2PASS)
+                trace.text["asr_2pass_ms"] = round((now() - t0) * 1000, 1)
+                trace.text["asr_1pass"] = text
+                if alt.strip():
+                    return alt
                 trace.text["asr_2pass_note"] = "第二遍没有结果，保留流式结果"
+            return text
+
+        async def classify_audio() -> EmotionResult | None:
+            if speech_emotion is None or not text.strip() or not utterance.pcm:
+                return None
+            t0 = now()
+            result = await asyncio.to_thread(speech_emotion.classify, utterance.pcm)
+            trace.busy("speech_emotion", now() - t0)
+            return result
+
+        text, audio_emotion = await asyncio.gather(finish_asr(), classify_audio())
         trace.text["asr_text"] = text
         trace.text["n_user_chars"] = len(text)
         trace.mark(TraceEvent.ASR_FINAL)
-        return Utterance(pcm=utterance.pcm, text=text)
+        return Utterance(pcm=utterance.pcm, text=text, audio_emotion=audio_emotion)
 
     async def cancel(self) -> None:
         # 级联的线程靠 ctx.stop 停止开关退出，不需要额外取消服务端任务
@@ -114,7 +130,8 @@ class CascadeSession:
                     conversation: Conversation, should_stop: StopCheck,
                     tool_log: list[ToolRecord]) -> AsyncIterator[ReplyAudio]:
         async for chunk in self._reply_stream(utterance.text or "", trace, config, conversation,
-                                               should_stop, tool_log, turn_prompt=None):
+                                               should_stop, tool_log, turn_prompt=None,
+                                               audio_emotion=utterance.audio_emotion):
             yield chunk
 
     async def reply_proactive(self, turn_prompt: TurnPrompt, *, trace: TurnTrace, config: SessionConfig,
@@ -127,7 +144,8 @@ class CascadeSession:
     async def _reply_stream(self, prompt: str, trace: TurnTrace, config: SessionConfig,
                             conversation: Conversation, should_stop: StopCheck,
                             tool_log: list[ToolRecord], *,
-                            turn_prompt: TurnPrompt | None) -> AsyncIterator[ReplyAudio]:
+                            turn_prompt: TurnPrompt | None,
+                            audio_emotion: EmotionResult | None = None) -> AsyncIterator[ReplyAudio]:
         engine = self.engine
         trace.text["prompt"] = prompt
         splitter = SentenceSplitter(first_max=config.splitter.first_max, soft_min=config.splitter.soft_min,
@@ -135,7 +153,7 @@ class CascadeSession:
         history = conversation.recent(config.history_turns)
         t0_prompt = now()
         if turn_prompt is None:
-            turn_prompt = await self.prompt_source.for_turn(prompt, history)
+            turn_prompt = await self.prompt_source.for_turn(prompt, history, audio_emotion=audio_emotion)
         for stage, seconds in turn_prompt.timings.items():
             trace.busy(stage, seconds)
         if turn_prompt.trace:

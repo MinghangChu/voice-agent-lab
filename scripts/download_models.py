@@ -11,6 +11,7 @@
     python scripts/download_models.py --only kb-embedding      # W4：知识库检索模型，95MB
     python scripts/download_models.py --only emotion-zh-bert   # 陪伴：中文情绪分类（BERT-base，409MB）
     python scripts/download_models.py --only emotion-zh-deberta # 陪伴：中文情绪分类（mDeBERTa，1.1GB）
+    python scripts/download_models.py --only emotion2vec-base    # 陪伴：中文语音情绪（emotion2vec+ base，1.1GB）
 环境变量 RAWPIPE_MODELS_DIR 可改存放目录（默认 /root/autodl-tmp/voice-agent-models）。
 
 已下载且大小一致的文件会跳过，中断后重跑即可续传。
@@ -48,6 +49,7 @@ TORCH_TTS_V11_REPO = "hexgrad/Kokoro-82M-v1.1-zh"   # 中文专项：100 个中�
 BGE_REPO = "BAAI/bge-small-zh-v1.5"                 # W4：知识库检索用的中文向量模型（CPU）
 EMOTION_BERT_REPO = "LXDaugh/chinese-6-emotion-model"        # 陪伴：中文 6 类文本情绪（BERT-base，409MB）
 EMOTION_DEBERTA_REPO = "Johnson8187/Chinese-Emotion-Small"   # 陪伴：中文 8 类语调（mDeBERTa-v3-base，1.1GB）
+EMOTION2VEC_REPO = "emotion2vec/emotion2vec_plus_base"       # 陪伴：语音情绪（FunASR，model.pt 1.1GB）
 
 # 名称 -> (存放子目录, [(远端路径, 下载地址)])
 GROUPS = {
@@ -67,6 +69,10 @@ GROUPS = {
     "kb-embedding": ("bge-small-zh-v1.5", lambda p: f"{HF}/{BGE_REPO}/resolve/main/{quote(p)}"),
     "emotion-zh-bert": ("emotion-zh-bert", lambda p: f"{HF}/{EMOTION_BERT_REPO}/resolve/main/{quote(p)}"),
     "emotion-zh-deberta": ("emotion-zh-deberta", lambda p: f"{HF}/{EMOTION_DEBERTA_REPO}/resolve/main/{quote(p)}"),
+    "emotion2vec-base": (
+        "emotion2vec-plus-base",
+        lambda p: f"{HF}/{EMOTION2VEC_REPO}/resolve/main/{quote(p)}?download=true",
+    ),
 }
 
 
@@ -172,6 +178,9 @@ def list_files(name: str) -> list[tuple[str, int]]:
         wanted = {"added_tokens.json", "config.json", "model.safetensors", "spm.model",
                   "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json"}
         listing = [(p, s) for p, s in hf_files(EMOTION_DEBERTA_REPO) if p in wanted]
+    elif name == "emotion2vec-base":
+        wanted = {"model.pt", "config.yaml", "configuration.json", "tokens.txt", "example/test.wav"}
+        listing = [(p, s) for p, s in hf_files(EMOTION2VEC_REPO) if p in wanted]
     elif name in ("asr-2pass-sensevoice", "asr-2pass-paraformer"):
         # 只要 int8 的离线模型、词表和许可证，不要 fp32 的 model.onnx（860MB 以上）
         repo = ASR2_SENSEVOICE_REPO if name == "asr-2pass-sensevoice" else ASR2_PARAFORMER_REPO

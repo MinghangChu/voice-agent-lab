@@ -73,14 +73,19 @@ def services_config(args: argparse.Namespace, cfg: RawpipeConfig | None) -> Serv
              if name in ServicesConfig.model_fields and value is not None}
     companion = dict(values.get("companion", {}))
     emotion = dict(companion.get("emotion", {}))
+    speech_emotion = dict(companion.get("speech_emotion", {}))
     if (persona := getattr(args, "persona", None)) is not None:
         companion["persona"] = persona
     if (memory_db := getattr(args, "memory_db", None)) is not None:
         companion["db"] = memory_db
     if (emotion_model := getattr(args, "emotion_model", None)) is not None:
         emotion["model"] = emotion_model
+    if (speech_emotion_model := getattr(args, "speech_emotion_model", None)) is not None:
+        speech_emotion["model"] = speech_emotion_model
     if emotion:
         companion["emotion"] = emotion
+    if speech_emotion:
+        companion["speech_emotion"] = speech_emotion
     if companion:
         values["companion"] = companion
     if "profile" not in values and (fallback := getattr(args, "profile_eval", None)):

@@ -13,6 +13,7 @@ from ..dialog.prompt import SpeechStyle, TurnPrompt
 from ..services.embeddings import QUERY_PREFIX, TextEmbedder, normalized
 from ..services.emotion import EmotionModel, EmotionResult
 from ..services.llm import Message
+from .emotion_fusion import fuse_emotions
 from .empathy import select_strategy
 from .extract import ExtractionError, Extractor
 from .models import FinishReport, Memory, Persona, SessionInfo, UserRecord, UserSnapshot
@@ -25,6 +26,18 @@ USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 class CompanionError(ValueError):
     """用户 id 或人设不合法。"""
+
+
+def emotion_summary(result: EmotionResult | None) -> dict[str, Any] | None:
+    """trace 里的一路情绪原始结果；关闭时返回 None。"""
+    if result is None:
+        return None
+    return {
+        "label": result.label,
+        "confidence": result.confidence,
+        "secondary": list(result.secondary),
+        "scores": result.scores,
+    }
 
 
 def render_transcript(conversation: Conversation) -> str:
@@ -99,7 +112,8 @@ class Companion:
         self._emotion = emotion
         self._emotion_history: list[EmotionResult] = []
 
-    async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt:
+    async def for_turn(self, user_text: str, recent: Sequence[Message], *,
+                       audio_emotion: EmotionResult | None = None) -> TurnPrompt:
         query = self._query(user_text, recent)
 
         async def encode_memory() -> tuple[np.ndarray, float]:
@@ -114,16 +128,25 @@ class Companion:
             result = await asyncio.to_thread(self._emotion.classify, user_text)
             return result, now() - started
 
-        (vector, memory_ms), (emotion, emotion_ms) = await asyncio.gather(encode_memory(), classify_emotion())
+        (vector, memory_ms), (text_emotion, emotion_ms) = await asyncio.gather(encode_memory(), classify_emotion())
         relevant = self._rank(vector)
-        if emotion is None:
+        fused = fuse_emotions(
+            text_emotion, audio_emotion,
+            text_min_confidence=self._settings.emotion.min_confidence,
+            audio_min_confidence=self._settings.speech_emotion.min_confidence,
+            audio_margin=self._settings.speech_emotion.margin,
+        )
+        if fused.result is None:
             strategy_trace: dict[str, Any] = {"disabled": True}
             guidance = ""
             speech = SpeechStyle()
         else:
+            emotion = fused.result
+            threshold = (self._settings.speech_emotion.min_confidence
+                         if fused.source == "audio" else self._settings.emotion.min_confidence)
             strategy = select_strategy(
                 emotion, self._emotion_history, text=user_text,
-                min_confidence=self._settings.emotion.min_confidence,
+                min_confidence=threshold,
                 crisis_guard=self._settings.emotion.crisis_guard)
             self._emotion_history.append(emotion)
             self._emotion_history = self._emotion_history[-3:]
@@ -134,16 +157,18 @@ class Companion:
                 "scores": emotion.scores,
                 "strategy": strategy.name,
                 "risk": strategy.risk,
-                "low_confidence": (emotion.label != "neutral"
-                                   and emotion.confidence < self._settings.emotion.min_confidence),
+                "low_confidence": (emotion.label != "neutral" and emotion.confidence < threshold),
                 "speed": strategy.speed,
+                "source": fused.source,
+                "text": emotion_summary(text_emotion),
+                "audio": emotion_summary(audio_emotion),
             }
             guidance = strategy.guidance
             speech = SpeechStyle(speed=strategy.speed)
         built = build_prompt(self.persona, self.user, self.snapshot.pinned, self.snapshot.summary,
                              relevant, max_chars=self._settings.max_chars,
                              max_pinned=self._settings.max_pinned,
-                             emotion=emotion, emotion_guidance=guidance)
+                             emotion=fused.result, emotion_guidance=guidance)
         scores = {memory.id: score for memory, score in relevant}
         trace = {
             "used": [{"id": memory.id, "kind": memory.kind, "score": round(scores.get(memory.id, 0.0), 3)}

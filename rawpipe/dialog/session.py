@@ -605,7 +605,8 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.played = 0
                     ctx.filler_frames = 0
                     ctx.stop = asyncio.Event()                 # 新的回复配一个新的标志位
-                    reply_utterance = Utterance(pcm=utterance.pcm, text=prompt) if prompt is not None else utterance
+                    reply_utterance = (Utterance(pcm=utterance.pcm, text=prompt, audio_emotion=utterance.audio_emotion)
+                                       if prompt is not None else utterance)
 
                     def stream(should_stop, u=reply_utterance, tr=trace):
                         return engine.reply(u, trace=tr, config=config, conversation=conversation,

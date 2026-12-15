@@ -59,6 +59,8 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap.add_argument("--memory-db", help="陪伴场景的 SQLite 记忆库路径（默认 data/companion/memory.db）")
     ap.add_argument("--emotion-model", choices=["none", "emotion-zh-bert", "emotion-zh-deberta"],
                     help="陪伴场景的情绪分类模型（默认 emotion-zh-bert；none 表示关闭）")
+    ap.add_argument("--speech-emotion-model", choices=["none", "emotion2vec-plus-base"],
+                    help="陪伴场景的语音情绪模型（默认 emotion2vec-plus-base；none 表示关闭）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("check", help="单独验证一个模块")

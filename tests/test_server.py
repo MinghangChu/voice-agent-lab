@@ -54,7 +54,7 @@ class FakeCompanion:
         self.persona = SimpleNamespace(name="小满", voice=SimpleNamespace(speaker=None))
         self.finished = []
 
-    async def for_turn(self, user_text, recent) -> TurnPrompt:
+    async def for_turn(self, user_text, recent, *, audio_emotion=None) -> TurnPrompt:
         return TurnPrompt("你是小满。")
 
     async def finish(self, conversation, session) -> FinishReport:

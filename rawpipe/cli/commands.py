@@ -199,7 +199,10 @@ def cmd_session(args: argparse.Namespace) -> None:
 
     print()
     for r in records:
-        line = f"第 {r.turn_id} 轮：识别 {r.text.get('asr_text', '')!r}"
+        if r.text.get("proactive"):
+            line = f"第 {r.turn_id} 轮：主动开场"
+        else:
+            line = f"第 {r.turn_id} 轮：识别 {r.text.get('asr_text', '')!r}"
         if r.text.get("interrupted"):
             info = r.text["interrupt"]
             line += f"  【被打断】播出去 {info['reply_spoken']!r}，清掉 {info['dropped_sec']}s"
@@ -513,6 +516,7 @@ def session_config(args: argparse.Namespace, cfg: RawpipeConfig | None, lang: st
         "max_utterance_sec": args.max_utterance_sec, "preroll_sec": args.preroll_sec,
         "entity_hold": args.entity_hold, "entity_silence_sec": args.entity_silence_sec,
         "history_turns": args.history_turns,
+        "proactive": _given({"opener": args.proactive_opener, "backchannel": args.backchannel}),
         "guard": guard,
         "eot_policy": _given({"pause_sec": args.eot_pause, "recheck_sec": args.eot_recheck,
                               "threshold": args.eot_threshold}),

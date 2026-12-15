@@ -46,6 +46,11 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `splitter.first_max` | `--first-max` | `null`（中文 24，英语 16） |
 | `splitter.soft_min` | `--soft-min` | `2` |
 | `dialogue.history_turns` | `--history-turns` | `8`（发给模型的历史轮数） |
+| `proactive.opener` | `--proactive-opener` | `false`（新会话开始时助手先开口） |
+| `proactive.opener_delay_sec` | — | `0.6`（开场前等用户开口的秒数） |
+| `proactive.backchannel` | `--backchannel` | `false`（用户说话期间播短附和） |
+| `proactive.backchannel_after_sec` | — | `1.2` |
+| `proactive.backchannel_interval_sec` | — | `2.5` |
 | `companion.db` | `--memory-db` | `data/companion/memory.db`（SQLite 记忆库） |
 | `companion.persona` | `--persona` | `xiaoman`（新用户第一次会话的默认人设） |
 | `companion.persona_dir` | — | `configs/personas` |
@@ -102,4 +107,5 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `support.zh.yaml` | W4 售后助手：`general.profile: support`，二次识别建议开启 |
 | `support.vllm.yaml` | 同上，再加 `llm.backend: vllm`（需要 vLLM 环境，见 docs/vLLM可行性验证.md） |
 | `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存）；写出全部可配置项，可当完整模板 |
-| `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口 |
+| `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、情绪模型 |
+| `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 |

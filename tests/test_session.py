@@ -13,17 +13,17 @@ import pytest
 from pydantic import BaseModel
 
 from rawpipe.audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
-from rawpipe.core.config import BargeGuard, EOTPolicy, SessionConfig
+from rawpipe.core.config import BargeGuard, EOTPolicy, ProactiveSettings, SessionConfig
 from rawpipe.dialog.agent import Agent
 from rawpipe.dialog.conversation import Conversation
-from rawpipe.dialog.prompt import StaticPrompt
-from rawpipe.dialog.session import run_session
+from rawpipe.dialog.prompt import SpeechStyle, StaticPrompt, TurnPrompt
+from rawpipe.dialog.session import PROACTIVE_PROMPT, run_session
 from rawpipe.dialog.tools import Tool
 from rawpipe.endpointing.vad import FakeVAD
 from rawpipe.services.factory import Services
 from rawpipe.services.llm import FakeLLM, ToolCall, ToolCallStarted
 from rawpipe.services.stt import FakeSTT
-from rawpipe.services.tts import FILLER_TEXT, FakeTTS, Filler
+from rawpipe.services.tts import FILLER_TEXT, Backchannel, FakeTTS, Filler
 
 TEXT1 = "你好，请介绍一下你自己。"
 TEXT2 = "那打断是怎么做的？"
@@ -74,10 +74,12 @@ class TaggedTTS(FakeTTS):
         super().__init__(synth_delay=0.01, sec_per_char=0.2)
         self.n_sentences = 0
         self.texts: list[str] = []
+        self.speeds: list[float | None] = []
 
-    async def synthesize(self, text: str, should_stop=None):
+    async def synthesize(self, text: str, *, speed: float | None = None, should_stop=None):
         self.n_sentences += 1
         self.texts.append(text)
+        self.speeds.append(speed)
         await asyncio.sleep(0.01)
         f = frame(self.n_sentences * 100)
         for _ in range(max(1, int(len(text) * self.sec_per_char / PLAY_FRAME_SEC))):
@@ -141,7 +143,7 @@ class Src:
 
 
 def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None,
-       conversation=None, tools=(), filler=None, prompt_source=None, **config_kw):
+       conversation=None, tools=(), filler=None, prompt_source=None, backchannel=None, **config_kw):
     """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。
 
     config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口；tools 是这一轮能调用的工具。
@@ -151,7 +153,7 @@ def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, e
 
     async def main():
         services = Services(stt, llm, tts, FakeVAD(segments), agent=Agent(llm, tools), two_pass=two_pass, eot=eot,
-                            filler=filler)
+                            filler=filler, backchannel=backchannel)
         config = SessionConfig(**{"min_silence_sec": 0.6, **config_kw})
         if guard is not None:
             config.guard = guard
@@ -653,7 +655,10 @@ def test_prompt_timings_and_context_land_in_the_turn():
     class TimedPrompt:
         async def for_turn(self, user_text, recent):
             return TurnPrompt("你是语音助手。", {"emotion": {"strategy": "sad"}},
-                              {"emotion": 0.012, "memory": 0.003})
+                              {"emotion": 0.012, "memory": 0.003}, SpeechStyle(speed=0.92))
+
+        async def opener(self, recent):
+            return None
 
     async def frames():
         for _ in range(nf(0.96)):
@@ -666,6 +671,87 @@ def test_prompt_timings_and_context_land_in_the_turn():
     assert record["busy_ms"]["emotion"] == pytest.approx(12.0, abs=0.1)
     assert record["busy_ms"]["memory"] == pytest.approx(3.0, abs=0.1)
     assert record["prompt_context"]["emotion"]["strategy"] == "sad"
+    assert tts.speeds and set(tts.speeds) == {0.92}
+
+
+def test_proactive_opener_speaks_first_when_user_is_silent():
+    hook = Hook()
+
+    class OpenerPrompt:
+        def __init__(self, result):
+            self.result = result
+            self.opener_calls = 0
+
+        async def for_turn(self, user_text, recent):
+            return TurnPrompt("你是语音助手。")
+
+        async def opener(self, recent):
+            self.opener_calls += 1
+            return self.result
+
+    async def frames():
+        for _ in range(nf(0.5)):
+            yield frame(0)
+        await hook.wait("play_done", 1)
+
+    stt, llm, tts = services([TEXT1], reply="嗨，今天怎么样？")
+    prompt_source = OpenerPrompt(TurnPrompt("你是语音助手。", {"opener": True}))
+    conv = Conversation()
+    records = go(frames(), [], stt, llm, tts, GateSink(), hook, conversation=conv,
+                 prompt_source=prompt_source,
+                 proactive=ProactiveSettings(opener=True, opener_delay_sec=0.0))
+    record = records[0]
+    assert record["proactive"] is True and record["reply_raw"] == "嗨，今天怎么样？"
+    assert record["prompt"] == PROACTIVE_PROMPT
+    assert prompt_source.opener_calls == 1
+    assert [m["role"] for m in conv.messages] == ["assistant"]
+    assert conv.messages[0]["content"] == "嗨，今天怎么样？"
+
+
+def test_proactive_opener_is_skipped_when_user_speaks_first():
+    class OpenerPrompt:
+        def __init__(self):
+            self.opener_calls = 0
+
+        async def for_turn(self, user_text, recent):
+            return TurnPrompt("你是语音助手。")
+
+        async def opener(self, recent):
+            self.opener_calls += 1
+            return TurnPrompt("你是语音助手。")
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    prompt_source = OpenerPrompt()
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(),
+                 prompt_source=prompt_source,
+                 proactive=ProactiveSettings(opener=True, opener_delay_sec=0.2))
+    assert prompt_source.opener_calls == 0
+    assert len(records) == 1 and not records[0].get("proactive")
+
+
+def test_backchannel_plays_during_user_speech_and_is_traced():
+    async def frames():
+        for _ in range(nf(1.0)):
+            yield frame(3000)
+            await asyncio.sleep(0.01)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    clips = Backchannel(tts)
+    record = go(frames(), [(0.0, 1.0)], stt, llm, tts, GateSink(), Hook(),
+                 backchannel=clips,
+                 proactive=ProactiveSettings(backchannel=True, backchannel_after_sec=0.0,
+                                             backchannel_interval_sec=0.5))[0]
+    assert record["backchannel"] >= 1
+    assert any(text in ("嗯。", "嗯嗯。", "我在听。", "然后呢？") for text in tts.texts)
+    assert record["reply_raw"]
 
 
 def test_llm_receives_the_previous_turns():

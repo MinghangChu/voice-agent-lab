@@ -31,6 +31,11 @@ dialogue:
   # vLLM 2048 上下文时用 6；local 或 AWQ 4096 可以用 8-10。
   history_turns: 8
 
+proactive:
+  # 普通陪伴配置默认关闭；演示配置 configs/companion.demo.yaml 打开。
+  opener: false
+  backchannel: false
+
 splitter:
   first_max: 24
   soft_min: 2

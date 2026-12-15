@@ -414,6 +414,7 @@ python scripts/download_models.py --only emotion-zh-bert
 python -m rawpipe --profile companion session 你的录音1.wav --user demo
 python -m rawpipe --profile companion session 你的录音2.wav --user demo
 python -m rawpipe --profile companion --config configs/companion.yaml serve
+python -m rawpipe serve --config configs/companion.demo.yaml   # 演示：AWQ + EOT + 主动开场 + 附和
 python -m rawpipe memory --user demo list
 python -m rawpipe memory --user demo forget <id>
 python -m rawpipe memory --user demo clear --yes
@@ -423,8 +424,10 @@ python -m rawpipe eval-emotion --set data/emotion
 ```
 
 - 同一个 `--user` 跨会话共享记忆；不同 `--user` 互相隔离。浏览器页面把 `user_id` 存在 localStorage。
-- 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭），按情绪选共情策略；
+- 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭），按情绪选共情策略和语速；
   显式自伤表达会切到危机策略。语音副语言和情感 TTS 还没接。
+- 演示配置打开主动开场和用户说话时的短附和（`proactive.*`）；普通配置默认关闭。
+  演示步骤和验收清单见 [docs/演示脚本.md](docs/演示脚本.md)。
 - `--fake` 时记忆库用内存、抽取关闭，不落盘。
 - 抽取出错会记在会话的 `extract_status` 里并打印，不会写入半套记忆。
 - 这一版的关系阶段由会话次数派生；情绪、主动搭话、声纹和情感 TTS 还没接。
@@ -463,5 +466,6 @@ W12 起每次会话还会写 `session.json`；网页在会话开始时做 5 次�
 - [docs/工具调用与知识库.md](docs/工具调用与知识库.md)：工具调用、知识库检索、话术的设计取舍、评测与延迟数据、已知问题
 - [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)：陪伴助手的人设、身份、长期记忆、配置、已知限制与验证方式
 - [docs/陪伴助手-情绪与共情.md](docs/陪伴助手-情绪与共情.md)：情绪分类、共情策略、最小危机守卫、评测与已知限制
+- [docs/演示脚本.md](docs/演示脚本.md)：陪伴助手的演示流程、准备步骤、trace 检查与验收清单
 - [docs/真机抽测记录.md](docs/真机抽测记录.md)：真机端点、打断、外放和售后助手的回填表格
 - [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)：vLLM 后端的安装、基准、管道接入方式、接入后的实测与限制

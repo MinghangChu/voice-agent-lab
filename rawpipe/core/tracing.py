@@ -100,6 +100,7 @@ class TurnText(TypedDict, total=False):
 
     aborted: bool
     asr_text: str
+    backchannel: int
     browser_rtt_ms: float
     asr_1pass: str
     asr_2pass_ms: float
@@ -115,6 +116,7 @@ class TurnText(TypedDict, total=False):
     note: str
     partial_first: str
     partial_last: str
+    proactive: bool
     prompt: str
     prompt_context: dict[str, Any]
     reply_raw: str

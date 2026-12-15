@@ -142,6 +142,10 @@ def add_session_args(p) -> None:
     p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
     p.add_argument("--history-turns", type=int,
                    help="发给模型的历史轮数（默认 8）；vLLM 2048 上下文时建议 6")
+    p.add_argument("--proactive-opener", action=argparse.BooleanOptionalAction,
+                   help="新会话开始时由助手先开口（默认关；演示配置打开）")
+    p.add_argument("--backchannel", action=argparse.BooleanOptionalAction,
+                   help="用户说话期间播短附和（默认关；演示配置打开）")
     add_asr2_args(p)
     p.add_argument("--guard-min-speech", type=float, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
     p.add_argument("--guard-threshold", type=float, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")

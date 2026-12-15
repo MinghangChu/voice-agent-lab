@@ -34,12 +34,23 @@ CRISIS_GUIDANCE = (
     "回复里要出现「联系」或「帮助」这类明确的求助建议，不要生硬转移话题。"
 )
 
+SPEECH_SPEED: dict[EmotionLabel, float] = {
+    "neutral": 1.0,
+    "happy": 1.05,
+    "sad": 0.92,
+    "anxious": 0.95,
+    "angry": 0.97,
+    "surprised": 1.0,
+}
+CRISIS_SPEED = 0.95
+
 
 @dataclass(frozen=True)
 class Strategy:
     name: str                      # 情绪标签或 "crisis"
     guidance: str
     risk: str = RISK_NONE
+    speed: float = 1.0
 
 
 def detect_crisis(text: str) -> bool:
@@ -49,7 +60,7 @@ def detect_crisis(text: str) -> bool:
 def select_strategy(result: EmotionResult, history: Sequence[EmotionResult], *, text: str,
                     min_confidence: float, crisis_guard: bool) -> Strategy:
     if crisis_guard and detect_crisis(text):
-        return Strategy("crisis", CRISIS_GUIDANCE, RISK_CRISIS)
+        return Strategy("crisis", CRISIS_GUIDANCE, RISK_CRISIS, CRISIS_SPEED)
 
     label: EmotionLabel = result.label
     effective: EmotionLabel = label if label == "neutral" or result.confidence >= min_confidence else "neutral"
@@ -65,4 +76,4 @@ def select_strategy(result: EmotionResult, history: Sequence[EmotionResult], *, 
             else:
                 guidance += (f" 用户上一轮的情绪是{LABEL_NAMES[previous_label]}，现在看起来更偏"
                              f"{LABEL_NAMES[effective]}；自然回应变化，不要生硬。")
-    return Strategy(effective, guidance)
+    return Strategy(effective, guidance, RISK_NONE, SPEECH_SPEED[effective])

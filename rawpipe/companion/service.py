@@ -9,7 +9,7 @@ import numpy as np
 from ..core.config import CompanionSettings
 from ..core.tracing import now
 from ..dialog.conversation import Conversation
-from ..dialog.prompt import TurnPrompt
+from ..dialog.prompt import SpeechStyle, TurnPrompt
 from ..services.embeddings import QUERY_PREFIX, TextEmbedder, normalized
 from ..services.emotion import EmotionModel, EmotionResult
 from ..services.llm import Message
@@ -17,7 +17,7 @@ from .empathy import select_strategy
 from .extract import ExtractionError, Extractor
 from .models import FinishReport, Memory, Persona, SessionInfo, UserRecord, UserSnapshot
 from .persona import PersonaCatalog
-from .prompt import build_prompt
+from .prompt import OPENER_INSTRUCTION, build_prompt
 from .store import MemoryStore, MemoryStoreError
 
 USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -119,6 +119,7 @@ class Companion:
         if emotion is None:
             strategy_trace: dict[str, Any] = {"disabled": True}
             guidance = ""
+            speech = SpeechStyle()
         else:
             strategy = select_strategy(
                 emotion, self._emotion_history, text=user_text,
@@ -135,8 +136,10 @@ class Companion:
                 "risk": strategy.risk,
                 "low_confidence": (emotion.label != "neutral"
                                    and emotion.confidence < self._settings.emotion.min_confidence),
+                "speed": strategy.speed,
             }
             guidance = strategy.guidance
+            speech = SpeechStyle(speed=strategy.speed)
         built = build_prompt(self.persona, self.user, self.snapshot.pinned, self.snapshot.summary,
                              relevant, max_chars=self._settings.max_chars,
                              max_pinned=self._settings.max_pinned,
@@ -151,7 +154,26 @@ class Companion:
             "emotion": strategy_trace,
         }
         timings = {"memory": memory_ms, "emotion": emotion_ms}
-        return TurnPrompt(built.system, trace, timings)
+        return TurnPrompt(built.system, trace, timings, speech)
+
+    async def opener(self, recent: Sequence[Message]) -> TurnPrompt:
+        """新会话开始时主动开场：优先跟进最近的 event/commitment，没有就按人设打招呼。"""
+        memories = [memory for memory in self.snapshot.memories
+                    if memory.kind in ("event", "commitment")]
+        relevant = tuple((memory, 1.0) for memory in reversed(memories[-4:]))
+        built = build_prompt(self.persona, self.user, self.snapshot.pinned, self.snapshot.summary,
+                             relevant, max_chars=self._settings.max_chars,
+                             max_pinned=self._settings.max_pinned)
+        scores = {memory.id: score for memory, score in relevant}
+        trace = {
+            "opener": True,
+            "used": [{"id": memory.id, "kind": memory.kind, "score": round(scores.get(memory.id, 0.0), 3)}
+                     for memory in built.used],
+            "pinned": len(self.snapshot.pinned),
+            "summary": self.snapshot.summary.id if self.snapshot.summary is not None else None,
+            "chars": built.chars,
+        }
+        return TurnPrompt(built.system + "\n\n" + OPENER_INSTRUCTION, trace)
 
     def _query(self, user_text: str, recent: Sequence[Message]) -> str:
         parts = [str(message.get("content", "")) for message in recent if message.get("role") == "user"][-2:]

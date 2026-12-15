@@ -2,7 +2,7 @@
 
 接口：
     sample_rate                 下行音频的采样率
-    synthesize(text, should_stop=None) -> AsyncIterator[bytes]
+    synthesize(text, *, speed=None, should_stop=None) -> AsyncIterator[bytes]
         传入一句文本，逐帧吐出 PCM16 单声道音频（每帧 PLAY_FRAME_SEC 秒）。
         should_stop 是 W2 加的停止开关：合成线程取消不了，sherpa-onnx 的 callback 返回 0
         可以让 generate 提前返回；返回之后是否真的少合成，取决于 callback 被调用的粒度。
@@ -24,7 +24,7 @@ import json
 import re
 import warnings
 from pathlib import Path
-from typing import AsyncIterator, Protocol, runtime_checkable
+from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
@@ -115,7 +115,8 @@ class TTS(Protocol):
 
     def set_speaker(self, name: str) -> None: ...
 
-    def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]: ...
+    def synthesize(self, text: str, *, speed: float | None = None,
+                   should_stop=None) -> AsyncIterator[bytes]: ...
 
 
 FILLER_TEXT = "好的，请稍等。"
@@ -138,6 +139,33 @@ class Filler:
         return self._frames
 
 
+BACKCHANNEL_TEXTS = ("嗯。", "嗯嗯。", "我在听。", "然后呢？")
+BACKCHANNEL_SPEED = 0.95
+BACKCHANNEL_GAIN = 0.7
+
+
+class Backchannel:
+    """用户说话期间播的短附和；第一次用到某个短语时合成，之后复用音频帧。"""
+
+    def __init__(self, tts: TTS, texts: Sequence[str] = BACKCHANNEL_TEXTS,
+                 gain: float = BACKCHANNEL_GAIN):
+        self._tts = tts
+        self._texts = tuple(texts)
+        self._gain = gain
+        self._cache: dict[int, list[bytes]] = {}
+
+    async def frames(self, index: int) -> list[bytes]:
+        key = index % len(self._texts)
+        if key not in self._cache:
+            frames = [frame async for frame in self._tts.synthesize(self._texts[key], speed=BACKCHANNEL_SPEED)]
+            self._cache[key] = [
+                np.clip(np.round(np.frombuffer(frame, dtype=np.int16) * self._gain), -32768, 32767)
+                .astype(np.int16).tobytes()
+                for frame in frames
+            ]
+        return self._cache[key]
+
+
 class FakeTTS:
     """不加载模型的假实现：等一会儿（模拟合成耗时），然后吐出一段 440Hz 的哔声。"""
 
@@ -153,7 +181,8 @@ class FakeTTS:
     def set_speaker(self, name: str) -> None:
         self.speaker = name
 
-    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
+    async def synthesize(self, text: str, *, speed: float | None = None,
+                         should_stop=None) -> AsyncIterator[bytes]:
         self.synthesizing = True
         try:
             await asyncio.sleep(self.synth_delay)
@@ -214,7 +243,7 @@ class SherpaTTS:
     def list_speakers(self) -> list[str]:
         return list(KOKORO_ZH_SPEAKERS)
 
-    def synth_sync(self, text: str, should_stop=None) -> bytes:
+    def synth_sync(self, text: str, should_stop=None, *, speed: float | None = None) -> bytes:
         """同步合成整句，返回 PCM16。should_stop 返回 True 时让 generate 提前返回。"""
         calls = [0]
 
@@ -224,7 +253,8 @@ class SherpaTTS:
 
         self.synthesizing = True
         try:
-            audio = self._tts.generate(clean_for_tts(text), sid=self.sid, speed=self.speed,
+            audio = self._tts.generate(clean_for_tts(text), sid=self.sid,
+                                       speed=speed if speed is not None else self.speed,
                                        callback=callback if should_stop else None)
         finally:
             self.callback_calls = calls[0]
@@ -232,10 +262,13 @@ class SherpaTTS:
             self.synthesizing = False
         return float_to_pcm(np.asarray(audio.samples, dtype=np.float32))
 
-    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
-        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop)
+    async def synthesize(self, text: str, *, speed: float | None = None,
+                         should_stop=None) -> AsyncIterator[bytes]:
+        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop, speed=speed)
         frame_bytes = int(self.sample_rate * PLAY_FRAME_SEC) * 2
         for frame in iter_frames(pcm, frame_bytes):
+            if should_stop and should_stop():
+                return
             yield frame
 
 
@@ -356,7 +389,7 @@ class KokoroTorchTTS:
             return v11_zh_speakers(self._model_dir)
         return list(KOKORO_ZH_SPEAKERS)
 
-    def synth_sync(self, text: str, should_stop=None) -> bytes:
+    def synth_sync(self, text: str, should_stop=None, *, speed: float | None = None) -> bytes:
         """同步合成整句，返回 PCM16。should_stop 为 True 时丢掉还没吐出的音频。"""
         text = clean_for_tts(text, self.lang)
         if not text:
@@ -367,7 +400,8 @@ class KokoroTorchTTS:
         calls = 0
         self.synthesizing = True
         try:
-            for result in self._pipeline(text, voice=self._voice, speed=self.speed):
+            for result in self._pipeline(text, voice=self._voice,
+                                         speed=speed if speed is not None else self.speed):
                 calls += 1
                 if should_stop and should_stop():
                     break
@@ -384,8 +418,9 @@ class KokoroTorchTTS:
             x = trim_silence(x, self.sample_rate, self.trim_db, self.trim_margin)
         return float_to_pcm(x)
 
-    async def synthesize(self, text: str, should_stop=None) -> AsyncIterator[bytes]:
-        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop)
+    async def synthesize(self, text: str, *, speed: float | None = None,
+                         should_stop=None) -> AsyncIterator[bytes]:
+        pcm = await asyncio.to_thread(self.synth_sync, text, should_stop, speed=speed)
         frame_bytes = int(self.sample_rate * PLAY_FRAME_SEC) * 2
         for frame in iter_frames(pcm, frame_bytes):
             if should_stop and should_stop():

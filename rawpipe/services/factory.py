@@ -28,7 +28,7 @@ from .embeddings import TextEmbedder, fake_text_embedder
 from .emotion import EMOTION_MODELS, EmotionModel, FakeEmotionModel, HuggingFaceEmotionModel
 from .llm import LLM
 from .stt import STT, OfflineSTT
-from .tts import TTS, Filler
+from .tts import TTS, Backchannel, Filler
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -50,6 +50,7 @@ class Services:
     prompt_source: PromptSource | None = field(default=None, kw_only=True)  # 静态提示词；陪伴场景由 Companion 提供
     companion: CompanionBackend | None = field(default=None, kw_only=True)  # 陪伴场景的记忆库和人设
     emotion: EmotionModel | None = field(default=None, kw_only=True)       # 陪伴场景的情绪分类器
+    backchannel: Backchannel | None = field(default=None, kw_only=True)    # 陪伴场景用户说话时的短附和
 
     def require_prompt_source(self) -> PromptSource:
         """取静态提示词。陪伴场景没有它（由 Companion 按用户生成），不能走这里。"""
@@ -104,7 +105,7 @@ def build_llm(config: ServicesConfig):
                                     "RAWPIPE_VLLM_PYTHON，或 YAML 的 llm.python")
         worker = Path(config.vllm_worker)
         if not worker.is_absolute():
-            worker = Path(__file__).resolve().parents[1] / worker
+            worker = Path(__file__).resolve().parents[2] / worker
         if not Path(python).is_file():
             raise ServiceSetupError(f"找不到 vLLM 的 Python：{python}")
         if not worker.is_file():
@@ -295,10 +296,12 @@ def build_services(config: ServicesConfig) -> Services:
     tts = build_tts(config)
     companion: CompanionBackend | None = None
     emotion: EmotionModel | None = None
+    backchannel: Backchannel | None = None
     if config.profile == "companion":
         embedder = build_embedder(config, config.companion.embedding_model)
         emotion = build_emotion_model(config)
         companion = build_companion(config, llm, embedder, emotion)
+        backchannel = Backchannel(tts)
         agent = Agent(llm)
         prompt_source: PromptSource | None = None
         filler = None
@@ -311,4 +314,5 @@ def build_services(config: ServicesConfig) -> Services:
         prompt_source = StaticPrompt(system_prompt(config.lang, config.long_replies, config.profile))
         filler = None
     return Services(build_stt(config), llm, tts, build_vad(config), build_two_pass(config), build_eot(config),
-                    agent=agent, filler=filler, prompt_source=prompt_source, companion=companion, emotion=emotion)
+                    agent=agent, filler=filler, prompt_source=prompt_source, companion=companion,
+                    emotion=emotion, backchannel=backchannel)

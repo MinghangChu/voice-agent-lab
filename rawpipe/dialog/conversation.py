@@ -49,3 +49,8 @@ class Conversation:
         if reply_text:
             messages.append({"role": "assistant", "content": reply_text})
         self.turns.append(Turn(tuple(messages)))
+
+    def add_assistant(self, reply_text: str) -> None:
+        """助手主动说的一轮（没有用户这句话）；空文本不记。"""
+        if reply_text:
+            self.turns.append(Turn(({"role": "assistant", "content": reply_text},)))

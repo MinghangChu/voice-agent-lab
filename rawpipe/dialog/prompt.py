@@ -11,15 +11,24 @@ from ..services.llm import Message
 
 
 @dataclass(frozen=True)
+class SpeechStyle:
+    """这一轮回复的语音风格；目前只有语速。"""
+    speed: float = 1.0
+
+
+@dataclass(frozen=True)
 class TurnPrompt:
-    """这一轮的系统提示词、可选的检索信息（写进 trace）和分段耗时。"""
+    """这一轮的系统提示词、可选的检索信息（写进 trace）、分段耗时和语音风格。"""
     system: str
     trace: dict[str, Any] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
+    speech: SpeechStyle = field(default_factory=SpeechStyle)
 
 
 class PromptSource(Protocol):
     async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt: ...
+
+    async def opener(self, recent: Sequence[Message]) -> TurnPrompt | None: ...
 
 
 @dataclass(frozen=True)
@@ -29,3 +38,6 @@ class StaticPrompt:
 
     async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt:
         return TurnPrompt(self.system)
+
+    async def opener(self, recent: Sequence[Message]) -> TurnPrompt | None:
+        return None

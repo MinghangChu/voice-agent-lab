@@ -10,8 +10,10 @@ import pytest
 
 from rawpipe.core import model_dirs
 from rawpipe.core.config import ServicesConfig
+from rawpipe.core.tracing import REPO_ROOT
 from rawpipe.dialog.prompt import StaticPrompt
 from rawpipe.endpointing.vad import EnergyVAD, FakeVAD, SileroVAD
+from rawpipe.services import vllm_client
 from rawpipe.services.emotion import FakeEmotionModel
 from rawpipe.services.factory import (
     ServiceSetupError,
@@ -56,6 +58,7 @@ def test_fake_companion_services_use_an_in_memory_store(tmp_path):
     services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy", profile="companion"))
     assert services.companion is not None and services.prompt_source is None
     assert isinstance(services.emotion, FakeEmotionModel)
+    assert services.backchannel is not None
     prompt_source, companion = open_prompt_source(services, "u1")
     assert companion is not None and prompt_source is companion
     assert companion.persona.name == "小满"
@@ -88,6 +91,21 @@ def test_the_vllm_backend_needs_a_python_and_keeps_the_fake_override(tmp_path, m
         build_llm(ServicesConfig(models_root=tmp_path, llm_backend="vllm"))
     fake = build_llm(ServicesConfig(models_root=tmp_path, fake=True, llm_backend="vllm"))
     assert isinstance(fake, FakeLLM)
+
+
+def test_the_default_vllm_worker_is_resolved_from_the_repository_root(tmp_path, monkeypatch):
+    (tmp_path / model_dirs.LLM).mkdir()
+    python = tmp_path / "python"
+    python.write_text("")
+    captured: dict = {}
+
+    class StubLLM:
+        def __init__(self, model_dir, **kwargs):
+            captured.update(model_dir=model_dir, **kwargs)
+
+    monkeypatch.setattr(vllm_client, "VLLMPipeLLM", StubLLM)
+    build_llm(ServicesConfig(models_root=tmp_path, llm_backend="vllm", vllm_python=str(python)))
+    assert Path(captured["worker"]) == REPO_ROOT / "scripts" / "vllm_worker.py"
 
 
 def test_vad_kinds(tmp_path, monkeypatch):

@@ -416,9 +416,11 @@ def test_companion_uses_emotion_strategy_and_tracks_changes(tmp_path):
         first = asyncio.run(companion.for_turn("我很难过", []))
         assert first.trace["emotion"]["strategy"] == "sad"
         assert "难过" in first.system and "先接住" in first.system
+        assert first.speech.speed == 0.92
         assert set(first.timings) == {"memory", "emotion"}
         second = asyncio.run(companion.for_turn("好多了", []))
         assert second.trace["emotion"]["strategy"] == "neutral"
+        assert second.speech.speed == 1.0
         assert "上一轮" in second.system and "缓和" in second.system
     finally:
         store.close()
@@ -461,6 +463,24 @@ def test_companion_without_emotion_model_skips_emotion_section(tmp_path):
         assert turn.trace["emotion"] == {"disabled": True}
         assert "[用户此刻的情绪]" not in turn.system
         assert turn.timings["emotion"] == 0.0
+        assert turn.speech.speed == 1.0
+    finally:
+        store.close()
+
+
+def test_companion_opener_uses_recent_events_and_instructs_greeting(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        opener = asyncio.run(backend.open("u1").opener([]))
+        assert opener.trace["opener"] is True
+        assert "新会话开始" in opener.system and "主动关心" in opener.system
+        assert "用户最近在准备面试" in opener.system
+        assert any(item["kind"] == "event" for item in opener.trace["used"])
     finally:
         store.close()
 

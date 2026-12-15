@@ -76,6 +76,16 @@ class SplitterSettings(_Model):
     soft_min: int = Field(default=2, ge=0)
 
 
+class ProactiveSettings(_Model):
+    """主动交互和附和的开关与节奏。默认都关闭，演示配置再打开。"""
+
+    opener: bool = False
+    opener_delay_sec: float = Field(default=0.6, ge=0.0)
+    backchannel: bool = False
+    backchannel_after_sec: float = Field(default=1.2, ge=0.0)
+    backchannel_interval_sec: float = Field(default=2.5, ge=0.5)
+
+
 class SessionConfig(_Model):
     """一次连续会话的全部参数。
 
@@ -89,6 +99,7 @@ class SessionConfig(_Model):
     eot_policy           语义端点模型的用法，见 EOTPolicy
     splitter             切句的首句长度
     history_turns        发给模型的历史轮数；更早的轮次不再进上下文
+    proactive            主动开场和用户说话时的附和的开关与节奏
     """
 
     lang: Literal["zh", "en"] = "zh"
@@ -102,6 +113,7 @@ class SessionConfig(_Model):
     eot_policy: EOTPolicy = Field(default_factory=EOTPolicy)
     splitter: SplitterSettings = Field(default_factory=SplitterSettings)
     history_turns: int = Field(default=8, ge=1)
+    proactive: ProactiveSettings = Field(default_factory=ProactiveSettings)
 
     @model_validator(mode="after")
     def _first_max_by_lang(self) -> "SessionConfig":
@@ -276,6 +288,14 @@ class DialogueConfig(_Section):
         default=None, ge=1, description="发给模型的历史轮数，等价于 --history-turns")
 
 
+class ProactiveConfig(_Section):
+    opener: bool | None = Field(default=None, description="新会话开始时主动开场")
+    opener_delay_sec: float | None = Field(default=None, ge=0.0, description="开场前等用户开口的秒数")
+    backchannel: bool | None = Field(default=None, description="用户说话期间播短附和")
+    backchannel_after_sec: float | None = Field(default=None, ge=0.0, description="开口后多久开始附和")
+    backchannel_interval_sec: float | None = Field(default=None, ge=0.5, description="两次附和的最小间隔")
+
+
 class EndpointConfig(_Section):
     vad: Literal["silero", "energy", "fake"] | None = None
     vad_threshold: float | None = Field(default=None, description="Silero 判「有声」的概率门槛，等价于 --threshold")
@@ -371,6 +391,7 @@ class RawpipeConfig(_Section):
     guard: GuardConfig = Field(default_factory=GuardConfig)
     splitter: SplitterConfig = Field(default_factory=SplitterConfig)
     dialogue: DialogueConfig = Field(default_factory=DialogueConfig)
+    proactive: ProactiveConfig = Field(default_factory=ProactiveConfig)
     companion: CompanionConfig = Field(default_factory=CompanionConfig)
 
     def session_overrides(self) -> dict:
@@ -380,6 +401,8 @@ class RawpipeConfig(_Section):
                                              "entity_silence": "entity_silence_sec", "entity_hold": "entity_hold"})
         if self.dialogue.history_turns is not None:
             overrides["history_turns"] = self.dialogue.history_turns
+        if proactive := self.proactive.model_dump(exclude_unset=True):
+            overrides["proactive"] = proactive
         for key, section, names in (
             ("guard", self.guard, {"min_speech": "min_speech_sec", "threshold": "vad_threshold", "db": "min_dbfs",
                                    "tail": "tail_sec"}),

@@ -53,13 +53,14 @@ from ..endpointing.vad import VAD
 from ..services.factory import Services
 from ..services.llm import LLM, ToolCallStarted, ToolRecord
 from ..services.stt import STT, OfflineSTT
-from ..services.tts import TTS, Filler
+from ..services.tts import TTS, Backchannel, Filler
 from .agent import Agent, AnswerItem, Retrieved, ToolCalled
 from .conversation import Conversation
-from .prompt import PromptSource
+from .prompt import PromptSource, TurnPrompt
 from .sentence import SentenceSplitter
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
+PROACTIVE_PROMPT = "（新会话开始，用户还没有说话。）"
 
 
 @dataclass
@@ -88,6 +89,7 @@ class EventKind(str, enum.Enum):
     PLAY_FIRST = "play_first"
     PLAY_DONE = "play_done"
     NO_AUDIO = "no_audio"
+    PROACTIVE_OPEN = "proactive_open"
     CAPTURE_EOF = "capture_eof"
     FAILED = "failed"
     REPLY_DONE = "reply_done"
@@ -125,6 +127,10 @@ class _Ctx:
         self.state_log: list[list] = []           # [距会话开始 ms, 原状态, 事件, 新状态]
         self.tool_log: list[ToolRecord] = []      # 这次回复里执行过的工具调用
         self.filler_frames = 0                    # 这次回复里入队的话术帧数（都在回复音频之前）
+        self.sink_lock = asyncio.Lock()           # 回复和附和不能同时往 Sink 写
+        self.backchannel: asyncio.Task | None = None
+        self.backchannel_index = 0
+        self.heard_speech = False                 # 用户是否已经开过口（决定要不要主动开场）
 
 
 # ---------------------------------------------------------------- worker
@@ -310,6 +316,41 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
     ctx.events.put_nowait(Event(EventKind.CAPTURE_EOF))
 
 
+async def _stop_backchannel(ctx: _Ctx) -> None:
+    task = ctx.backchannel
+    if task is None:
+        return
+    ctx.backchannel = None
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def _backchannel_loop(ctx: _Ctx, sink: AudioSink, clips: Backchannel, config: SessionConfig) -> None:
+    delay = config.proactive.backchannel_after_sec
+    while True:
+        await asyncio.sleep(delay)
+        if ctx.state != State.USER_SPEAKING:
+            return
+        frames = await clips.frames(ctx.backchannel_index)
+        ctx.backchannel_index += 1
+        for frame in frames:
+            if ctx.state != State.USER_SPEAKING:
+                return
+            async with ctx.sink_lock:
+                if ctx.state != State.USER_SPEAKING:
+                    return
+                await sink.write(frame)
+        if frames and ctx.trace is not None:
+            ctx.trace.text["backchannel"] = ctx.trace.text.get("backchannel", 0) + 1
+        delay = config.proactive.backchannel_interval_sec
+
+
+async def _maybe_open(ctx: _Ctx, delay: float) -> None:
+    await asyncio.sleep(delay)
+    if ctx.state == State.LISTENING and not ctx.heard_speech:
+        ctx.events.put_nowait(Event(EventKind.PROACTIVE_OPEN))
+
+
 async def _sentences(items: AsyncIterator[AnswerItem], splitter: SentenceSplitter, trace: TurnTrace,
                      tool_log: list[ToolRecord], on_tool_started=None) -> AsyncIterator[str]:
     """把编排输出里的文字切成句子。工具调用的事件记进时间线，执行过的调用收进 tool_log。"""
@@ -348,7 +389,8 @@ async def _sentences(items: AsyncIterator[AnswerItem], splitter: SentenceSplitte
 
 async def _reply(ctx: _Ctx, prompt: str, agent: Agent, tts: TTS, config: SessionConfig,
                  conversation: Conversation, prompt_source: PromptSource,
-                 filler: Filler | None = None) -> None:
+                 filler: Filler | None = None,
+                 turn_prompt: TurnPrompt | None = None) -> None:
     """回复 worker：编排（LLM、工具调用）-> 切句 -> TTS -> 下行队列。每次回复起一个，可以被取消。
 
     should_stop 是给线程里的 generate 用的停止开关：线程本身取消不了，靠它让 generate 自己退出。
@@ -382,7 +424,8 @@ async def _reply(ctx: _Ctx, prompt: str, agent: Agent, tts: TTS, config: Session
 
     history = conversation.recent(config.history_turns)
     t0_prompt = now()
-    turn_prompt = await prompt_source.for_turn(prompt, history)
+    if turn_prompt is None:
+        turn_prompt = await prompt_source.for_turn(prompt, history)
     for stage, seconds in turn_prompt.timings.items():
         trace.busy(stage, seconds)
     if turn_prompt.trace:
@@ -396,7 +439,7 @@ async def _reply(ctx: _Ctx, prompt: str, agent: Agent, tts: TTS, config: Session
         first_frame = True
         row: list[Any] = [sent, 0]
         ctx.sent_frames.append(row)
-        async for frame in tts.synthesize(sent, should_stop=should_stop):
+        async for frame in tts.synthesize(sent, speed=turn_prompt.speech.speed, should_stop=should_stop):
             if should_stop():
                 return               # 合成期间被打断：这一句剩下的音频丢掉
             if first_frame:
@@ -427,10 +470,12 @@ async def _play(ctx: _Ctx, sink: AudioSink) -> None:
                 ctx.events.put_nowait(Event(EventKind.PLAY_FIRST))   # 第一帧开始播：THINKING -> SPEAKING
             if ctx.played >= ctx.filler_frames and TraceEvent.ANSWER_FIRST not in trace.events:
                 trace.mark(TraceEvent.ANSWER_FIRST)                  # 话术之后，答案的第一个字开始播
-                await sink.begin(trace.turn_id)                      # 浏览器据此关联这一轮的音频
+                async with ctx.sink_lock:
+                    await sink.begin(trace.turn_id)                  # 浏览器据此关联这一轮的音频
             ctx.played += 1
             wrote += 1
-            await sink.write(item.data)
+            async with ctx.sink_lock:
+                await sink.write(item.data)
         trace.mark(TraceEvent.PLAY_LAST)
         ctx.events.put_nowait(Event(EventKind.PLAY_DONE))
     except asyncio.CancelledError:
@@ -499,7 +544,10 @@ async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) 
         "reply_spoken": spoken,
         "reply_dropped": dropped,
     }
-    if spoken or ctx.tool_log:
+    if trace.text.get("proactive"):
+        if spoken:
+            conversation.add_assistant(spoken)
+    elif spoken or ctx.tool_log:
         conversation.record(trace.text["asr_text"], spoken, ctx.tool_log)   # 回复只写播出去的部分，执行过的工具调用照常写
     ctx.reply = ctx.player = None
 
@@ -579,12 +627,15 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
     stt, llm, tts, vad = services.stt, services.llm, services.tts, services.vad
     feeder = spawn(_feed(source, ctx))
     listener = spawn(_listen(ctx, vad, ep, stt, config, services.eot, services.two_pass))
+    opener_task = spawn(_maybe_open(ctx, config.proactive.opener_delay_sec)) if config.proactive.opener else None
 
     try:
         while True:
             ev = await ctx.events.get()
             kind = ev.kind
             if kind == EventKind.SPEECH_START:
+                await _stop_backchannel(ctx)
+                ctx.heard_speech = True
                 if ctx.state in (State.THINKING, State.SPEAKING):
                     # 思考期间（还没出声）又开口算「续说」：已经识别到的文本留给下一句拼接
                     trace = ctx.trace
@@ -606,8 +657,12 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.pending_text = pending
                 ctx.trace = ev.data["trace"]
                 step(EventKind.SPEECH_START, State.USER_SPEAKING)
+                if config.proactive.backchannel and services.backchannel is not None:
+                    ctx.backchannel_index = 0
+                    ctx.backchannel = spawn(_backchannel_loop(ctx, sink, services.backchannel, config))
 
             elif kind == EventKind.UTTERANCE_END:
+                await _stop_backchannel(ctx)
                 text = ev.data["text"]
                 trace = ctx.trace
                 assert trace is not None
@@ -645,6 +700,24 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.player = spawn(_play(ctx, sink))
                     step(EventKind.UTTERANCE_END, State.THINKING)
 
+            elif kind == EventKind.PROACTIVE_OPEN:
+                if ctx.state == State.LISTENING and not ctx.heard_speech:
+                    turn_prompt = await prompt_source.opener(conversation.recent(config.history_turns))
+                    if turn_prompt is not None:
+                        trace = TurnTrace(next(ctx.turn_ids), session_start_sec=now() - ctx.started)
+                        trace.mark(TraceEvent.TURN_START)
+                        trace.text["proactive"] = True
+                        ctx.trace = trace
+                        ctx.sent_frames = []
+                        ctx.played = 0
+                        ctx.filler_frames = 0
+                        ctx.stop = asyncio.Event()
+                        ctx.reply = spawn(_reply(ctx, PROACTIVE_PROMPT, services.agent, tts, config,
+                                                 conversation, prompt_source, services.filler,
+                                                 turn_prompt=turn_prompt))
+                        ctx.player = spawn(_play(ctx, sink))
+                        step(EventKind.PROACTIVE_OPEN, State.THINKING)
+
             elif kind == EventKind.PLAY_FIRST:
                 if ctx.state == State.THINKING:
                     step(EventKind.PLAY_FIRST, State.SPEAKING)
@@ -656,14 +729,17 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     # 播完了：LLM 早已说完，历史里写完整的一问一答
                     trace = ctx.trace
                     assert trace is not None
-                    conversation.record(trace.text["prompt"], trace.text.get("reply_raw", ""), ctx.tool_log)
+                    if trace.text.get("proactive"):
+                        conversation.add_assistant(trace.text.get("reply_raw", ""))
+                    else:
+                        conversation.record(trace.text["prompt"], trace.text.get("reply_raw", ""), ctx.tool_log)
                     ctx.guard_until = now() + guard.tail_sec     # 回声的尾音还没散，把关再留一会儿
                     step(EventKind.PLAY_DONE, State.LISTENING)
                 else:
                     trace = ctx.trace
                     assert trace is not None
                     trace.text["note"] = "回复没有可播的音频"
-                    if ctx.tool_log:
+                    if not trace.text.get("proactive") and ctx.tool_log:
                         conversation.record(trace.text["prompt"], "", ctx.tool_log)
                     step(EventKind.NO_AUDIO, State.LISTENING)
                 close_turn()
@@ -689,7 +765,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                 break
     finally:
         # 正常结束或出错：把所有还在跑的 worker 收掉，再关 Sink
-        rest = [t for t in (ctx.reply, ctx.player, listener, feeder) if t is not None]
+        rest = [t for t in (ctx.reply, ctx.player, ctx.backchannel, opener_task, listener, feeder) if t is not None]
         for t in rest:
             t.cancel()
         await asyncio.gather(*rest, return_exceptions=True)

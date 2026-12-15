@@ -238,6 +238,18 @@ def test_the_w4_evaluations_run_in_the_support_profile_by_default(tmp_path):
     assert services_config(build_parser(cfg).parse_args(["eval-rag"]), cfg).profile == "chat"
 
 
+def test_proactive_settings_from_yaml_and_cli(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "proactive": {"opener": True, "backchannel": True, "opener_delay_sec": 0.3}}))
+    config = session_of(serve(cfg), cfg)
+    assert config.proactive.opener and config.proactive.backchannel
+    assert config.proactive.opener_delay_sec == 0.3
+
+    args = build_parser(None).parse_args(["serve", "--proactive-opener", "--no-backchannel"])
+    config = session_of(args, None)
+    assert config.proactive.opener is True and config.proactive.backchannel is False
+
+
 def test_eval_companion_runs_in_the_companion_profile():
     parser = build_parser(None)
     assert services_config(parser.parse_args(["eval-companion"]), None).profile == "companion"
@@ -335,6 +347,7 @@ def test_extended_sections_values(tmp_path):
     {"eot": {"fast": "maybe"}},
     {"companion": {"top_k": 0}},
     {"companion": {"emotion": {"min_confidence": 1.5}}},
+    {"proactive": {"backchannel_interval_sec": 0.1}},
 ])
 def test_extended_out_of_range_is_rejected(tmp_path, data):
     with pytest.raises(ValueError, match="不合法"):

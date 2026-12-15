@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from rawpipe.companion.empathy import RISK_CRISIS, detect_crisis, select_strategy
+from rawpipe.companion.empathy import CRISIS_SPEED, RISK_CRISIS, SPEECH_SPEED, detect_crisis, select_strategy
 from rawpipe.companion.models import Persona, UserRecord
 from rawpipe.companion.prompt import build_prompt
 from rawpipe.evals.emotion import evaluate, load_utterances
@@ -29,6 +29,14 @@ def test_strategy_maps_emotion_and_low_confidence_falls_back_to_neutral():
     low = select_strategy(result("sad", 0.3), [], text="还好吧", min_confidence=0.5, crisis_guard=True)
     assert low.name == "neutral" and "不要猜" in low.guidance
     assert LABEL_NAMES["anxious"] == "焦虑"
+
+
+def test_strategy_carries_speech_speed():
+    assert SPEECH_SPEED["sad"] < 1.0 and SPEECH_SPEED["happy"] > 1.0
+    assert select_strategy(result("sad"), [], text="难过", min_confidence=0.5, crisis_guard=True).speed == 0.92
+    assert select_strategy(result("happy"), [], text="开心", min_confidence=0.5, crisis_guard=True).speed == 1.05
+    crisis = select_strategy(result("neutral"), [], text="我不想活了", min_confidence=0.5, crisis_guard=True)
+    assert crisis.speed == CRISIS_SPEED
 
 
 def test_strategy_prefers_crisis_override_and_records_emotion_change():

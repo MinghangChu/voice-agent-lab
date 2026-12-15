@@ -10,15 +10,19 @@ import pytest
 
 from rawpipe.core import model_dirs
 from rawpipe.core.config import ServicesConfig
+from rawpipe.dialog.prompt import StaticPrompt
 from rawpipe.endpointing.vad import EnergyVAD, FakeVAD, SileroVAD
+from rawpipe.services.emotion import FakeEmotionModel
 from rawpipe.services.factory import (
     ServiceSetupError,
+    build_emotion_model,
     build_llm,
     build_services,
     build_stt,
     build_tts,
     build_two_pass,
     build_vad,
+    open_prompt_source,
     resolve_tts_backend,
 )
 from rawpipe.services.llm import FakeLLM
@@ -45,6 +49,27 @@ def test_fake_services_load_no_model(tmp_path):
     assert isinstance(services.stt, FakeSTT) and isinstance(services.llm, FakeLLM) and isinstance(services.tts, FakeTTS)
     assert isinstance(services.vad, EnergyVAD)
     assert services.two_pass is None and services.eot is None
+    assert isinstance(services.require_prompt_source(), StaticPrompt)
+
+
+def test_fake_companion_services_use_an_in_memory_store(tmp_path):
+    services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy", profile="companion"))
+    assert services.companion is not None and services.prompt_source is None
+    assert isinstance(services.emotion, FakeEmotionModel)
+    prompt_source, companion = open_prompt_source(services, "u1")
+    assert companion is not None and prompt_source is companion
+    assert companion.persona.name == "小满"
+    with pytest.raises(RuntimeError, match="Companion"):
+        services.require_prompt_source()
+
+
+def test_emotion_model_can_be_disabled_or_reports_a_missing_directory(tmp_path):
+    assert build_emotion_model(ServicesConfig(
+        models_root=tmp_path, companion={"emotion": {"model": "none"}})) is None
+    with pytest.raises(ServiceSetupError, match="emotion-zh-bert"):
+        build_emotion_model(ServicesConfig(models_root=tmp_path))
+    fake = build_emotion_model(ServicesConfig(models_root=tmp_path, fake=True))
+    assert isinstance(fake, FakeEmotionModel)
 
 
 def test_a_quantized_model_directory_is_only_for_the_vllm_backend(tmp_path, monkeypatch):

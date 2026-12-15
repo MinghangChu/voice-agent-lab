@@ -32,6 +32,8 @@ def test_empty_config_uses_defaults(tmp_path):
     assert cfg.general.lang is None
     assert cfg.asr.two_pass is None
     assert cfg.asr.threads is None
+    assert cfg.dialogue.history_turns is None
+    assert cfg.companion.db is None and cfg.companion.persona is None
 
 
 def test_values_and_env_expansion(tmp_path, monkeypatch):
@@ -118,6 +120,12 @@ def test_cli_overrides_yaml(tmp_path):
     assert config.eot_policy.threshold == 0.75 and config.splitter.first_max == 20
 
 
+def test_dialogue_history_turns_from_yaml_and_cli(tmp_path):
+    cfg = load_config(write_config(tmp_path, {"dialogue": {"history_turns": 5}}))
+    assert session_of(serve(cfg), cfg).history_turns == 5
+    assert session_of(serve(cfg, "--history-turns", "3"), cfg).history_turns == 3
+
+
 def test_yaml_overrides_max_utterance_preroll_and_guard_tail(tmp_path):
     cfg = load_config(write_config(tmp_path, {
         "endpoint": {"max_utterance": 20.0, "preroll": 0.5},
@@ -157,6 +165,7 @@ def test_first_sentence_length_defaults_by_language(lang, default):
     {"guard": {"tail": -0.1}},
     {"eot": {"recheck_sec": 0}},
     {"eot": {"threshold": 1.5}},
+    {"dialogue": {"history_turns": 0}},
 ])
 def test_session_values_out_of_range_are_rejected_on_load(tmp_path, data):
     with pytest.raises(ValueError, match="不合法"):
@@ -229,6 +238,12 @@ def test_the_w4_evaluations_run_in_the_support_profile_by_default(tmp_path):
     assert services_config(build_parser(cfg).parse_args(["eval-rag"]), cfg).profile == "chat"
 
 
+def test_eval_companion_runs_in_the_companion_profile():
+    parser = build_parser(None)
+    assert services_config(parser.parse_args(["eval-companion"]), None).profile == "companion"
+    assert services_config(parser.parse_args(["eval-emotion"]), None).profile == "companion"
+
+
 def test_fake_is_only_an_option_where_it_applies(tmp_path):
     cfg = load_config(write_config(tmp_path, {"general": {"fake": True}}))
 
@@ -247,6 +262,25 @@ def test_long_replies_default_for_interruption_evals(tmp_path):
     assert long_replies("eval-bargein") and long_replies("eval-echo")
     assert not long_replies("eval-bargein", "--short-replies")
     assert not long_replies("session", "q.wav")
+
+
+def test_companion_profile_and_settings_from_yaml_and_cli(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "general": {"profile": "companion"},
+        "companion": {"db": "/tmp/mem.db", "persona": "xiaoman", "top_k": 3, "min_score": 0.4,
+                      "emotion": {"model": "emotion-zh-deberta", "min_confidence": 0.6}},
+    }))
+    setup = services_config(build_parser(cfg).parse_args(["serve"]), cfg)
+    assert setup.profile == "companion"
+    assert (setup.companion.db, setup.companion.top_k, setup.companion.min_score) == ("/tmp/mem.db", 3, 0.4)
+    assert (setup.companion.emotion.model, setup.companion.emotion.min_confidence) == (
+        "emotion-zh-deberta", 0.6)
+
+    args = build_parser(cfg).parse_args(
+        ["--persona", "other", "--memory-db", "/tmp/cli.db", "--emotion-model", "none", "serve"])
+    setup = services_config(args, cfg)
+    assert (setup.companion.persona, setup.companion.db) == ("other", "/tmp/cli.db")
+    assert setup.companion.emotion.model == "none"
 
 
 def test_serve_address_from_cli_or_yaml(tmp_path):
@@ -299,6 +333,8 @@ def test_extended_sections_values(tmp_path):
     {"splitter": {"first_max": 0}},
     {"asr": {"threads": 0}},
     {"eot": {"fast": "maybe"}},
+    {"companion": {"top_k": 0}},
+    {"companion": {"emotion": {"min_confidence": 1.5}}},
 ])
 def test_extended_out_of_range_is_rejected(tmp_path, data):
     with pytest.raises(ValueError, match="不合法"):

@@ -1,9 +1,10 @@
 """LLM：带工具调用的流式文本生成。
 
 接口：
-    stream(messages, *, tools, context, should_stop=None) -> AsyncIterator[str | ToolCallStarted | ToolCall]
-        messages 是这一轮之前的对话（不含系统提示词，系统提示词在构造时给定）和用户这句话，
-        context 是检索到的参考资料（没有就是 None），
+    stream(messages, *, system_prompt, tools, context, should_stop=None)
+        -> AsyncIterator[str | ToolCallStarted | ToolCall]
+        messages 是这一轮之前的对话和用户这句话；system_prompt 是这一轮的系统提示词，
+        由调用方按轮传入（见 dialog/prompt.py）；context 是检索到的参考资料（没有就是 None），
         逐段吐出三样东西：回复的文字（通常一段是一个 token）、工具调用的开头、解析完整的工具调用。
         should_stop 是停止开关：生成线程取消不了，generate 每一步都会调用它，
         返回 True 就在这一步之后停下。
@@ -13,77 +14,20 @@
 模型用 Qwen 对话模板的工具调用格式：在输出里写 <tool_call> 加一段 JSON（name、arguments）。
 ToolCallStream 负责把它从文字流里拆出来，标签和 JSON 被切在两个片段之间也能处理。
 
-对话历史（Conversation）由会话入口持有，每次会话一份；大模型只读，不写。
+对话历史由 dialog/conversation.py 持有，每次会话一份；大模型只读，不写。
 播完了写完整回复，被打断只写实际播出去的那部分；执行过的工具调用和结果总是写进去。都由会话决定。
 """
 
 import asyncio
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol, Sequence, runtime_checkable
 
 from ..core.tracing import now
 
-# 语音场景对回答的要求：短、口语化、没有书面符号。回答越短，首句越快出来。
-DEFAULT_SYSTEM_PROMPT = (
-    "你是一个语音助手，正在和用户实时语音对话。你说的每个字都会被直接转成语音播出来。"
-    "请用口语化的中文直接回答，每次不超过两句话、总共不超过 60 个字。"
-    "绝对不要使用序号、列表、引号、括号、Markdown、表情符号，因为语音合成读不了它们。"
-    "如果要列举几个要点，就用口语说出来，比如第一是什么、第二是什么。"
-)
-
-
-# 打断测试用的版本：回答要长，否则用户还没来得及插话，回答就播完了
-LONG_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT.replace(
-    "每次不超过两句话、总共不超过 60 个字。",
-    "每次回答 100 到 150 个字，分三到四个要点展开说，每个要点说完整。",
-)
-
-
-EN_DEFAULT_SYSTEM_PROMPT = (
-    "You are a voice assistant in a live spoken conversation with the user. "
-    "Everything you say is converted directly to speech. "
-    "Answer in conversational English, in at most two sentences and about 40 words in total. "
-    "Never use numbering, lists, quotation marks, brackets, Markdown, or emojis, "
-    "because the speech synthesizer cannot read them. "
-    "If you need to list a few points, say them in words, for example first this, second that."
-)
-EN_LONG_SYSTEM_PROMPT = EN_DEFAULT_SYSTEM_PROMPT.replace(
-    "in at most two sentences and about 40 words in total.",
-    "in 100 to 150 words, in three or four points, each explained fully.",
-)
-
-
-SUPPORT_RULES = (
-    "涉及订单、工单、转人工时，必须先调用工具，再根据工具返回的结果回答。"
-    "用户要求转人工时必须调用 transfer_to_agent，需要建工单时必须调用 create_ticket，"
-    "不能在回答里直接说已经转接或已经建好。"
-    "不要编造订单号、工单号，也不要补充工具没有返回的信息。"
-    "查询某个具体订单、创建工单时，用户没有给出订单号就先询问，不能自己猜一个；"
-    "退换货、保修、耗材、使用方面的政策问题直接根据参考资料回答，不需要订单号。"
-    "回答里的具体规定只能来自工具返回的结果或参考资料，工具和资料都没有的，要如实告诉用户查不到。"
-)
-
-
-def _support_prompt() -> str:
-    voice_rules = DEFAULT_SYSTEM_PROMPT.split("请用口语化", 1)[1]
-    return "你是扫地机器人品牌「小净」的售后客服，正在和用户实时语音对话。" + SUPPORT_RULES + "请用口语化" + voice_rules
-
-
-SUPPORT_SYSTEM_PROMPT = _support_prompt()
-
-
-def system_prompt(lang: str = "zh", long_replies: bool = False, profile: str = "chat") -> str:
-    """按语言和场景取系统提示词。售后助手只有中文。"""
-    if profile == "support":
-        if lang != "zh":
-            raise ValueError("售后助手目前只有中文")
-        return SUPPORT_SYSTEM_PROMPT
-    if lang == "en":
-        return EN_LONG_SYSTEM_PROMPT if long_replies else EN_DEFAULT_SYSTEM_PROMPT
-    return LONG_SYSTEM_PROMPT if long_replies else DEFAULT_SYSTEM_PROMPT
+# 系统提示词在 dialog/prompts.py；这里只负责模型调用和工具调用的流式解析。
 
 
 @dataclass(frozen=True)
@@ -204,36 +148,15 @@ class ToolCallStream:
         return call
 
 
-@dataclass
-class Conversation:
-    """一次会话的对话历史。每次会话新建一份，由会话入口持有，大模型只读。
-
-    每一轮依次是：用户的话；这一轮执行过的工具调用（一条带 tool_calls 的 assistant 消息，
-    加每个调用的结果）；助手的回复。
-    """
-    messages: list[Message] = field(default_factory=list)
-
-    def record(self, user_text: str, reply_text: str, calls: Sequence[ToolRecord] = ()) -> None:
-        """记下一轮。打断时调用方只传实际播出去的那部分回复，没有就传空串；执行过的工具调用照常写。"""
-        self.messages.append({"role": "user", "content": user_text})
-        if calls:
-            self.messages.append({
-                "role": "assistant", "content": "",
-                "tool_calls": [{"type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-                               for c in calls]})
-            self.messages += [{"role": "tool", "name": c.name, "content": json.dumps(c.value, ensure_ascii=False)}
-                              for c in calls]
-        if reply_text:
-            self.messages.append({"role": "assistant", "content": reply_text})
-
-
 @runtime_checkable
 class LLM(Protocol):
     generating: bool
     generate_ends: list[float]
 
-    def stream(self, messages: Sequence[Message], *, tools: Sequence[ToolSpec] = (),
-               context: str | None = None, should_stop=None) -> AsyncIterator[LLMItem]: ...
+    def stream(self, messages: Sequence[Message], *, system_prompt: str,
+               tools: Sequence[ToolSpec] = (), context: str | None = None,
+               max_tokens: int | None = None,
+               should_stop=None) -> AsyncIterator[LLMItem]: ...
 
 
 REFERENCE_PROMPT = (
@@ -256,9 +179,13 @@ class FakeLLM:
         self.calls = calls                    # 对话里还没有这些调用的结果时，先吐出工具调用；有了结果之后再吐 reply
         self.generating = False
         self.generate_ends: list[float] = []
+        self.last_system_prompt: str | None = None
 
-    async def stream(self, messages: Sequence[Message], *, tools: Sequence[ToolSpec] = (),
-                     context: str | None = None, should_stop=None) -> AsyncIterator[LLMItem]:
+    async def stream(self, messages: Sequence[Message], *, system_prompt: str,
+                     tools: Sequence[ToolSpec] = (), context: str | None = None,
+                     max_tokens: int | None = None,
+                     should_stop=None) -> AsyncIterator[LLMItem]:
+        self.last_system_prompt = system_prompt
         self.generating = True
         try:
             await asyncio.sleep(self.first_token_delay)
@@ -292,8 +219,7 @@ def _stop_when(should_stop):
 class LocalQwenLLM:
     """本地 Qwen（transformers，GPU）。模型和分词器只加载一次，每轮对话流式生成。"""
 
-    def __init__(self, model_dir: str | Path, system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-                 max_new_tokens: int = 128):
+    def __init__(self, model_dir: str | Path, max_new_tokens: int = 128):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -305,7 +231,6 @@ class LocalQwenLLM:
         ).to("cuda").eval()
         self.device = self.model.device
         self.max_new_tokens = max_new_tokens
-        self.system_prompt = system_prompt
         self.load_seconds = time.perf_counter() - t0
         self.vram_gb = torch.cuda.memory_allocated() / 1e9
         self.generate_ends: list[float] = []       # 生成线程每次返回的时刻（打断时用来量 LLM 真正停下用了多久）
@@ -323,7 +248,7 @@ class LocalQwenLLM:
         with torch.inference_mode():
             self.model.generate(ids, max_new_tokens=4, do_sample=False)
 
-    def _generate(self, prompt_ids, streamer, should_stop=None) -> None:
+    def _generate(self, prompt_ids, streamer, max_new_tokens: int, should_stop=None) -> None:
         import torch
 
         self.generating = True
@@ -334,7 +259,7 @@ class LocalQwenLLM:
             with torch.inference_mode():
                 self.model.generate(
                     prompt_ids,
-                    max_new_tokens=self.max_new_tokens,
+                    max_new_tokens=max_new_tokens,
                     do_sample=False,          # 贪心解码：同样的问题回答稳定，方便对比延迟
                     streamer=streamer,
                     **kwargs,
@@ -346,17 +271,20 @@ class LocalQwenLLM:
             self.generate_ends.append(time.perf_counter())
             self.generating = False
 
-    async def stream(self, messages: Sequence[Message], *, tools: Sequence[ToolSpec] = (),
-                     context: str | None = None, should_stop=None) -> AsyncIterator[LLMItem]:
+    async def stream(self, messages: Sequence[Message], *, system_prompt: str,
+                     tools: Sequence[ToolSpec] = (), context: str | None = None,
+                     max_tokens: int | None = None,
+                     should_stop=None) -> AsyncIterator[LLMItem]:
         from transformers import TextIteratorStreamer
 
-        prompt = render_prompt(self.tok, self.system_prompt, messages, tools, context)
+        prompt = render_prompt(self.tok, system_prompt, messages, tools, context)
         prompt_ids = self.tok(prompt, return_tensors="pt").input_ids.to(self.device)
 
         # TextIteratorStreamer 是一个线程安全队列：generate 在线程里往里塞 token，这里往外取
         streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True)
         parser = ToolCallStream()
-        worker = asyncio.create_task(asyncio.to_thread(self._generate, prompt_ids, streamer, should_stop))
+        worker = asyncio.create_task(asyncio.to_thread(
+            self._generate, prompt_ids, streamer, max_tokens or self.max_new_tokens, should_stop))
 
         try:
             while True:

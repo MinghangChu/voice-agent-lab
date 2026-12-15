@@ -240,7 +240,8 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
             else:
                 mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, on_event=on_event)
+    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+                                on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
@@ -314,7 +315,8 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
             # 发生过打断：这是新回复播完；没发生过：旧回复播完。两种情况本例都可以结束了
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, on_event=on_event)
+    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+                                on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
         writer.write(r)
@@ -392,7 +394,8 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
         if kind == "play_done":
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, on_event=on_event)
+    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+                                on_event=on_event)
     return {
         "echo_db": echo_db,
         "self_interrupted": any(TraceEvent.BARGE_IN in r.events for r in records),

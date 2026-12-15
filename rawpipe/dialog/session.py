@@ -38,6 +38,7 @@ import asyncio
 import enum
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import count
 from typing import Any, AsyncIterator, Callable
 
 from ..audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE, frames_for, rms_db
@@ -50,10 +51,12 @@ from ..endpointing.entity import looks_like_entity_tail
 from ..endpointing.eot import WINDOW_BYTES, EOTModel
 from ..endpointing.vad import VAD
 from ..services.factory import Services
-from ..services.llm import LLM, Conversation, ToolCallStarted, ToolRecord
+from ..services.llm import LLM, ToolCallStarted, ToolRecord
 from ..services.stt import STT, OfflineSTT
 from ..services.tts import TTS, Filler
 from .agent import Agent, AnswerItem, Retrieved, ToolCalled
+from .conversation import Conversation
+from .prompt import PromptSource
 from .sentence import SentenceSplitter
 
 TAIL_KEEP_SEC = 0.3        # 二次识别最多保留多长的句尾静音（见 _listen.finish_utterance）
@@ -105,6 +108,8 @@ class _Ctx:
     """整个会话共用的东西。只在事件循环线程里访问，不需要加锁。"""
 
     def __init__(self) -> None:
+        self.started = now()                     # 会话起点，所有 session_start_ms 都以它为零点
+        self.turn_ids = count(1)                 # 轮次编号在开口时就分配，浏览器要靠它关联
         self.up: asyncio.Queue = asyncio.Queue()
         self.down: asyncio.Queue = asyncio.Queue()
         self.events: asyncio.Queue = asyncio.Queue()
@@ -238,9 +243,9 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, stt: STT, config: Session
         fed_now = False
         for name, at in ep.feed(is_speech):
             if name == "speech_start":
-                trace = TurnTrace(0)
-                trace.text["interrupted"] = False
                 onset = next(t for i, t, _ in preroll if i == at)
+                trace = TurnTrace(next(ctx.turn_ids), session_start_sec=onset - ctx.started)
+                trace.text["interrupted"] = False
                 trace.events[TraceEvent.TURN_START] = onset              # 一轮从用户真正开口算起
                 trace.events[TraceEvent.SPEECH_START] = onset
                 trace.counts[TraceEvent.SPEECH_START] = 1
@@ -342,11 +347,15 @@ async def _sentences(items: AsyncIterator[AnswerItem], splitter: SentenceSplitte
 
 
 async def _reply(ctx: _Ctx, prompt: str, agent: Agent, tts: TTS, config: SessionConfig,
-                 conversation: Conversation, filler: Filler | None = None) -> None:
+                 conversation: Conversation, prompt_source: PromptSource,
+                 filler: Filler | None = None) -> None:
     """回复 worker：编排（LLM、工具调用）-> 切句 -> TTS -> 下行队列。每次回复起一个，可以被取消。
 
     should_stop 是给线程里的 generate 用的停止开关：线程本身取消不了，靠它让 generate 自己退出。
     这个函数被取消时，正在合成的那一句剩下的音频自然就丢了，不会进下行队列。
+
+    系统提示词在回复线程里按轮取：检索记忆可能花几十毫秒，放在这里既能和打断共存，
+    又不会阻塞状态机。
     """
     trace = ctx.trace
     assert trace is not None
@@ -371,7 +380,15 @@ async def _reply(ctx: _Ctx, prompt: str, agent: Agent, tts: TTS, config: Session
             row[1] += 1
             ctx.filler_frames += 1
 
-    items = agent.answer(prompt, conversation.messages, should_stop=should_stop)
+    history = conversation.recent(config.history_turns)
+    t0_prompt = now()
+    turn_prompt = await prompt_source.for_turn(prompt, history)
+    for stage, seconds in turn_prompt.timings.items():
+        trace.busy(stage, seconds)
+    if turn_prompt.trace:
+        trace.busy("prompt", now() - t0_prompt)
+        trace.text["prompt_context"] = turn_prompt.trace
+    items = agent.answer(prompt, history, system_prompt=turn_prompt.system, should_stop=should_stop)
     async for sent in _sentences(items, splitter, trace, ctx.tool_log, on_tool_started=play_filler):
         if should_stop():
             return
@@ -410,6 +427,7 @@ async def _play(ctx: _Ctx, sink: AudioSink) -> None:
                 ctx.events.put_nowait(Event(EventKind.PLAY_FIRST))   # 第一帧开始播：THINKING -> SPEAKING
             if ctx.played >= ctx.filler_frames and TraceEvent.ANSWER_FIRST not in trace.events:
                 trace.mark(TraceEvent.ANSWER_FIRST)                  # 话术之后，答案的第一个字开始播
+                await sink.begin(trace.turn_id)                      # 浏览器据此关联这一轮的音频
             ctx.played += 1
             wrote += 1
             await sink.write(item.data)
@@ -489,9 +507,12 @@ async def _interrupt(ctx: _Ctx, llm: LLM, tts: TTS, conversation: Conversation) 
 # ---------------------------------------------------------------- 会话
 
 async def run_session(source: AudioSource, sink: AudioSink, services: Services, config: SessionConfig, *,
+                      prompt_source: PromptSource,
                       conversation: Conversation | None = None,
                       on_event: Callable[[str, TurnTrace | None], None] | None = None) -> list[TurnTrace]:
     """跑完一段连续的音频：里面有几句话就回复几次，播放中用户开口就打断。
+
+    prompt_source 每轮给出系统提示词：聊天/售后用固定的 StaticPrompt，陪伴场景由 Companion 生成。
 
     conversation 是这次会话的对话历史；不传就新建一份。会话结束时它里面是完整的问答（被打断的轮次
     只含实际播出去的部分）。
@@ -510,15 +531,13 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
     ctx = _Ctx()
     ep = Endpointer(config.min_speech_sec, config.min_silence_sec, config.max_utterance_sec)
     records: list[TurnTrace] = []
-    t_session = now()
-    next_id = 1
     source_done = False
 
     def step(kind: str, new_state: State | None) -> None:
         old = ctx.state
         if new_state is not None:
             ctx.state = new_state
-        row = [round((now() - t_session) * 1000, 1), str(old), kind,
+        row = [round((now() - ctx.started) * 1000, 1), str(old), kind,
                str(new_state) if new_state is not None else ""]
         ctx.state_log.append(row)
         if new_state is not None and ctx.trace is not None:
@@ -527,11 +546,8 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
             on_event(kind, ctx.trace)
 
     def close_turn(*, interrupted: bool = False, aborted: bool = False, note: str | None = None) -> None:
-        nonlocal next_id
         tr = ctx.trace
         assert tr is not None
-        tr.turn_id = next_id
-        next_id += 1
         tr.text["frames_played"] = ctx.played                       # 这次回复实际播出的帧数
         tr.text["frames_produced"] = sum(n for _, n in ctx.sent_frames)   # 合成出来、放进下行队列的帧数
         ctx.sent_frames, ctx.played, ctx.tool_log, ctx.filler_frames = [], 0, [], 0
@@ -575,7 +591,7 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     assert trace is not None
                     pending = trace.text.get("asr_text", "") if ctx.played <= ctx.filler_frames else ""
                     trace.text.setdefault("state_log", []).append(
-                        [round((now() - t_session) * 1000, 1), str(ctx.state), "barge_in", str(State.USER_SPEAKING)])
+                        [round((now() - ctx.started) * 1000, 1), str(ctx.state), "barge_in", str(State.USER_SPEAKING)])
                     if on_event:
                         on_event("barge_in", trace)
                     await _interrupt(ctx, llm, tts, conversation)
@@ -624,7 +640,8 @@ async def run_session(source: AudioSource, sink: AudioSink, services: Services, 
                     ctx.played = 0
                     ctx.filler_frames = 0
                     ctx.stop = asyncio.Event()                 # 新的回复配一个新的标志位
-                    ctx.reply = spawn(_reply(ctx, prompt, services.agent, tts, config, conversation, services.filler))
+                    ctx.reply = spawn(_reply(ctx, prompt, services.agent, tts, config, conversation,
+                                             prompt_source, services.filler))
                     ctx.player = spawn(_play(ctx, sink))
                     step(EventKind.UTTERANCE_END, State.THINKING)
 

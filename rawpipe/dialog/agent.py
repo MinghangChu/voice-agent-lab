@@ -57,9 +57,13 @@ class Agent:
         self.kb = kb
         self._tools = {tool.spec.name: tool for tool in tools}
 
-    async def answer(self, prompt: str, history: Sequence[Message], *,
+    async def answer(self, prompt: str, history: Sequence[Message], *, system_prompt: str,
                      should_stop=None) -> AsyncIterator[AnswerItem]:
-        """生成对用户这句话的回复。history 是这一轮之前的对话，不会被修改。"""
+        """生成对用户这句话的回复。
+
+        history 是这一轮之前的对话，不会被修改；system_prompt 是这一轮的系统提示词，
+        由 PromptSource 按用户和轮次生成，Agent 不持有它。
+        """
         messages: list[Message] = [*history, {"role": "user", "content": prompt}]
         said = "".join(str(m["content"]) for m in messages if m["role"] == "user")
         specs = [tool.spec for tool in self._tools.values()]
@@ -73,7 +77,8 @@ class Agent:
             context = self.kb.references(hits) if hits and hits[0].score >= self.kb.min_score else NO_MATCH
         for round_no in range(self.max_rounds + 1):
             calls: list[ToolCall] = []
-            async for item in self.llm.stream(messages, tools=specs, context=context, should_stop=should_stop):
+            async for item in self.llm.stream(messages, system_prompt=system_prompt, tools=specs,
+                                              context=context, should_stop=should_stop):
                 if isinstance(item, ToolCall):
                     calls.append(item)
                 else:

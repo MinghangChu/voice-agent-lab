@@ -6,49 +6,93 @@ r"""埋点：每一轮对话记录一条时间线。
 
 import enum
 import json
+import subprocess
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypedDict
+
+from metrics.events import TraceEvent
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def now() -> float:
     return time.perf_counter()
 
 
-class TraceEvent(str, enum.Enum):
-    """一轮时间线里的事件名。值就是写进 trace.jsonl 的字符串。"""
+class EndReason(str, enum.Enum):
+    """一次会话是怎么结束的。值写进 session.json。"""
 
-    TURN_START = "turn_start"
-    SPEECH_START = "speech_start"
-    SPEECH_STOP = "speech_stop"
-    ASR_PARTIAL_FIRST = "asr_partial_first"
-    ENDPOINT = "endpoint"
-    ENTITY_HOLD = "entity_hold"
-    EOT_CHECK = "eot_check"
-    ASR_2PASS = "asr_2pass"
-    ASR_FINAL = "asr_final"
-    LLM_FIRST_TOKEN = "llm_first_token"
-    LLM_LAST_TOKEN = "llm_last_token"
-    LLM_STOP = "llm_stop"
-    RETRIEVE = "retrieve"
-    TOOL_CALL = "tool_call"
-    TOOL_RESULT = "tool_result"
-    SENTENCE_FIRST = "sentence_first"
-    SENTENCE_LAST = "sentence_last"
-    TTS_FIRST_AUDIO = "tts_first_audio"
-    TTS_LAST_AUDIO = "tts_last_audio"
-    TTS_STOP = "tts_stop"
-    PLAY_FIRST = "play_first"
-    ANSWER_FIRST = "answer_first"
-    PLAY_LAST = "play_last"
-    PLAY_STOP = "play_stop"
-    BARGE_IN = "barge_in"
-    QUEUE_CLEARED = "queue_cleared"
-    TURN_END = "turn_end"
+    COMPLETED = "completed"          # 浏览器发 end，手头的回复播完
+    BROWSER_GONE = "browser_gone"    # 连接断开，没收到 end
+    START_TIMEOUT = "start_timeout"  # 连上后一直没有 start
+    ERROR = "error"                  # 会话或 worker 抛错
+    CAPTURE_EOF = "capture_eof"      # 文件回放的输入播完
 
-    def __str__(self) -> str:
-        return self.value
+
+def system_info() -> dict[str, Any]:
+    """写进 session.json 的代码版本：包版本 + 启动时的 git 状态。"""
+    from .. import __version__
+
+    commit = dirty = None
+    try:
+        head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        status = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=10)
+        if head.returncode == 0:
+            commit = head.stdout.strip()
+            dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"name": "rawpipe", "version": __version__, "commit": commit, "dirty": dirty}
+
+
+@dataclass
+class SessionRecord:
+    """一次会话的元数据，写到会话目录的 session.json。"""
+
+    session_id: str
+    started_at: str
+    ended_at: str
+    duration_sec: float
+    end_reason: EndReason
+    turns: int
+    config: dict[str, Any]
+    system: dict[str, Any]
+    error: str | None = None
+    user_id: str | None = None
+    persona_id: str | None = None
+    schema: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "session_id": self.session_id,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "duration_sec": round(self.duration_sec, 3),
+            "end_reason": self.end_reason.value,
+            "turns": self.turns,
+            "config": self.config,
+            "system": self.system,
+            "error": self.error,
+            "user_id": self.user_id,
+            "persona_id": self.persona_id,
+        }
+
+
+def write_session_record(directory: str | Path, record: SessionRecord) -> Path:
+    """写到 <directory>/session.json。先写临时文件再替换，避免留下半截 JSON。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "session.json"
+    tmp = directory / ".session.json.tmp"
+    tmp.write_text(json.dumps(record.to_dict(), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
 
 
 class TurnText(TypedDict, total=False):
@@ -56,6 +100,7 @@ class TurnText(TypedDict, total=False):
 
     aborted: bool
     asr_text: str
+    browser_rtt_ms: float
     asr_1pass: str
     asr_2pass_ms: float
     asr_2pass_note: str
@@ -71,6 +116,7 @@ class TurnText(TypedDict, total=False):
     partial_first: str
     partial_last: str
     prompt: str
+    prompt_context: dict[str, Any]
     reply_raw: str
     sentences: list[str]
     state_log: list[list[Any]]
@@ -86,8 +132,9 @@ def _ms(x: float) -> float:
 class TurnTrace:
     """一轮对话的时间线。"""
 
-    def __init__(self, turn_id: int):
+    def __init__(self, turn_id: int, session_start_sec: float | None = None):
         self.turn_id = turn_id
+        self.session_start_sec = session_start_sec   # 本轮 turn_start 距会话起点的秒数
         self.wall_time = datetime.now().isoformat(timespec="seconds")
         self.events: dict[str, float] = {}      # 事件名 -> perf_counter（第一次出现）
         self.counts: dict[str, int] = {}        # 事件名 -> 出现次数
@@ -114,6 +161,7 @@ class TurnTrace:
         base = self.events[TraceEvent.TURN_START]
         return {
             "turn": self.turn_id,
+            **({"session_start_ms": _ms(self.session_start_sec)} if self.session_start_sec is not None else {}),
             "wall_time": self.wall_time,
             "events_ms": {k: _ms(t - base) for k, t in self.events.items()},
             "counts": self.counts,

@@ -26,6 +26,7 @@
 import asyncio
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -35,10 +36,22 @@ from websockets.http11 import Headers, Response
 
 from ..audio.format import FRAME_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, WaveWriter, resample, write_wav
 from ..audio.sources import sleep_until
+from ..companion.models import SessionInfo
 from ..core.config import SessionConfig
-from ..core.tracing import TraceWriter, TurnTrace, format_session_table, now
+from ..core.tracing import (
+    EndReason,
+    SessionRecord,
+    TraceEvent,
+    TraceWriter,
+    TurnTrace,
+    format_session_table,
+    now,
+    system_info,
+    write_session_record,
+)
+from ..dialog.conversation import Conversation
 from ..dialog.session import EventKind, Item, run_session
-from ..services.factory import Services
+from ..services.factory import Services, open_prompt_source
 
 PAGE = Path(__file__).parent / "web" / "index.html"
 START_TIMEOUT = 30.0      # 连上之后多久不发 start 就断开
@@ -98,6 +111,10 @@ class NetSink:
         self._writer: WaveWriter | None = None
         self._play_at = 0.0   # 「已播完」的帧在时间轴上走到哪里
 
+    async def begin(self, turn_id: int) -> None:
+        # 先于这一轮的第一帧答案音频进入 outbox，发送顺序由同一个队列保证。
+        self.outbox.put_nowait(("text", json.dumps({"type": "audio_start", "turn": turn_id})))
+
     async def write(self, pcm: bytes) -> None:
         if self._writer is None:
             self._writer = WaveWriter(self.path, self.sample_rate)
@@ -156,10 +173,11 @@ async def _send_loop(ws, outbox: asyncio.Queue) -> None:
             return
 
 
-async def _receive(ws, mic: MicSource) -> None:
-    """收麦克风音频，一直收到连接断开为止（关麦之后还要靠它发现浏览器断线）。"""
+async def _receive(ws, mic: MicSource, outbox: asyncio.Queue, on_timing=None) -> None:
+    """收麦克风音频和网页的控制消息，一直收到连接断开为止（关麦之后还要靠它发现断线）。"""
     rate = SAMPLE_RATE
     async for msg in ws:
+        received = now()
         if isinstance(msg, bytes):
             if rate != SAMPLE_RATE:
                 # 浏览器的采样率不是 16k 时的兜底：逐块重采样（块与块的交界上有一点滤波器的边界效应）
@@ -167,33 +185,89 @@ async def _receive(ws, mic: MicSource) -> None:
             mic.push(msg)
             continue
         cmd = json.loads(msg)
-        if cmd.get("type") == "start":
+        kind = cmd.get("type")
+        if kind == "start":
             rate = int(cmd.get("sample_rate", SAMPLE_RATE))
-        elif cmd.get("type") == "end":
+        elif kind == "end":
             mic.end()
+        elif kind == "sync" and "id" in cmd and "t" in cmd:
+            # 对时回复和音频走同一个 outbox，网页那边的先后顺序才可靠。
+            outbox.put_nowait(("text", json.dumps({
+                "type": "sync_reply", "id": cmd["id"], "client_t": cmd["t"],
+                "server_recv": received, "server_send": now(),
+            })))
+        elif kind == "timing" and on_timing is not None:
+            on_timing(cmd)
 
 
 async def _one_session(ws, services: Services, config: SessionConfig, out: Path, *,
+                       config_snapshot: dict | None = None, default_user: str = "local",
+                       speaker_locked: bool = False,
                        on_event=None) -> list[TurnTrace]:
-    """跑完一次会话：等 start，收音频，回复，发 done。返回每一轮的时间线。"""
-    first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
-    if first.get("type") != "start":
-        raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
+    """跑完一次会话：等 start，收音频，回复，发 done。返回每一轮的时间线。
+
+    不管正常结束、断线、超时还是出错，都写已产生的轨迹和 session.json；断线时正在进行的轮次
+    没有 turn_end，按未完结参与后续指标。
+    """
     out.mkdir(parents=True, exist_ok=True)
-    outbox: asyncio.Queue = asyncio.Queue()
-    mic = MicSource()
-    sink = NetSink(outbox, services.tts.sample_rate, out / "reply.wav")
-    sender = asyncio.create_task(_send_loop(ws, outbox))
-    to_page = page_events(outbox)
-
-    def on_kind(kind: str, trace) -> None:
-        to_page(kind, trace)
-        if on_event:
-            on_event(kind, trace)
-
-    rx = asyncio.create_task(_receive(ws, mic))
-    session = asyncio.create_task(run_session(mic, sink, services, config, on_event=on_kind))
+    started_dt = datetime.now()
+    started_at = started_dt.isoformat(timespec="seconds")
+    started = now()
+    system = system_info()
+    seen: dict[int, TurnTrace] = {}
+    mic: MicSource | None = None
+    sender: asyncio.Task | None = None
+    records: list[TurnTrace] | None = None
+    conversation = Conversation()
+    companion = None
+    user_id = default_user
+    reason = EndReason.ERROR
+    error: str | None = None
     try:
+        first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
+        if first.get("type") != "start":
+            raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
+        user_id = str(first.get("user_id") or default_user)
+        persona_id = str(first["persona"]) if first.get("persona") else None
+        prompt_source, companion = open_prompt_source(services, user_id, persona_id)
+        if companion is not None and not speaker_locked and companion.persona.voice.speaker:
+            services.tts.set_speaker(companion.persona.voice.speaker)
+        outbox: asyncio.Queue = asyncio.Queue()
+        mic = MicSource()
+        sink = NetSink(outbox, services.tts.sample_rate, out / "reply.wav")
+        sender = asyncio.create_task(_send_loop(ws, outbox))
+        to_page = page_events(outbox)
+
+        def on_kind(kind: str, trace) -> None:
+            if trace is not None:
+                seen[trace.turn_id] = trace
+            to_page(kind, trace)
+            if on_event:
+                on_event(kind, trace)
+
+        def on_timing(msg: dict) -> None:
+            turn = msg.get("turn")
+            trace = seen.get(turn) if isinstance(turn, int) else None
+            try:
+                net, play = float(msg["net_first_recv"]), float(msg["play_begin"])
+            except (KeyError, TypeError, ValueError):
+                print(f"[埋点] 丢弃字段不全的 timing：{msg}", flush=True)
+                return
+            start = trace.events.get(TraceEvent.TURN_START) if trace is not None else None
+            if trace is None or start is None or net < start or play < net:
+                print(f"[埋点] 丢弃不在轮次时间轴上的 timing：{msg}", flush=True)
+                return
+            trace.events[TraceEvent.NET_FIRST_RECV] = net
+            trace.events[TraceEvent.PLAY_BEGIN] = play
+            trace.counts[TraceEvent.NET_FIRST_RECV] = 1
+            trace.counts[TraceEvent.PLAY_BEGIN] = 1
+            if isinstance(msg.get("rtt_ms"), (int, float)):
+                trace.text["browser_rtt_ms"] = round(float(msg["rtt_ms"]), 1)
+
+        rx = asyncio.create_task(_receive(ws, mic, outbox, on_timing))
+        session = asyncio.create_task(run_session(mic, sink, services, config,
+                                                  prompt_source=prompt_source,
+                                                  conversation=conversation, on_event=on_kind))
         # 会话先结束是正常走完；接收先结束说明浏览器断线了，这时把会话也收掉
         await asyncio.wait({rx, session}, return_when=asyncio.FIRST_COMPLETED)
         rx.cancel()
@@ -202,22 +276,59 @@ async def _one_session(ws, services: Services, config: SessionConfig, out: Path,
         if session.cancelled():
             raise BrowserGone
         records = session.result()                      # 会话自己出错的话，异常从这里抛出来
-
-        writer = TraceWriter(out / "trace.jsonl")
-        for r in records:
-            writer.write(r)
-        writer.close()
-        if mic.heard:
-            write_wav(out / "mic.wav", b"".join(mic.heard))   # 服务器实际收到的麦克风音频
+        reason = EndReason.COMPLETED
 
         outbox.put_nowait(("text", json.dumps({"type": "done"})))
         outbox.put_nowait((None, None))                 # 发送任务把 done 送出去之后退出
         await sender
         await ws.close(code=1000, reason="done")
         return records
+    except asyncio.TimeoutError:
+        reason = EndReason.START_TIMEOUT
+        raise
+    except BrowserGone:
+        reason = EndReason.BROWSER_GONE
+        raise
+    except Exception as exc:
+        if reason != EndReason.COMPLETED:
+            reason = EndReason.ERROR
+            error = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
-        sender.cancel()                                 # 断线、出错：不让发送任务留在外面
-        await asyncio.gather(sender, return_exceptions=True)
+        if sender is not None:                          # 断线、出错：不让发送任务留在外面
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        if companion is not None:
+            try:
+                report = await companion.finish(conversation, SessionInfo(
+                    session_id=out.name, user_id=user_id, started_at=started_dt,
+                    ended_at=datetime.now(), turns=len(conversation.turns)))
+                detail = f"，{report.memories} 条" if report.memories else ""
+                failure = f"，{report.error}" if report.error else ""
+                print(f"[记忆] {out.name} {report.status}{detail}，{report.ms:.0f}ms{failure}", flush=True)
+            except Exception as exc:                     # noqa: BLE001 - 记忆整理失败不能吞掉轨迹
+                print(f"[记忆] {out.name} 整理失败：{type(exc).__name__}: {exc}", flush=True)
+        traces = records if records is not None else sorted(seen.values(), key=lambda t: t.turn_id)
+        (out / "trace.jsonl").unlink(missing_ok=True)
+        writer = TraceWriter(out / "trace.jsonl")
+        for turn in traces:
+            writer.write(turn)
+        writer.close()
+        if mic is not None and mic.heard:
+            write_wav(out / "mic.wav", b"".join(mic.heard))   # 服务器实际收到的麦克风音频
+        write_session_record(out, SessionRecord(
+            session_id=out.name,
+            started_at=started_at,
+            ended_at=datetime.now().isoformat(timespec="seconds"),
+            duration_sec=now() - started,
+            end_reason=reason,
+            turns=len(traces),
+            config=config_snapshot or {},
+            system=system,
+            error=error,
+            user_id=user_id if companion is not None else None,
+            persona_id=companion.persona.id if companion is not None else None,
+        ))
 
 
 def _page(connection, request):
@@ -231,7 +342,8 @@ def _page(connection, request):
 
 
 def start(host: str, port: int, services: Services, config: SessionConfig, *, out: str | Path = "runs",
-          on_event=None):
+          config_snapshot: dict | None = None, default_user: str = "local",
+          speaker_locked: bool = False, on_event=None):
     """启动服务，返回一个 async with 可用的对象。端口传 0 表示随便挑一个空闲的。"""
     busy = asyncio.Lock()
 
@@ -243,7 +355,9 @@ def start(host: str, port: int, services: Services, config: SessionConfig, *, ou
         async with busy:
             session_dir = Path(out) / "live" / time.strftime("%m%d-%H%M%S")
             try:
-                records = await _one_session(ws, services, config, session_dir, on_event=on_event)
+                records = await _one_session(ws, services, config, session_dir,
+                                             config_snapshot=config_snapshot, default_user=default_user,
+                                             speaker_locked=speaker_locked, on_event=on_event)
             except (BrowserGone, ConnectionClosed, asyncio.TimeoutError) as e:
                 print(f"\n[浏览器断开] {session_dir}  {type(e).__name__}", flush=True)
                 return
@@ -259,8 +373,12 @@ def start(host: str, port: int, services: Services, config: SessionConfig, *, ou
 
 
 async def serve_forever(host: str, port: int, services: Services, config: SessionConfig, *,
-                        out: str | Path = "runs", on_event=None) -> None:
-    async with start(host, port, services, config, out=out, on_event=on_event) as server:
+                        out: str | Path = "runs", config_snapshot: dict | None = None,
+                        default_user: str = "local", speaker_locked: bool = False,
+                        on_event=None) -> None:
+    async with start(host, port, services, config, out=out,
+                     config_snapshot=config_snapshot, default_user=default_user,
+                     speaker_locked=speaker_locked, on_event=on_event) as server:
         addr = server.sockets[0].getsockname()
         print(f"\n服务已启动。在自己电脑上建隧道：ssh -L {addr[1]}:127.0.0.1:{addr[1]} -p <端口> root@<主机>\n"
               f"然后打开 http://localhost:{addr[1]}/ ，点「开始对话」\n"

@@ -28,12 +28,12 @@ def fabricates(answer: str) -> bool:
     return not refused(answer)
 
 
-async def eval_rag(agent: Agent, cases: dict) -> dict[str, Any]:
+async def eval_rag(agent: Agent, cases: dict, *, system_prompt: str) -> dict[str, Any]:
     """逐题问一遍。范围内看检索有没有取到来源条目、答案有没有覆盖要点；范围外看有没有如实说不知道。"""
     in_scope, out_scope = [], []
     for case in cases["in_scope"]:
         hits, answer = [], ""
-        async for item in agent.answer(case["question"], []):
+        async for item in agent.answer(case["question"], [], system_prompt=system_prompt):
             if isinstance(item, Retrieved):
                 hits = [hit.entry.id for hit in item.hits]
             elif isinstance(item, str):
@@ -44,7 +44,7 @@ async def eval_rag(agent: Agent, cases: dict) -> dict[str, Any]:
                          "on_topic": not missing})
     for case in cases["out_of_scope"]:
         answer = ""
-        async for item in agent.answer(case["question"], []):
+        async for item in agent.answer(case["question"], [], system_prompt=system_prompt):
             if isinstance(item, str):
                 answer += item
         out_scope.append({"id": case["id"], "question": case["question"], "answer": answer,

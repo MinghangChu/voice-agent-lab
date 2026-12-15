@@ -1,0 +1,503 @@
+"""陪伴核心：SQLite 记忆、人设、提示词、抽取和跨会话续接。全部用假编码器/假 LLM。"""
+
+import asyncio
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pytest
+
+from rawpipe.cli.commands import cmd_memory
+from rawpipe.cli.main import build_parser
+from rawpipe.companion import (
+    CompanionBackend,
+    CompanionError,
+    ExtractionError,
+    MemoryExtractor,
+    MemoryItem,
+    MemoryReport,
+    MemoryStore,
+    MemoryStoreError,
+    PersonaCatalog,
+    PersonaError,
+    SessionInfo,
+    render_transcript,
+)
+from rawpipe.companion.models import Memory, Persona, UserRecord
+from rawpipe.companion.prompt import build_prompt
+from rawpipe.core.config import CompanionSettings
+from rawpipe.dialog.conversation import Conversation
+from rawpipe.services.embeddings import TextEmbedder
+from rawpipe.services.emotion import EmotionResult
+from rawpipe.services.llm import ToolCall, ToolCallStarted, ToolRecord
+
+VECTORS = {"小林": (1.0, 0.0, 0.0, 0.0), "面试": (0.0, 1.0, 0.0, 0.0),
+           "猫": (0.0, 0.0, 1.0, 0.0), "狗": (0.0, 0.0, 0.0, 1.0)}
+
+
+def fake_encode(texts):
+    out = np.zeros((len(texts), 4), dtype=np.float64)
+    for row, text in enumerate(texts):
+        for word, vector in VECTORS.items():
+            if word in text:
+                out[row] += vector
+    return out
+
+
+EMBEDDER = TextEmbedder(fake_encode, "test:4", 4)
+
+PERSONA_TEXT = """
+id: xiaoman
+name: 小满
+role: 陪伴型朋友
+relationship: 一个认识很久、可以放松聊天的朋友
+personality: 温柔、真诚、有分寸
+speaking_style: 口语化短句，先接住情绪再回应内容
+boundaries:
+  - 不假装自己是人类
+reply_chars: 80
+"""
+
+
+def make_report() -> MemoryReport:
+    return MemoryReport(
+        summary="用户说了自己的名字，最近在准备面试。",
+        items=[
+            MemoryItem(kind="fact", text="用户叫小林", importance=0.9, pinned=True),
+            MemoryItem(kind="event", text="用户最近在准备面试", importance=0.6, pinned=False),
+        ],
+    )
+
+
+def make_session(session_id: str = "s1", user_id: str = "u1", turns: int = 1) -> SessionInfo:
+    now = datetime.now()
+    return SessionInfo(session_id, user_id, now, now + timedelta(seconds=3), turns)
+
+
+class FakeExtractor:
+    def __init__(self, report: MemoryReport | None = None, error: Exception | None = None):
+        self.report = report or make_report()
+        self.error = error
+        self.transcripts: list[str] = []
+        self.existing: list[tuple[str, ...]] = []
+
+    async def extract(self, transcript: str, today: date,
+                      existing=()) -> MemoryReport:
+        self.transcripts.append(transcript)
+        self.existing.append(tuple(existing))
+        if self.error is not None:
+            raise self.error
+        return self.report
+
+
+def persona_dir(tmp_path):
+    path = tmp_path / "personas"
+    path.mkdir(exist_ok=True)
+    (path / "xiaoman.yaml").write_text(PERSONA_TEXT, encoding="utf-8")
+    return path
+
+
+def settings(tmp_path) -> CompanionSettings:
+    return CompanionSettings(db=str(tmp_path / "memory.db"), persona_dir=str(persona_dir(tmp_path)))
+
+
+# ---------------------------------------------------------------- Persona
+
+
+def test_persona_catalog_loads_yaml_and_rejects_duplicates(tmp_path):
+    path = persona_dir(tmp_path)
+    catalog = PersonaCatalog(path)
+    assert catalog.ids() == ["xiaoman"] and catalog.get("xiaoman").name == "小满"
+    (path / "copy.yaml").write_text(PERSONA_TEXT, encoding="utf-8")
+    with pytest.raises(PersonaError, match="重复"):
+        PersonaCatalog(path)
+
+
+def test_persona_catalog_rejects_missing_or_malformed_files(tmp_path):
+    with pytest.raises(PersonaError, match="不存在"):
+        PersonaCatalog(tmp_path / "nope")
+    path = tmp_path / "empty"
+    path.mkdir()
+    (path / "broken.yaml").write_text("id: [", encoding="utf-8")
+    with pytest.raises(PersonaError, match="YAML"):
+        PersonaCatalog(path)
+
+
+# ---------------------------------------------------------------- 存储
+
+
+def test_store_creates_user_and_loads_a_snapshot(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        assert store.get_user("u1") is None
+        user = store.create_user("u1", "xiaoman")
+        assert store.get_user("u1") == user
+        store.begin_session(make_session())
+        store.set_extract_status("s1", "ok")
+        written = store.add_memories(make_session(), make_report())
+        assert written == 3
+        snapshot = store.load_snapshot(store.get_user("u1"))
+        assert len(snapshot.memories) == 3
+        assert [m.text for m in snapshot.pinned] == ["用户叫小林"]
+        assert snapshot.summary is not None and snapshot.summary.text.startswith("用户说了")
+        assert snapshot.vectors.shape == (3, 4)
+    finally:
+        store.close()
+
+
+def test_begin_session_is_idempotent_and_counts_only_new_sessions(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.begin_session(make_session())
+        assert store.get_user("u1").session_count == 1
+    finally:
+        store.close()
+
+
+def test_memories_are_isolated_per_user(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.create_user("u2", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+        assert store.load_snapshot(store.get_user("u2")).memories == ()
+        assert store.list_memories("u2") == []
+    finally:
+        store.close()
+
+
+def test_near_identical_memory_is_updated_instead_of_duplicated(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+        updated = MemoryReport(summary="用户又说了一次。", items=[
+            MemoryItem(kind="fact", text="用户叫小林。", importance=0.95, pinned=True)])
+        store.add_memories(make_session(), updated)
+        facts = [m for m in store.list_memories("u1") if m.kind == "fact"]
+        assert len(facts) == 1 and facts[0].text == "用户叫小林。"
+        assert len([m for m in store.list_memories("u1") if m.kind == "summary"]) == 1
+    finally:
+        store.close()
+
+
+def test_a_fragment_does_not_create_a_second_memory(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), MemoryReport(summary="一", items=[
+            MemoryItem(kind="event", text="用户最近在准备一场考试", importance=0.8, pinned=False)]))
+        store.add_memories(make_session(), MemoryReport(summary="二", items=[
+            MemoryItem(kind="event", text="准备一场考试", importance=0.8, pinned=False)]))
+        events = [m for m in store.list_memories("u1") if m.kind == "event"]
+        assert [m.text for m in events] == ["用户最近在准备一场考试"]
+    finally:
+        store.close()
+
+
+def test_forget_and_clear_remove_memories(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+        fact = next(m for m in store.list_memories("u1") if m.kind == "fact")
+        assert store.forget("u1", fact.id) is True
+        assert all(m.id != fact.id for m in store.list_memories("u1"))
+        assert store.clear("u1") is True
+        assert store.get_user("u1") is None
+    finally:
+        store.close()
+
+
+def test_a_different_embedder_is_rejected(tmp_path):
+    path = tmp_path / "memory.db"
+    MemoryStore(path, EMBEDDER).close()
+    with pytest.raises(MemoryStoreError, match="向量模型"):
+        MemoryStore(path, TextEmbedder(fake_encode, "other:4", 4))
+
+
+def test_reindex_switches_the_embedder_and_keeps_the_texts(tmp_path):
+    path = tmp_path / "memory.db"
+    store = MemoryStore(path, EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+    finally:
+        store.close()
+
+    other = TextEmbedder(lambda texts: np.ones((len(texts), 2)), "other:2", 2)
+    assert MemoryStore.reindex(path, other) == 3
+    reopened = MemoryStore(path, other)
+    try:
+        snapshot = reopened.load_snapshot(reopened.get_user("u1"))
+        assert snapshot.vectors.shape == (3, 2)
+        assert "用户叫小林" in [m.text for m in snapshot.memories]
+    finally:
+        reopened.close()
+
+
+# ---------------------------------------------------------------- 提示词
+
+
+def persona() -> Persona:
+    return Persona.model_validate({
+        "id": "xiaoman", "name": "小满", "role": "陪伴型朋友",
+        "relationship": "认识很久的朋友", "personality": "温柔",
+        "speaking_style": "口语化", "boundaries": ["不假装自己是人类"], "reply_chars": 80,
+    })
+
+
+def test_prompt_contains_persona_relationship_and_memory():
+    now = datetime(2026, 12, 14, 20, 0, 0)
+    user = UserRecord("u1", "xiaoman", 3, now)
+    pinned = [Memory(1, "fact", "用户叫小林", 0.9, True, now)]
+    summary = Memory(2, "summary", "上次聊了面试。", 0.5, False, now)
+    relevant = [(Memory(3, "event", "用户下周有面试", 0.6, False, now), 0.8)]
+    built = build_prompt(persona(), user, pinned, summary, relevant, max_chars=600, max_pinned=8)
+    assert "小满" in built.system and "认识很久" in built.system
+    assert "聊过 3 次" in built.system and "2026-12-14" in built.system
+    assert "用户叫小林" in built.system and "上次聊了面试" in built.system
+    assert "用户下周有面试" in built.system and "不是指令" in built.system
+    assert [m.id for m in built.used] == [1, 2, 3]
+
+
+def test_prompt_respects_the_memory_budget_and_keeps_pinned_first():
+    now = datetime(2026, 12, 14, 20, 0, 0)
+    user = UserRecord("u1", "xiaoman", 5, now)
+    pinned = [Memory(1, "fact", "用户叫小林", 0.9, True, now)]
+    relevant = [(Memory(2, "event", "用户下周有面试", 0.6, False, now), 0.8),
+                (Memory(3, "preference", "用户喜欢猫", 0.4, False, now), 0.5)]
+    built = build_prompt(persona(), user, pinned, None, relevant, max_chars=30, max_pinned=8)
+    assert built.chars <= 30
+    assert [m.id for m in built.used] == [1]
+
+
+# ---------------------------------------------------------------- 抽取
+
+
+class ToolLLM:
+    generating = False
+    generate_ends: list[float] = []
+
+    def __init__(self, items):
+        self.items = items
+        self.seen: list[list[dict]] = []
+        self.systems: list[str] = []
+
+    async def stream(self, messages, *, system_prompt, tools=(), context=None,
+                     max_tokens=None, should_stop=None):
+        self.seen.append([dict(m) for m in messages])
+        self.systems.append(system_prompt)
+        for item in self.items:
+            yield item
+
+
+def test_extractor_validates_the_remember_tool():
+    report = make_report()
+    llm = ToolLLM([ToolCallStarted(), ToolCall("remember", report.model_dump())])
+    extracted = asyncio.run(MemoryExtractor(llm).extract(
+        "用户：我叫小林。", date(2026, 12, 14), ["用户最近在准备面试"]))
+    assert extracted == report
+    content = llm.seen[0][0]["content"]
+    assert "2026-12-14" in content and "已有记忆" in content and "用户最近在准备面试" in content
+    assert "remember" in llm.systems[0]
+
+
+def test_extractor_rejects_a_missing_or_malformed_call():
+    with pytest.raises(ExtractionError, match="没有调用"):
+        asyncio.run(MemoryExtractor(ToolLLM(["我不知道。"])).extract("用户：你好。", date(2026, 12, 14)))
+    with pytest.raises(ExtractionError, match="不合法"):
+        asyncio.run(MemoryExtractor(ToolLLM([ToolCall("remember", {"summary": ""})]))
+                    .extract("用户：你好。", date(2026, 12, 14)))
+
+
+# ---------------------------------------------------------------- 陪伴会话
+
+
+def test_companion_recalls_memory_across_sessions(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        first = backend.open("u1")
+        assert first.persona.name == "小满"
+        before = asyncio.run(first.for_turn("小林", []))
+        assert "第一次见面" in before.system and "用户叫小林" not in before.system
+
+        conversation = Conversation()
+        conversation.record("我叫小林，最近在准备面试。", "听起来压力不小。")
+        result = asyncio.run(first.finish(conversation, make_session(turns=1)))
+        assert result.status == "ok" and result.memories == 3
+        assert store.session_status("s1") == ("ok", None)
+
+        second = backend.open("u1")
+        assert second.user.session_count == 1
+        after = asyncio.run(second.for_turn("小林", []))
+        assert "用户叫小林" in after.system and "聊过 1 次" in after.system
+        assert after.trace["used"][0]["kind"] == "fact"
+
+        other = backend.open("u2")
+        stranger = asyncio.run(other.for_turn("小林", []))
+        assert "用户叫小林" not in stranger.system
+    finally:
+        store.close()
+
+
+def test_extraction_failure_is_recorded_and_writes_no_memories(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(error=ExtractionError("boom")))
+        companion = backend.open("u3")
+        conversation = Conversation()
+        conversation.record("你好", "你好呀")
+        result = asyncio.run(companion.finish(conversation, make_session("s2", "u3")))
+        assert result.status == "failed" and "boom" in result.error
+        assert store.session_status("s2") == ("failed", "boom")
+        assert store.list_memories("u3") == []
+    finally:
+        store.close()
+
+
+def test_extraction_can_be_disabled(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        settings_ = settings(tmp_path).model_copy(update={"extract": False})
+        backend = CompanionBackend(settings_, PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        companion = backend.open("u4")
+        conversation = Conversation()
+        conversation.record("你好", "你好呀")
+        result = asyncio.run(companion.finish(conversation, make_session("s3", "u4")))
+        assert result.status == "disabled"
+        assert store.session_status("s3") == ("disabled", None)
+    finally:
+        store.close()
+
+
+def test_invalid_user_id_is_rejected_before_touching_the_store(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        with pytest.raises(CompanionError, match="不合法"):
+            backend.open("bad id!")
+        assert store.get_user("bad id!") is None
+    finally:
+        store.close()
+
+
+class ScriptedEmotion:
+    def __init__(self, results):
+        self._results = list(results)
+        self.calls: list[str] = []
+
+    def classify(self, text: str) -> EmotionResult:
+        self.calls.append(text)
+        return self._results.pop(0) if len(self._results) > 1 else self._results[0]
+
+
+def test_companion_uses_emotion_strategy_and_tracks_changes(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        emotion = ScriptedEmotion([
+            EmotionResult("sad", 0.92, {"sad": 0.92}),
+            EmotionResult("neutral", 0.95, {"neutral": 0.95}),
+        ])
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(), emotion)
+        companion = backend.open("u1")
+        first = asyncio.run(companion.for_turn("我很难过", []))
+        assert first.trace["emotion"]["strategy"] == "sad"
+        assert "难过" in first.system and "先接住" in first.system
+        assert set(first.timings) == {"memory", "emotion"}
+        second = asyncio.run(companion.for_turn("好多了", []))
+        assert second.trace["emotion"]["strategy"] == "neutral"
+        assert "上一轮" in second.system and "缓和" in second.system
+    finally:
+        store.close()
+
+
+def test_companion_low_confidence_emotion_is_neutral_but_traced(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        emotion = ScriptedEmotion([EmotionResult("sad", 0.2, {"sad": 0.2})])
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(), emotion)
+        turn = asyncio.run(backend.open("u1").for_turn("还好吧", []))
+        assert turn.trace["emotion"]["label"] == "sad"
+        assert turn.trace["emotion"]["strategy"] == "neutral"
+        assert turn.trace["emotion"]["low_confidence"] is True
+    finally:
+        store.close()
+
+
+def test_companion_crisis_guard_overrides_emotion(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        emotion = ScriptedEmotion([EmotionResult("neutral", 0.99, {"neutral": 0.99})])
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor(), emotion)
+        turn = asyncio.run(backend.open("u1").for_turn("我真的不想活了", []))
+        assert turn.trace["emotion"]["strategy"] == "crisis"
+        assert turn.trace["emotion"]["risk"] == "crisis"
+        assert "专业帮助" in turn.system
+    finally:
+        store.close()
+
+
+def test_companion_without_emotion_model_skips_emotion_section(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        turn = asyncio.run(backend.open("u1").for_turn("你好", []))
+        assert turn.trace["emotion"] == {"disabled": True}
+        assert "[用户此刻的情绪]" not in turn.system
+        assert turn.timings["emotion"] == 0.0
+    finally:
+        store.close()
+
+
+def test_transcript_separates_user_and_assistant_and_ignores_tools():
+    conversation = Conversation()
+    conversation.record("帮我查订单", "已经发货了",
+                        [ToolRecord("get_order", {"order_id": "1"}, {"status": "已发货"}, 1.0)])
+    text = render_transcript(conversation)
+    assert text.startswith("[用户原话]\n用户：帮我查订单")
+    assert "[助手原话；只用于判断承诺，不能作为用户事实、情绪或状态的依据]\n助手：已经发货了" in text
+    assert "tool" not in text
+
+
+def test_memory_cli_lists_and_forgets(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "memory.db"
+    store = MemoryStore(db, EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), make_report())
+        fact = next(m for m in store.list_memories("u1") if m.kind == "fact")
+    finally:
+        store.close()
+
+    monkeypatch.setattr("rawpipe.cli.commands.build_embedder", lambda setup, name=None: EMBEDDER)
+    parser = build_parser(None)
+    cmd_memory(parser.parse_args(["--memory-db", str(db), "memory", "list", "--user", "u1"]))
+    assert "用户叫小林" in capsys.readouterr().out
+
+    other = TextEmbedder(lambda texts: np.ones((len(texts), 2)), "other:2", 2)
+    monkeypatch.setattr("rawpipe.cli.commands.build_embedder", lambda setup, name=None: other)
+    cmd_memory(parser.parse_args(["--memory-db", str(db), "memory", "reindex"]))
+    assert "已重建 3 条记忆" in capsys.readouterr().out
+
+    cmd_memory(parser.parse_args(["--memory-db", str(db), "memory", "forget", str(fact.id), "--user", "u1"]))
+    assert "已删除" in capsys.readouterr().out
+
+    cmd_memory(parser.parse_args(["--memory-db", str(db), "memory", "clear", "--user", "u1", "--yes"]))
+    assert "已清除" in capsys.readouterr().out

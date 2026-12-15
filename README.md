@@ -25,6 +25,8 @@
 | VAD（W2） | Silero VAD 的 ONNX 模型（2.2MB，CPU，逐帧推理） |
 | 端点模型（W11，可选） | VoxTurn v1（Qwen3-ASR-0.6B + LoRA，约 1.55GB 显存；CC BY-NC 4.0，仅限非商业使用） |
 | 知识库检索（W4，可选） | bge-small-zh-v1.5（95MB，CPU），只在 `--profile support` 时加载 |
+| 长期记忆检索（陪伴，可选） | 同一个 bge-small-zh-v1.5（95MB，CPU），只在 `--profile companion` 时加载 |
+| 情绪分类（陪伴，可选） | `emotion-zh-bert`（409MB，BERT-base）或 `emotion-zh-deberta`（1.1GB，mDeBERTa-v3-base），`download_models.py --only emotion-zh-bert` |
 | 运行环境 | Python 3.10，项目内独立虚拟环境 `.venv`；模型在 `/root/autodl-tmp/voice-agent-models/` |
 
 ```
@@ -46,12 +48,25 @@ voice-agent-lab/
 │   │   └── entity.py        W10：句尾实体保护
 │   ├── services/            模型适配与服务工厂
 │   │   ├── factory.py       服务的构造工厂：按参数建出识别、生成、合成、端点检测等服务
+│   │   ├── embeddings.py    文本向量编码器；知识库和长期记忆共用
+│   │   ├── emotion.py       情绪分类模型适配；标签归一化
 │   │   ├── stt.py           STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
-│   │   ├── llm.py           LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析、系统提示词
+│   │   ├── llm.py           LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析
 │   │   ├── vllm_client.py   vLLM 管道后端
 │   │   └── tts.py           TTS 接口 + 假实现 + sherpa / torch 两种 kokoro + 调用工具时的话术
+│   ├── companion/           陪伴助手：人设、长期记忆
+│   │   ├── models.py        人设、记忆、会话结果类型
+│   │   ├── store.py         SQLite 记忆库、检索快照、去重、reindex
+│   │   ├── persona.py       人设 YAML 加载
+│   │   ├── prompt.py        人设 + 关系 + 记忆提示词
+│   │   ├── extract.py       会话结束抽取（remember 工具）
+│   │   ├── empathy.py       情绪→共情策略、最小危机守卫
+│   │   └── service.py       打开用户、每轮检索/情绪、会话结束整理
 │   ├── dialog/              会话与回复编排
 │   │   ├── session.py       W2：连续会话、状态机、打断
+│   │   ├── conversation.py  按轮保存的对话历史
+│   │   ├── prompt.py        每轮系统提示词来源（PromptSource）
+│   │   ├── prompts.py       静态系统提示词
 │   │   ├── sentence.py      流式切句器
 │   │   ├── agent.py         W4：回复的编排（检索、工具循环）
 │   │   ├── tools.py         W4：工具的定义方式（参数模型、校验、必须出自用户原话的参数）
@@ -63,6 +78,8 @@ voice-agent-lab/
 │   │   ├── common.py        评测共用的小工具
 │   │   ├── tools.py         W4：工具调用评测
 │   │   ├── kb.py            W4：知识问答评测
+│   │   ├── companion.py     陪伴：多会话记忆、隔离、情绪共情、人设
+│   │   ├── emotion.py       情绪分类评测
 │   │   ├── metrics.py       字错误率（中文）/ 词错误率（英语）
 │   │   └── questions.py     5 段验收提问
 │   ├── cli/                 命令行
@@ -83,6 +100,8 @@ voice-agent-lab/
 ├── data/business/           W4 的订单数据（假的售后后端）
 ├── data/tools/              W4 的工具调用评测集（23 例）
 ├── data/kb/                 W4 的知识库条目和问答评测集（20 + 5 题）
+├── data/companion/          陪伴评测场景；记忆库在运行时生成（已忽略）
+├── data/emotion/            情绪分类评测集（6 类 × 8 句）
 └── runs/                    每次运行的日志和回复音频
 ```
 
@@ -128,6 +147,28 @@ W2 的验收结果（2026-12-04，全部是脚本模拟，本机没有声卡）�
 GPU TTS 的 30 句严格对比（同一测试集）见
 [端到端延迟分析优化记录](docs/端到端延迟分析优化记录.md) 第 6.4 节。
 
+## 评测埋点契约（W12）
+
+事件名与指标计算由 `/root/autodl-tmp/voice-agent-evals` 的 `metrics` 包提供，写入方和计算方共用一份
+`metrics.events.TraceEvent`。虚拟环境需要安装一次（仓库移动后重装）：
+
+```bash
+.venv/bin/python -m pip install -e /root/autodl-tmp/voice-agent-evals
+```
+
+每次会话的输出目录（live 与录音回放一致）：
+
+```
+runs/live/<月日-时分秒>/ 或 <回放输出>/<录音名>/
+├── trace.jsonl   每轮一行，含 session_start_ms、events_ms、tools
+├── session.json  起止时间、结束原因、配置快照、代码版本
+├── mic.wav       服务器实际收到的麦克风音频
+└── reply.wav     实际播出的回复音频
+```
+
+浏览器会话还会在 trace 里写入 `net_first_recv`、`play_begin` 两个时刻，供评测仓库计算网络延迟、
+播放缓冲和首响。字段与协议见 `/root/autodl-tmp/voice-agent-evals/docs/埋点方案.md`。
+
 ## 入口
 
 ```bash
@@ -139,6 +180,7 @@ python -m ruff check rawpipe tests                  # 代码风格检查（配�
 python -m mypy                                      # 类型检查（配置在 pyproject.toml）
 
 python -m rawpipe session data/endpoint/e01.wav      # W2：一句话的连续会话，真模型（约 20 秒）
+python -m rawpipe replay <wav 或目录> --out runs/replay   # W12：录音回放，每个 WAV 一个会话目录
 python -m rawpipe check vad                           # W2：单独验证 VAD
 python -m rawpipe make-endpoint-set                   # W2：生成端点测试集
 python -m rawpipe make-bargein-set                    # W2：生成打断测试集
@@ -152,6 +194,8 @@ python -m rawpipe serve                                # 浏览器实时对话�
 
 python -m rawpipe eval-tools                           # W4：工具调用评测（23 例，文本直接输入）
 python -m rawpipe eval-rag                             # W4：知识问答评测（20 题范围内 + 5 题范围外）
+python -m rawpipe eval-companion --set data/companion  # 陪伴：多会话记忆、隔离、情绪共情、人设
+python -m rawpipe eval-emotion --set data/emotion      # 情绪分类：准确率、macro-F1、耗时
 ```
 
 | 命令 | 作用 |
@@ -162,6 +206,7 @@ python -m rawpipe eval-rag                             # W4：知识问答评测
 | `python -m rawpipe make-questions` | 用 kokoro 把 5 个问题合成 16k 音频 |
 | `python -m rawpipe check vad` | W2：Silero 和能量 VAD 的对比，静音和噪声会不会误检 |
 | `python -m rawpipe session <wav>` | W2：连续会话，打印每一次状态迁移和每轮耗时 |
+| `python -m rawpipe replay <wav 或目录>` | W12：录音回放，每个 WAV 写一个会话目录；默认不放回声 |
 | `python -m rawpipe eval-sweep` | W2：`min_silence` × 阈值的离线扫参表 |
 | `python -m rawpipe eval-endpoint` | W2：截断率、误断率、端点延迟 |
 | `python -m rawpipe eval-bargein` | W2：10 次主动打断，每次的停播时间、识别结果 |
@@ -170,10 +215,13 @@ python -m rawpipe eval-rag                             # W4：知识问答评测
 | `python -m rawpipe serve` | 浏览器实时对话：一条连接就是一次会话；`--fake` 不加载模型，只试通道 |
 | `python -m rawpipe eval-tools` | W4：工具调用评测，逐例检查该调的工具和参数 |
 | `python -m rawpipe eval-rag` | W4：知识问答评测，检索召回、答非所问率、范围外的问题有没有编造 |
+| `python -m rawpipe eval-companion` | 陪伴：多会话记忆召回、用户隔离、情绪共情、人设；用临时记忆库 |
+| `python -m rawpipe eval-emotion` | 情绪分类：准确率、macro-F1、混淆矩阵、每句耗时 |
 
 常用参数：
 
 - `--first-max N --soft-min N`：调切句器的首句长度
+- `--history-turns N`：发给模型的历史轮数（默认 8；vLLM 2048 上下文时建议 6）
 - `--speaker zm_010`：换 kokoro 音色（中文默认 v1.1-zh 的 `zf_001`，共 100 个中文音色）
 - `--tts-backend auto|sherpa|torch`：TTS 后端（默认 auto；全局参数，写在子命令前面）
 - `--tts-device cuda|cpu|auto`：torch 后端的设备（默认 cuda，不可用时自动回退 CPU）
@@ -355,6 +403,34 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
   换 vLLM 后工具调用一轮端到端 2158ms、知识问答 836ms、闲聊 646ms；换 4-bit AWQ 后可以同时开 EOT 和 GPU 合成。
   打断 10/10，停播 203–403ms。数据和已知问题见 [docs/工具调用与知识库.md](docs/工具调用与知识库.md)。
 
+### 陪伴助手（人设与长期记忆）
+
+`--profile companion` 把通用聊天助手换成有固定人设、跨会话记忆的陪伴助手。人设在
+`configs/personas/*.yaml`，记忆在 SQLite（默认 `data/companion/memory.db`）。每轮按当前话题
+检索记忆拼进系统提示词；会话结束后用同一个 LLM 抽取事实、偏好、事件、承诺和摘要。
+
+```bash
+python scripts/download_models.py --only emotion-zh-bert
+python -m rawpipe --profile companion session 你的录音1.wav --user demo
+python -m rawpipe --profile companion session 你的录音2.wav --user demo
+python -m rawpipe --profile companion --config configs/companion.yaml serve
+python -m rawpipe memory --user demo list
+python -m rawpipe memory --user demo forget <id>
+python -m rawpipe memory --user demo clear --yes
+python -m rawpipe memory reindex
+python -m rawpipe eval-companion --set data/companion
+python -m rawpipe eval-emotion --set data/emotion
+```
+
+- 同一个 `--user` 跨会话共享记忆；不同 `--user` 互相隔离。浏览器页面把 `user_id` 存在 localStorage。
+- 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭），按情绪选共情策略；
+  显式自伤表达会切到危机策略。语音副语言和情感 TTS 还没接。
+- `--fake` 时记忆库用内存、抽取关闭，不落盘。
+- 抽取出错会记在会话的 `extract_status` 里并打印，不会写入半套记忆。
+- 这一版的关系阶段由会话次数派生；情绪、主动搭话、声纹和情感 TTS 还没接。
+- 换了记忆库的向量模型以后先运行 `memory reindex`；字段、流程和已知限制见
+  [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)。
+
 ### 浏览器实时对话
 
 服务器没有声卡，但可以在自己的电脑上用浏览器说话：麦克风和扬声器在本地，三个模型在服务器上跑。
@@ -362,6 +438,9 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
 
 服务监听在 `127.0.0.1:8000`，本地电脑通过 SSH 隧道访问。启动步骤、参数、运行约定和常见问题见
 [docs/服务启动与配置.md](docs/服务启动与配置.md)。
+
+W12 起每次会话还会写 `session.json`；网页在会话开始时做 5 次对时探测，收到答案第一帧音频时把
+`net_first_recv`、`play_begin` 发回服务器，写进这一轮的 `trace.jsonl`。断线、超时、出错也会留下已有的轨迹和会话记录。
 
 ## 文档
 
@@ -382,5 +461,7 @@ EOT 有把握时端点等待 334ms。细节、权重来源和格式限制见 [do
 - [docs/W5-audio-tokenizer笔记.md](docs/W5-audio-tokenizer笔记.md)：音频离散 token、VQ/RVQ、语义/声学/统一 token 的笔记
 - [docs/W5-复现实验记录.md](docs/W5-复现实验记录.md)：EnCodec/Mimi/DAC/WavTokenizer 的重建、语义、码本与速度对比
 - [docs/工具调用与知识库.md](docs/工具调用与知识库.md)：工具调用、知识库检索、话术的设计取舍、评测与延迟数据、已知问题
+- [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)：陪伴助手的人设、身份、长期记忆、配置、已知限制与验证方式
+- [docs/陪伴助手-情绪与共情.md](docs/陪伴助手-情绪与共情.md)：情绪分类、共情策略、最小危机守卫、评测与已知限制
 - [docs/真机抽测记录.md](docs/真机抽测记录.md)：真机端点、打断、外放和售后助手的回填表格
 - [docs/vLLM可行性验证.md](docs/vLLM可行性验证.md)：vLLM 后端的安装、基准、管道接入方式、接入后的实测与限制

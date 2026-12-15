@@ -15,11 +15,13 @@ from pydantic import BaseModel
 from rawpipe.audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
 from rawpipe.core.config import BargeGuard, EOTPolicy, SessionConfig
 from rawpipe.dialog.agent import Agent
+from rawpipe.dialog.conversation import Conversation
+from rawpipe.dialog.prompt import StaticPrompt
 from rawpipe.dialog.session import run_session
 from rawpipe.dialog.tools import Tool
 from rawpipe.endpointing.vad import FakeVAD
 from rawpipe.services.factory import Services
-from rawpipe.services.llm import Conversation, FakeLLM, ToolCall, ToolCallStarted
+from rawpipe.services.llm import FakeLLM, ToolCall, ToolCallStarted
 from rawpipe.services.stt import FakeSTT
 from rawpipe.services.tts import FILLER_TEXT, FakeTTS, Filler
 
@@ -91,9 +93,13 @@ class GateSink:
 
     def __init__(self, block_after: int | None = None):
         self.tags: list[int] = []          # 每一帧的句子编号
+        self.begun: list[int] = []         # 每次 begin 收到的轮次编号
         self.block_after = block_after
         self.release = asyncio.Event()
         self.closed = False
+
+    async def begin(self, turn_id: int) -> None:
+        self.begun.append(turn_id)
 
     async def write(self, pcm: bytes) -> None:
         self.tags.append(int(np.frombuffer(pcm, np.int16)[0]) // 100)
@@ -135,7 +141,7 @@ class Src:
 
 
 def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, eot=None,
-       conversation=None, tools=(), filler=None, **config_kw):
+       conversation=None, tools=(), filler=None, prompt_source=None, **config_kw):
     """跑完一个会话，返回每一轮的日志（dict）。10 秒内没结束就当挂死。
 
     config_kw 是 SessionConfig 的字段；guard 单独传，替换整组防自打断的关口；tools 是这一轮能调用的工具。
@@ -150,7 +156,9 @@ def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, e
         if guard is not None:
             config.guard = guard
         records = await asyncio.wait_for(
-            run_session(source, sink, services, config, conversation=conversation, on_event=hook), 10)
+            run_session(source, sink, services, config,
+                        prompt_source=prompt_source or StaticPrompt("你是语音助手。"),
+                        conversation=conversation, on_event=hook), 10)
         return [r.to_dict() for r in records]
 
     return asyncio.run(main())
@@ -201,6 +209,31 @@ def test_two_utterances_with_silence_between():
     ]
     assert [(m["role"], m["content"]) for m in conv.messages] == [
         ("user", TEXT1), ("assistant", REPLY), ("user", TEXT2), ("assistant", REPLY)]
+
+
+def test_turns_carry_explicit_session_offsets_and_stable_numbers():
+    hook = Hook()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+        await hook.wait("play_done", 1)
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    start2 = (nf(0.96) + nf(2.0)) * SEC
+    stt, llm, tts = services([TEXT1, TEXT2])
+    records = go(frames(), [(0.0, 0.96), (start2, start2 + 0.96)], stt, llm, tts, GateSink(), hook)
+
+    assert [r["turn"] for r in records] == [1, 2]
+    assert 0 <= records[0]["session_start_ms"] < records[1]["session_start_ms"]
+    # 起点是真实开口帧，早于状态机收到 speech_start 的时刻，差不超过开口防抖
+    detected = records[1]["state_log"][0][0]
+    assert 0 <= detected - records[1]["session_start_ms"] <= 300
 
 
 def test_capture_ends_mid_speech_is_treated_as_endpoint():
@@ -294,6 +327,21 @@ def test_two_pass_empty_result_keeps_streaming_text():
     assert "第二遍没有结果" in records[0]["asr_2pass_note"]
 
 
+def test_sink_is_told_when_the_answer_starts():
+    sink = GateSink()
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.96)], stt, llm, tts, sink, Hook())
+
+    assert sink.begun == [records[0]["turn"]]
+
+
 def test_sink_is_closed_after_the_session():
     sink = GateSink()
 
@@ -369,7 +417,7 @@ class ThreadLLM:
         self.steps: list[int] = []
         self.generating = False
 
-    async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+    async def stream(self, messages, *, system_prompt, tools=(), context=None, should_stop=None):
         import time
 
         from rawpipe.core.tracing import now
@@ -435,7 +483,8 @@ def test_interrupt_stops_the_generation_thread():
     async def main():
         records = await asyncio.wait_for(
             run_session(Src(frames()), sink, Services(stt, llm, tts, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]), agent=Agent(llm)),
-                        SessionConfig(min_silence_sec=0.6), on_event=hook), 5)
+                        SessionConfig(min_silence_sec=0.6),
+                        prompt_source=StaticPrompt("你是语音助手。"), on_event=hook), 5)
         return [r.events for r in records]
 
     events = asyncio.run(main())
@@ -583,7 +632,7 @@ def test_sink_crash_surfaces():
 
 def test_llm_crash_surfaces():
     class BrokenLLM:
-        async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+        async def stream(self, messages, *, system_prompt, tools=(), context=None, should_stop=None):
             raise RuntimeError("llm down")
             yield ""
 
@@ -596,6 +645,27 @@ def test_llm_crash_surfaces():
     stt, _, tts = services([TEXT1])
     with pytest.raises(RuntimeError, match="llm down"):
         go(frames(), [(0.0, 0.96)], stt, BrokenLLM(), tts, GateSink(), Hook())
+
+
+def test_prompt_timings_and_context_land_in_the_turn():
+    from rawpipe.dialog.prompt import TurnPrompt
+
+    class TimedPrompt:
+        async def for_turn(self, user_text, recent):
+            return TurnPrompt("你是语音助手。", {"emotion": {"strategy": "sad"}},
+                              {"emotion": 0.012, "memory": 0.003})
+
+    async def frames():
+        for _ in range(nf(0.96)):
+            yield frame(3000)
+        for _ in range(nf(2.0)):
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    record = go(frames(), [(0.0, 0.96)], stt, llm, tts, GateSink(), Hook(), prompt_source=TimedPrompt())[0]
+    assert record["busy_ms"]["emotion"] == pytest.approx(12.0, abs=0.1)
+    assert record["busy_ms"]["memory"] == pytest.approx(3.0, abs=0.1)
+    assert record["prompt_context"]["emotion"]["strategy"] == "sad"
 
 
 def test_llm_receives_the_previous_turns():
@@ -618,9 +688,9 @@ def test_llm_receives_the_previous_turns():
             super().__init__(reply=REPLY, first_token_delay=0.01, token_interval=0.001)
             self.seen = []
 
-        async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+        async def stream(self, messages, *, system_prompt, tools=(), context=None, should_stop=None):
             self.seen.append(list(messages[:-1]))
-            async for ch in super().stream(messages, should_stop=should_stop):
+            async for ch in super().stream(messages, system_prompt=system_prompt, should_stop=should_stop):
                 yield ch
 
     start2 = (nf(0.96) + nf(2.0)) * SEC
@@ -784,7 +854,8 @@ def test_eval_entry_points_pass_the_endpoint_model_and_language(tmp_path):
     eot = FakeEOT(0.9)
     stt, llm, tts = services([TEXT1], reply="好。")
     question = silence(0.5) + frame(3000) * nf(0.5) + frame(0) * nf(2.5)
-    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), agent=Agent(llm), eot=eot)
+    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), agent=Agent(llm), eot=eot,
+                         prompt_source=StaticPrompt("你是语音助手。"))
     config = SessionConfig(lang="en", min_silence_sec=2.0, eot_policy=EOTPolicy(threshold=0.5))
 
     result = asyncio.run(evals.run_echo_control(services_, config, question, tmp_path, echo_db=None))
@@ -866,14 +937,15 @@ def test_a_tool_call_plays_a_filler_before_the_answer():
 class TalkThenCallLLM(FakeLLM):
     """先说一句话，再调用工具；拿到结果之后按 FakeLLM 的方式回复。"""
 
-    async def stream(self, messages, *, tools=(), context=None, should_stop=None):
+    async def stream(self, messages, *, system_prompt, tools=(), context=None, should_stop=None):
         if messages[-1]["role"] == "user":
             for ch in "我帮您查一下。":
                 yield ch
             yield ToolCallStarted()
             yield ToolCall("get_order", {"order_id": "20261209001"})
             return
-        async for item in super().stream(messages, tools=tools, context=context, should_stop=should_stop):
+        async for item in super().stream(messages, system_prompt=system_prompt, tools=tools,
+                                         context=context, should_stop=should_stop):
             yield item
 
 

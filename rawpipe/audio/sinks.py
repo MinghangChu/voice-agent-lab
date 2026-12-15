@@ -1,6 +1,6 @@
 """音频输出端：AudioSink 负责消费下行帧并「播出去」。
 
-接口：sample_rate（下行音频的采样率）、write(pcm)、close()。
+接口：sample_rate（下行音频的采样率）、begin(turn_id)、write(pcm)、close()。
 """
 
 import time
@@ -13,6 +13,10 @@ from .sources import sleep_until
 
 class AudioSink(Protocol):
     sample_rate: int
+
+    async def begin(self, turn_id: int) -> None:
+        """这一轮答案的第一帧即将写入。浏览器输出端用它把音频和轮次对上。"""
+        ...
 
     async def write(self, pcm: bytes) -> None: ...
 
@@ -38,6 +42,9 @@ class FileSink:
         self._writer: WaveWriter | None = None
         self._play_at = 0.0   # 「已播完」的帧在时间轴上走到哪里
         self.written = 0      # 一共写了多少个采样点
+
+    async def begin(self, turn_id: int) -> None:
+        pass
 
     async def write(self, pcm: bytes) -> None:
         if self._writer is None:
@@ -66,6 +73,9 @@ class NullSink:
 
     def __init__(self) -> None:
         self.frames = 0
+
+    async def begin(self, turn_id: int) -> None:
+        pass
 
     async def write(self, pcm: bytes) -> None:
         self.frames += len(pcm) // SAMPLE_WIDTH

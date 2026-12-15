@@ -26,6 +26,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from . import model_dirs
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -86,6 +88,7 @@ class SessionConfig(_Model):
     guard                防自打断的关口，见 BargeGuard
     eot_policy           语义端点模型的用法，见 EOTPolicy
     splitter             切句的首句长度
+    history_turns        发给模型的历史轮数；更早的轮次不再进上下文
     """
 
     lang: Literal["zh", "en"] = "zh"
@@ -98,6 +101,7 @@ class SessionConfig(_Model):
     guard: BargeGuard = Field(default_factory=BargeGuard)
     eot_policy: EOTPolicy = Field(default_factory=EOTPolicy)
     splitter: SplitterSettings = Field(default_factory=SplitterSettings)
+    history_turns: int = Field(default=8, ge=1)
 
     @model_validator(mode="after")
     def _first_max_by_lang(self) -> "SessionConfig":
@@ -107,6 +111,38 @@ class SessionConfig(_Model):
 
 
 # ---------------------------------------------------------------- 服务的构造参数
+
+class EmotionSettings(_Model):
+    """陪伴场景的情绪分类器参数。"""
+
+    model: Literal["none", "emotion-zh-bert", "emotion-zh-deberta"] = "emotion-zh-bert"
+    device: Literal["cuda", "cpu", "auto"] = "cuda"
+    min_confidence: float = Field(default=0.5, ge=0.0, le=1.0, description="低于它按中性处理")
+    secondary_threshold: float = Field(default=0.25, ge=0.0, le=1.0, description="次要情绪的门槛")
+    crisis_guard: bool = Field(default=True, description="显式自伤表达时切换到危机策略")
+
+
+class CompanionSettings(_Model):
+    """陪伴场景：人设、记忆库和检索参数。"""
+
+    db: str = Field(default="data/companion/memory.db", description="SQLite 记忆库路径")
+    persona: str = Field(default="xiaoman", description="默认人设 id；新用户第一次会话使用")
+    persona_dir: str = Field(default="configs/personas", description="人设 YAML 目录")
+    embedding_model: str = Field(default=model_dirs.KB_EMBEDDING, description="向量模型目录名，相对 models.root")
+    top_k: int = Field(default=6, ge=1, le=20, description="每轮注入的相关记忆条数")
+    min_score: float = Field(default=0.35, ge=0.0, le=1.0, description="记忆检索的最低余弦分数")
+    max_chars: int = Field(default=600, ge=100, description="注入提示词的记忆字符上限")
+    max_pinned: int = Field(default=8, ge=1, le=20, description="始终注入的 pinned 记忆上限")
+    extract: bool = Field(default=True, description="会话结束后是否抽取长期记忆")
+    dedupe_score: float = Field(default=0.93, ge=0.0, le=1.0, description="同 kind 记忆去重的余弦阈值")
+    extract_chars: int = Field(default=12000, ge=1000, description="交给抽取器的对话字符上限")
+    emotion: EmotionSettings = Field(default_factory=EmotionSettings)
+
+    @field_validator("db", "persona_dir")
+    @classmethod
+    def _expand(cls, value: str) -> str:
+        return os.path.expandvars(os.path.expanduser(value))
+
 
 class ServicesConfig(_Model):
     """构造一次会话的各项服务要用到的参数。
@@ -121,7 +157,9 @@ class ServicesConfig(_Model):
     tts_device       torch 后端跑在哪里；cuda 不可用时自动回退 CPU
     speaker          音色；None 表示按语言和模型版本取默认
     long_replies     用长回答的提示词（打断评测需要）
-    profile          场景：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工三个工具
+    profile          场景：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工三个工具；
+                     companion 是陪伴助手，带人设和长期记忆
+    companion        陪伴场景的参数，见 CompanionSettings
     llm_backend      生成后端：local 在进程内跑 transformers；vllm 通过管道调用独立环境的 vLLM worker
     llm_model_dir    生成模型目录（相对模型根目录，也可以写绝对路径）；默认 llm-qwen3-4b-instruct-2507。
                      量化模型（如 AWQ）只能配合 vllm 后端
@@ -152,7 +190,8 @@ class ServicesConfig(_Model):
     tts_device: Literal["cuda", "cpu", "auto"] = "cuda"
     speaker: str | None = None
     long_replies: bool = False
-    profile: Literal["chat", "support"] = "chat"
+    profile: Literal["chat", "support", "companion"] = "chat"
+    companion: CompanionSettings = Field(default_factory=CompanionSettings)
     llm_backend: Literal["local", "vllm"] = "local"
     llm_model_dir: str | None = None
     vllm_python: str | None = None
@@ -196,8 +235,10 @@ class ModelsConfig(_Section):
 class GeneralConfig(_Section):
     lang: Literal["zh", "en"] | None = Field(default=None, description="等价于 --lang")
     fake: bool | None = Field(default=None, description="等价于 --fake：用假服务，不加载模型")
-    profile: Literal["chat", "support"] | None = Field(
-        default=None, description="等价于 --profile：chat 是通用聊天助手，support 是带工具和知识库的售后助手")
+    profile: Literal["chat", "support", "companion"] | None = Field(
+        default=None,
+        description="等价于 --profile：chat 是通用聊天助手，support 是带工具和知识库的售后助手，"
+                    "companion 是带人设和长期记忆的陪伴助手")
 
 
 class ServerConfig(_Section):
@@ -228,6 +269,11 @@ class SplitterConfig(_Section):
         default=None, description="首句最长多少字（英语按词计），等价于 --first-max；不写表示按语言取默认")
     soft_min: int | None = Field(
         default=None, description="首句在逗号前至少多少字才切（英语按词计），等价于 --soft-min")
+
+
+class DialogueConfig(_Section):
+    history_turns: int | None = Field(
+        default=None, ge=1, description="发给模型的历史轮数，等价于 --history-turns")
 
 
 class EndpointConfig(_Section):
@@ -268,6 +314,35 @@ class ASRConfig(_Section):
     )
 
 
+class EmotionConfig(_Section):
+    model: Literal["none", "emotion-zh-bert", "emotion-zh-deberta"] | None = Field(
+        default=None, description="情绪分类模型；none 表示关闭")
+    device: Literal["cuda", "cpu", "auto"] | None = Field(default=None, description="情绪模型设备")
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="低于它按中性处理")
+    secondary_threshold: float | None = Field(default=None, ge=0.0, le=1.0, description="次要情绪的门槛")
+    crisis_guard: bool | None = Field(default=None, description="显式自伤表达时切换到危机策略")
+
+
+class CompanionConfig(_Section):
+    db: str | None = Field(default=None, description="记忆库路径；等价于 --memory-db")
+    persona: str | None = Field(default=None, description="默认人设 id；等价于 --persona")
+    persona_dir: str | None = Field(default=None, description="人设 YAML 目录")
+    embedding_model: str | None = Field(default=None, description="向量模型目录名，相对 models.root")
+    top_k: int | None = Field(default=None, ge=1, le=20, description="每轮注入的相关记忆条数")
+    min_score: float | None = Field(default=None, ge=0.0, le=1.0, description="记忆检索的最低余弦分数")
+    max_chars: int | None = Field(default=None, ge=100, description="注入提示词的记忆字符上限")
+    max_pinned: int | None = Field(default=None, ge=1, le=20, description="始终注入的 pinned 记忆上限")
+    extract: bool | None = Field(default=None, description="会话结束后是否抽取长期记忆")
+    dedupe_score: float | None = Field(default=None, ge=0.0, le=1.0, description="同 kind 记忆去重的余弦阈值")
+    extract_chars: int | None = Field(default=None, ge=1000, description="交给抽取器的对话字符上限")
+    emotion: EmotionConfig = Field(default_factory=EmotionConfig)
+
+    @field_validator("db", "persona_dir")
+    @classmethod
+    def _expand(cls, value: str | None) -> str | None:
+        return _expand_path(value)
+
+
 class LLMConfig(_Section):
     backend: Literal["local", "vllm"] | None = Field(default=None, description="等价于 --llm-backend")
     model_dir: str | None = Field(
@@ -295,12 +370,16 @@ class RawpipeConfig(_Section):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     guard: GuardConfig = Field(default_factory=GuardConfig)
     splitter: SplitterConfig = Field(default_factory=SplitterConfig)
+    dialogue: DialogueConfig = Field(default_factory=DialogueConfig)
+    companion: CompanionConfig = Field(default_factory=CompanionConfig)
 
     def session_overrides(self) -> dict:
         """YAML 里写出来的会话参数，按 SessionConfig 的结构返回。没写的项不在返回值里。"""
         overrides = _renamed(self.endpoint, {"min_speech": "min_speech_sec", "min_silence": "min_silence_sec",
                                              "max_utterance": "max_utterance_sec", "preroll": "preroll_sec",
                                              "entity_silence": "entity_silence_sec", "entity_hold": "entity_hold"})
+        if self.dialogue.history_turns is not None:
+            overrides["history_turns"] = self.dialogue.history_turns
         for key, section, names in (
             ("guard", self.guard, {"min_speech": "min_speech_sec", "threshold": "vad_threshold", "db": "min_dbfs",
                                    "tail": "tail_sec"}),
@@ -316,6 +395,8 @@ class RawpipeConfig(_Section):
         """YAML 里写出来的服务构造参数，按 ServicesConfig 的结构返回。没写的项不在返回值里。"""
         overrides = _renamed(self.models, {"root": "models_root"})
         overrides.update(_renamed(self.endpoint, {"vad": "vad", "vad_threshold": "vad_threshold"}))
+        if companion := self.companion.model_dump(exclude_unset=True):
+            overrides["companion"] = companion
         for section, names in (
             (self.general, {"lang": "lang", "fake": "fake", "profile": "profile"}),
             (self.llm, {"backend": "llm_backend", "model_dir": "llm_model_dir", "python": "vllm_python",

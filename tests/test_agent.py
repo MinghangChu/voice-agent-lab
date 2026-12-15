@@ -8,11 +8,11 @@ import pytest
 from pydantic import BaseModel
 
 from rawpipe.dialog.agent import Agent, Retrieved
+from rawpipe.dialog.conversation import Conversation
 from rawpipe.dialog.kb import Entry, Hit
 from rawpipe.dialog.tools import Tool
 from rawpipe.services.llm import (
     LLM,
-    Conversation,
     FakeLLM,
     ToolCall,
     ToolCallError,
@@ -24,6 +24,7 @@ from rawpipe.services.llm import (
 )
 
 CALL = '{"name": "get_order", "arguments": {"order_id": "20261209001", "note": "他说「坏了」，要退货"}}'
+SYSTEM = "你是助手。"
 
 
 def parse(chunks: list[str]) -> list:
@@ -79,8 +80,9 @@ def test_definitions_follow_the_format_the_chat_template_expects():
 def test_fake_llm_calls_its_tools_once_then_replies():
     call = ToolCall("get_order", {"order_id": "1"})
     llm = FakeLLM(reply="好的", calls=[call])
-    assert run(llm.stream([])) == [ToolCallStarted(), call]
-    assert run(llm.stream([{"role": "tool", "name": "get_order", "content": "{}"}])) == ["好", "的"]
+    assert run(llm.stream([], system_prompt=SYSTEM)) == [ToolCallStarted(), call]
+    assert run(llm.stream([{"role": "tool", "name": "get_order", "content": "{}"}],
+                          system_prompt=SYSTEM)) == ["好", "的"]
 
 
 def test_conversation_keeps_tool_calls_and_results_in_order():
@@ -140,10 +142,13 @@ class ScriptedLLM:
         self.script = script
         self.seen: list[list[dict]] = []
         self.contexts: list[str | None] = []
+        self.systems: list[str] = []
 
-    async def stream(self, messages, *, tools=(), context=None, should_stop=None) -> AsyncIterator:
+    async def stream(self, messages, *, system_prompt, tools=(), context=None,
+                     should_stop=None) -> AsyncIterator:
         self.seen.append([dict(m) for m in messages])
         self.contexts.append(context)
+        self.systems.append(system_prompt)
         for item in self.script(messages):
             if isinstance(item, str):
                 for ch in item:
@@ -165,7 +170,7 @@ def test_two_calls_in_one_pass_are_both_executed_before_the_next_generation():
         ToolCall("get_order", {"order_id": "20261209001"}),
         ToolCall("create_ticket", {"order_id": "20261209001", "issue": "噪音很大"}),
     ] if len(messages) == 1 else "已经为您建好工单了。")
-    items = run(Agent(llm, make_tools(log)).answer("东西坏了，订单 20261209001", []))
+    items = run(Agent(llm, make_tools(log)).answer("东西坏了，订单 20261209001", [], system_prompt=SYSTEM))
     kinds = [type(x).__name__ for x in items]
     assert kinds[:6] == ["ToolCallStarted", "ToolCallStarted", "ToolCalled", "ToolRecord", "ToolCalled", "ToolRecord"]
     assert kinds[6:] == ["str"] * len("已经为您建好工单了。")
@@ -184,7 +189,7 @@ def collect(agent: Agent, stop_on=None) -> list:
 
     async def main():
         items = []
-        async for item in agent.answer("查订单", [], should_stop=stop.is_set):
+        async for item in agent.answer("查订单", [], system_prompt=SYSTEM, should_stop=stop.is_set):
             items.append(item)
             if isinstance(item, stop_on):
                 stop.set()
@@ -199,7 +204,7 @@ def test_each_round_sees_the_calls_and_results_of_the_rounds_before_it():
         [ToolCall("get_order", {"order_id": "20261209001"})] if len(messages) == 1 else
         [ToolCall("create_ticket", {"order_id": "20261209001", "issue": "噪音很大"})] if len(messages) == 3 else
         ["已经为您建好工单了。"]))
-    items = run(Agent(llm, make_tools(log)).answer("东西坏了，订单 20261209001", []))
+    items = run(Agent(llm, make_tools(log)).answer("东西坏了，订单 20261209001", [], system_prompt=SYSTEM))
     assert [type(x).__name__ for x in items if not isinstance(x, str)] == [
         "ToolCallStarted", "ToolCalled", "ToolRecord", "ToolCallStarted", "ToolCalled", "ToolRecord"]
     third = llm.seen[2]
@@ -210,7 +215,7 @@ def test_text_before_a_tool_call_comes_out_first():
     log = []
     llm = ScriptedLLM(lambda messages: ["我帮您查一下。", ToolCall("get_order", {"order_id": "1"})]
                       if len(messages) == 1 else "已发货。")
-    items = run(Agent(llm, make_tools(log)).answer("查订单", []))
+    items = run(Agent(llm, make_tools(log)).answer("查订单", [], system_prompt=SYSTEM))
     text = "".join(x for x in items if isinstance(x, str))
     assert text == "我帮您查一下。已发货。"
     assert items[:7] == list("我帮您查一下。") and items[7] == ToolCallStarted()
@@ -240,12 +245,12 @@ def test_an_argument_the_user_never_said_is_rejected_and_reported_to_the_model()
                 grounded=("order_id",))
     llm = ScriptedLLM(lambda messages: [ToolCall("get_order", {"order_id": "20261209001"})] if len(messages) == 1
                       else "请告诉我您的订单号。")
-    items = run(Agent(llm, [tool]).answer("帮我查订单", []))
+    items = run(Agent(llm, [tool]).answer("帮我查订单", [], system_prompt=SYSTEM))
     assert ran == [] and items[2].rejected
     assert items[2].value["error"].startswith("order_id 必须是用户自己提供的")
     assert llm.seen[1][2]["content"] == json.dumps(items[2].value, ensure_ascii=False)
     assert "".join(x for x in items if isinstance(x, str)) == "请告诉我您的订单号。"
-    assert run(Agent(llm, [tool]).answer("查订单 20261209001", []))[2].rejected is False
+    assert run(Agent(llm, [tool]).answer("查订单 20261209001", [], system_prompt=SYSTEM))[2].rejected is False
 
 
 class FakeKB:
@@ -264,7 +269,7 @@ class FakeKB:
 
 def test_the_knowledge_base_is_searched_before_generating_and_the_hits_go_to_the_prompt():
     llm = ScriptedLLM(lambda messages: ["充电大概四个小时。"])
-    items = run(Agent(llm, [], kb=FakeKB()).answer("充电要多久", []))
+    items = run(Agent(llm, [], kb=FakeKB()).answer("充电要多久", [], system_prompt=SYSTEM))
     assert isinstance(items[0], Retrieved) and [h.entry.id for h in items[0].hits] == ["charge", "brush"]
     assert items[0].ms >= 0 and "".join(x for x in items if isinstance(x, str)) == "充电大概四个小时。"
     assert llm.contexts == ["- 充电大约需要 4 小时。\n- 边刷每 3 到 6 个月更换一次。"]
@@ -272,27 +277,27 @@ def test_the_knowledge_base_is_searched_before_generating_and_the_hits_go_to_the
 
 def test_when_nothing_in_the_knowledge_base_is_relevant_the_model_is_told_so():
     llm = ScriptedLLM(lambda messages: ["这个我查不到，建议转人工。"])
-    run(Agent(llm, [], kb=FakeKB(best=0.3)).answer("能订机票吗", []))
+    run(Agent(llm, [], kb=FakeKB(best=0.3)).answer("能订机票吗", [], system_prompt=SYSTEM))
     assert llm.contexts == ["没有检索到相关条目。"]
 
 
 def test_without_a_knowledge_base_nothing_is_retrieved_and_no_references_are_passed():
     llm = ScriptedLLM(lambda messages: ["好。"])
-    items = run(Agent(llm, []).answer("你好", []))
+    items = run(Agent(llm, []).answer("你好", [], system_prompt=SYSTEM))
     assert not any(isinstance(x, Retrieved) for x in items) and llm.contexts == [None]
 
 
 def test_a_failing_tool_raises():
     llm = ScriptedLLM(lambda messages: [ToolCall("create_ticket", {"order_id": "1", "issue": "坏了"})])
     with pytest.raises(RuntimeError, match="工单系统不可用"):
-        run(Agent(llm, make_tools([], fail=True)).answer("建工单", []))
+        run(Agent(llm, make_tools([], fail=True)).answer("建工单", [], system_prompt=SYSTEM))
 
 
 def test_unknown_tools_and_bad_arguments_are_reported_back_to_the_model():
     for call, error in ((ToolCall("delete_everything", {}), "没有这个工具"),
                         (ToolCall("get_order", {"number": "1"}), "参数不合法")):
         llm = ScriptedLLM(lambda messages, call=call: [call] if len(messages) == 1 else ["请重新告诉我订单号。"])
-        items = run(Agent(llm, make_tools([])).answer("查订单", []))
+        items = run(Agent(llm, make_tools([])).answer("查订单", [], system_prompt=SYSTEM))
         assert items[2].rejected and error in items[2].value["error"]
         assert llm.seen[1][-1]["role"] == "tool" and error in llm.seen[1][-1]["content"]
 
@@ -300,8 +305,14 @@ def test_unknown_tools_and_bad_arguments_are_reported_back_to_the_model():
 def test_a_tool_loop_that_never_ends_is_an_error():
     llm = ScriptedLLM(lambda messages: [ToolCall("get_order", {"order_id": "1"})])
     with pytest.raises(RuntimeError, match="最多"):
-        run(Agent(llm, make_tools([]), max_rounds=2).answer("查订单", []))
+        run(Agent(llm, make_tools([]), max_rounds=2).answer("查订单", [], system_prompt=SYSTEM))
     assert len(llm.seen) == 3
+
+
+def test_the_agent_passes_the_system_prompt_to_the_llm():
+    llm = ScriptedLLM(lambda messages: ["好。"])
+    run(Agent(llm).answer("你好", [], system_prompt=SYSTEM))
+    assert llm.systems == [SYSTEM]
 
 
 def test_the_agent_is_a_thin_layer_over_the_llm_protocol():

@@ -1,7 +1,14 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "rawpipe"
-version = "0.2.0"
+dynamic = ["version"]
 requires-python = ">=3.10"
+
+[tool.setuptools.dynamic]
+version = {attr = "rawpipe.__version__"}
 
 [tool.ruff]
 line-length = 140
@@ -19,16 +26,36 @@ files = [
     "rawpipe/evals/metrics.py",
     "rawpipe/core/tracing.py",
     "rawpipe/services/factory.py",
+    "rawpipe/services/embeddings.py",
+    "rawpipe/services/emotion.py",
     "rawpipe/services/llm.py",
     "rawpipe/dialog/tools.py",
     "rawpipe/dialog/agent.py",
     "rawpipe/dialog/business.py",
     "rawpipe/dialog/kb.py",
+    "rawpipe/dialog/conversation.py",
+    "rawpipe/dialog/prompt.py",
+    "rawpipe/dialog/prompts.py",
     "rawpipe/evals/tools.py",
     "rawpipe/evals/kb.py",
+    "rawpipe/evals/companion.py",
+    "rawpipe/evals/emotion.py",
     "rawpipe/services/vllm_client.py",
     "rawpipe/dialog/session.py",
+    "rawpipe/companion/models.py",
+    "rawpipe/companion/persona.py",
+    "rawpipe/companion/store.py",
+    "rawpipe/companion/prompt.py",
+    "rawpipe/companion/extract.py",
+    "rawpipe/companion/empathy.py",
+    "rawpipe/companion/service.py",
 ]
 follow_imports = "skip"
 check_untyped_defs = true
 warn_unused_configs = true
+
+# metrics 是 voice-agent-evals 的 editable 包；mypy 不解析它的 editable finder，
+# 运行时由 lab 虚拟环境负责找到它。
+[[tool.mypy.overrides]]
+module = ["metrics.*"]
+ignore_missing_imports = true

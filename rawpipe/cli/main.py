@@ -10,7 +10,9 @@ from .commands import (
     cmd_check,
     cmd_eval_asr,
     cmd_eval_bargein,
+    cmd_eval_companion,
     cmd_eval_echo,
+    cmd_eval_emotion,
     cmd_eval_endpoint,
     cmd_eval_rag,
     cmd_eval_sweep,
@@ -18,6 +20,8 @@ from .commands import (
     cmd_make_bargein_set,
     cmd_make_endpoint_set,
     cmd_make_questions,
+    cmd_memory,
+    cmd_replay,
     cmd_serve,
     cmd_session,
 )
@@ -46,9 +50,13 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap.add_argument("--llm-model-dir", dest="llm_model_dir",
                     help="生成模型目录，相对模型根目录或绝对路径（默认 llm-qwen3-4b-instruct-2507）；"
                          "量化模型（如 AWQ）只能配合 --llm-backend vllm")
-    ap.add_argument("--profile", choices=["chat", "support"],
+    ap.add_argument("--profile", choices=["chat", "support", "companion"],
                     help="场景（默认 chat）：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工"
-                         "三个工具和知识库（只有中文，需要先下 kb-embedding 模型）")
+                         "三个工具和知识库；companion 是陪伴助手，带人设和跨会话长期记忆")
+    ap.add_argument("--persona", help="陪伴场景的默认人设 id（默认取 configs/personas 下的 xiaoman）")
+    ap.add_argument("--memory-db", help="陪伴场景的 SQLite 记忆库路径（默认 data/companion/memory.db）")
+    ap.add_argument("--emotion-model", choices=["none", "emotion-zh-bert", "emotion-zh-deberta"],
+                    help="陪伴场景的情绪分类模型（默认 emotion-zh-bert；none 表示关闭）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("check", help="单独验证一个模块")
@@ -66,6 +74,9 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     add_w2_parsers(sub)
     add_eval_asr_parser(sub)
     add_w4_parsers(sub)
+    add_companion_eval_parser(sub)
+    add_emotion_eval_parser(sub)
+    add_memory_parser(sub)
     return ap
 
 
@@ -129,6 +140,8 @@ def add_session_args(p) -> None:
                    help="相对 --models-dir 的 Qwen3-ASR-0.6B 目录（默认 qwen3-asr-0.6b-hf）")
     p.add_argument("--first-max", type=int, help="切句器：首句最长多少字（英语按词计；默认中文 24、英语 16）")
     p.add_argument("--soft-min", type=int, help="切句器：首句在逗号前至少多少字才切（英语按词计；默认 2）")
+    p.add_argument("--history-turns", type=int,
+                   help="发给模型的历史轮数（默认 8）；vLLM 2048 上下文时建议 6")
     add_asr2_args(p)
     p.add_argument("--guard-min-speech", type=float, help="防自打断·防抖：播放中连续有声多久才算插话（默认 0.2s）")
     p.add_argument("--guard-threshold", type=float, help="防自打断·阈值：播放中 VAD 的阈值（默认 0.5，和平常一样）")
@@ -156,8 +169,18 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--out", default="runs", help="输出目录")
     p.add_argument("--fake", action=argparse.BooleanOptionalAction, help="识别、大模型、合成用假服务")
     p.add_argument("--echo-db", default="-30", help="回声衰减，单位 dB；off 表示不放回声（默认 -30）")
+    p.add_argument("--user", default="local", help="陪伴场景的用户 id（默认 local）；同 id 跨会话共享记忆")
     add_session_args(p)
     p.set_defaults(fn=cmd_session)
+
+    p = sub.add_parser("replay", help="录音回放：逐个 WAV 跑连续会话，每个输入一个会话目录")
+    p.add_argument("wav", nargs="+", help="WAV 文件或目录（目录取其中的 *.wav）")
+    p.add_argument("--out", required=True, help="输出根目录，每个 WAV 写到 <out>/<文件名>/")
+    p.add_argument("--fake", action=argparse.BooleanOptionalAction, help="识别、大模型、合成用假服务")
+    p.add_argument("--echo-db", default="off", help="回声衰减，单位 dB；off 表示不放回声（默认 off）")
+    p.add_argument("--force", action="store_true", help="已有 trace.jsonl 的目录也重跑")
+    add_session_args(p)
+    p.set_defaults(fn=cmd_replay)
 
     p = sub.add_parser("serve", help="浏览器实时对话：WebSocket（一条连接 = 一次会话）")
     p.add_argument("--host", help="监听地址（默认 127.0.0.1，只允许本机 / 隧道访问）")
@@ -165,6 +188,8 @@ def add_w2_parsers(sub) -> None:
     p.add_argument("--out", help="输出目录（默认 runs）")
     p.add_argument("--fake", action=argparse.BooleanOptionalAction,
                    help="识别、大模型、合成用假服务（不加载模型，用来试通道）")
+    p.add_argument("--user", default="local",
+                   help="浏览器没有带 user_id 时用的默认用户（默认 local）；同 id 跨会话共享记忆")
     add_session_args(p)
     p.set_defaults(fn=cmd_serve)
 
@@ -214,6 +239,33 @@ def add_w2_parsers(sub) -> None:
                    help="用平时的提示词（回答不超过两句话）。默认用长回答，回声暴露得更久")
     add_session_args(p)
     p.set_defaults(fn=cmd_eval_echo)
+
+
+def add_companion_eval_parser(sub) -> None:
+    p = sub.add_parser("eval-companion", help="陪伴助手多会话记忆评测（文本直连 LLM）")
+    p.add_argument("--set", dest="set", default="data/companion",
+                   help="场景目录（含 scenarios.json）或文件路径")
+    p.add_argument("--out", default="runs/companion", help="输出目录")
+    p.add_argument("--limit", type=int, default=0, help="只跑前 N 个场景（0 = 全部）")
+    p.add_argument("--history-turns", type=int, help="发给模型的历史轮数")
+    p.set_defaults(profile_eval="companion", fn=cmd_eval_companion)
+
+
+def add_emotion_eval_parser(sub) -> None:
+    p = sub.add_parser("eval-emotion", help="情绪分类模型评测：准确率、macro-F1、耗时")
+    p.add_argument("--set", dest="set", default="data/emotion",
+                   help="情绪评测集目录（含 utterances.json）或文件路径")
+    p.add_argument("--out", default="runs/emotion", help="输出目录")
+    p.set_defaults(profile_eval="companion", fn=cmd_eval_emotion)
+
+
+def add_memory_parser(sub) -> None:
+    p = sub.add_parser("memory", help="查看、删除或重建陪伴记忆")
+    p.add_argument("action", choices=["list", "forget", "clear", "reindex"])
+    p.add_argument("memory_id", nargs="?", type=int, help="forget 时要删除的记忆 id")
+    p.add_argument("--user", default="local", help="用户 id（默认 local）")
+    p.add_argument("--yes", action="store_true", help="clear 时确认删除")
+    p.set_defaults(fn=cmd_memory)
 
 
 def add_w4_parsers(sub) -> None:

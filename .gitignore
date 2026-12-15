@@ -8,4 +8,6 @@ data/questions/
 .ipynb_checkpoints/
 data/endpoint/
 data/bargein/
+data/companion/*.db
+data/companion/*.db-*
 modules/SpeechLLM/out/

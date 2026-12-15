@@ -29,7 +29,7 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `models.root` | `--models-dir` | `$RAWPIPE_MODELS_DIR` 或 `/root/autodl-tmp/voice-agent-models` |
 | `general.lang` | `--lang` | `zh` |
 | `general.fake` | `--fake` / `--no-fake` | `false` |
-| `general.profile` | `--profile` | `chat`（`support` 是带工具和知识库的售后助手） |
+| `general.profile` | `--profile` | `chat`（`support` 是带工具和知识库的售后助手；`companion` 是带人设和长期记忆的陪伴助手） |
 | `llm.backend` | `--llm-backend` | `local`（`vllm` 走独立环境的管道，需要 `llm.python` 或 `RAWPIPE_VLLM_PYTHON`） |
 | `llm.model_dir` | `--llm-model-dir` | `null`（默认 `llm-qwen3-4b-instruct-2507`；量化模型只能配合 vllm） |
 | `llm.python` | —（环境变量 `RAWPIPE_VLLM_PYTHON`） | `null` |
@@ -45,6 +45,23 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `tts.device` | `--tts-device` | `cuda` |
 | `splitter.first_max` | `--first-max` | `null`（中文 24，英语 16） |
 | `splitter.soft_min` | `--soft-min` | `2` |
+| `dialogue.history_turns` | `--history-turns` | `8`（发给模型的历史轮数） |
+| `companion.db` | `--memory-db` | `data/companion/memory.db`（SQLite 记忆库） |
+| `companion.persona` | `--persona` | `xiaoman`（新用户第一次会话的默认人设） |
+| `companion.persona_dir` | — | `configs/personas` |
+| `companion.embedding_model` | — | `bge-small-zh-v1.5`（相对 models.root） |
+| `companion.top_k` | — | `6` |
+| `companion.min_score` | — | `0.35` |
+| `companion.max_chars` | — | `600`（注入提示词的记忆字符上限） |
+| `companion.max_pinned` | — | `8` |
+| `companion.extract` | — | `true`（会话结束后抽取记忆） |
+| `companion.dedupe_score` | — | `0.93` |
+| `companion.extract_chars` | — | `12000`（交给抽取器的对话字符上限） |
+| `companion.emotion.model` | `--emotion-model` | `emotion-zh-bert`（`none` 关闭） |
+| `companion.emotion.device` | — | `cuda` |
+| `companion.emotion.min_confidence` | — | `0.5`（低于它按中性处理） |
+| `companion.emotion.secondary_threshold` | — | `0.25`（次要情绪门槛） |
+| `companion.emotion.crisis_guard` | — | `true`（显式自伤表达切危机策略） |
 | `endpoint.vad` | `--vad` | `silero` |
 | `endpoint.vad_threshold` | `--threshold` | `0.5` |
 | `endpoint.min_speech` | `--min-speech` | `0.12` |
@@ -85,3 +102,4 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `support.zh.yaml` | W4 售后助手：`general.profile: support`，二次识别建议开启 |
 | `support.vllm.yaml` | 同上，再加 `llm.backend: vllm`（需要 vLLM 环境，见 docs/vLLM可行性验证.md） |
 | `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存）；写出全部可配置项，可当完整模板 |
+| `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口 |

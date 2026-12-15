@@ -6,16 +6,35 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from ..audio.format import read_wav_16k_mono, write_wav
 from ..audio.sim import SimMic
 from ..audio.sinks import FileSink
+from ..companion.extract import MemoryExtractor
+from ..companion.models import SessionInfo
+from ..companion.persona import PersonaCatalog, PersonaError
+from ..companion.service import CompanionBackend
+from ..companion.store import MemoryStore, MemoryStoreError
 from ..core import model_dirs
 from ..core.config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
-from ..core.tracing import TraceEvent, TraceWriter, format_session_table, render_table
+from ..core.tracing import (
+    EndReason,
+    SessionRecord,
+    TraceEvent,
+    TraceWriter,
+    format_session_table,
+    render_table,
+    system_info,
+    write_session_record,
+)
+from ..dialog.conversation import Conversation
+from ..dialog.prompts import system_prompt
 from ..dialog.session import run_session
 from ..evals import asr as asr_evals
+from ..evals import companion as companion_evals
+from ..evals import emotion as emotion_evals
 from ..evals import kb as kb_evals
 from ..evals import session as session_evals
 from ..evals import tools as tool_evals
@@ -25,11 +44,14 @@ from ..services.factory import (
     DEFAULT_MODELS_DIR,
     Services,
     build_agent,
+    build_embedder,
+    build_emotion_model,
     build_llm,
     build_services,
     build_stt,
     build_tts,
     build_two_pass,
+    open_prompt_source,
     require_models,
     resolve_tts_backend,
 )
@@ -49,6 +71,18 @@ def services_config(args: argparse.Namespace, cfg: RawpipeConfig | None) -> Serv
         values.pop("fake", None)
     given = {name: value for name, value in vars(args).items()
              if name in ServicesConfig.model_fields and value is not None}
+    companion = dict(values.get("companion", {}))
+    emotion = dict(companion.get("emotion", {}))
+    if (persona := getattr(args, "persona", None)) is not None:
+        companion["persona"] = persona
+    if (memory_db := getattr(args, "memory_db", None)) is not None:
+        companion["db"] = memory_db
+    if (emotion_model := getattr(args, "emotion_model", None)) is not None:
+        emotion["model"] = emotion_model
+    if emotion:
+        companion["emotion"] = emotion
+    if companion:
+        values["companion"] = companion
     if "profile" not in values and (fallback := getattr(args, "profile_eval", None)):
         values["profile"] = fallback         # eval-tools / eval-rag 默认跑售后助手；--profile 和 YAML 优先
     root = given.get("models_root") or values.get("models_root") or os.environ.get("RAWPIPE_MODELS_DIR") or DEFAULT_MODELS_DIR
@@ -69,7 +103,8 @@ def cmd_check(args: argparse.Namespace) -> None:
             sys.exit(f"{args.questions} 下没有 WAV 文件")
         checks.check_vad(config.models_root, wavs)
     else:
-        asyncio.run(checks.check_llm(build_llm(config)))
+        asyncio.run(checks.check_llm(build_llm(config),
+                                     system_prompt(config.lang, config.long_replies, config.profile)))
 
 
 def cmd_make_questions(args: argparse.Namespace) -> None:
@@ -106,22 +141,61 @@ def out_dir(base: str, name: str) -> Path:
     return path
 
 
+def config_snapshot(setup: ServicesConfig, config: SessionConfig) -> dict:
+    """会话目录里 session.json 的配置快照：实际生效的两层参数。"""
+    return {"session": config.model_dump(mode="json"), "services": setup.model_dump(mode="json")}
+
+
 def cmd_session(args: argparse.Namespace) -> None:
     """连续会话：输入一个长 WAV（里面有几句话，中间有静音），输出每一轮的日志和耗时表。"""
     setup, services, config = session_setup(args)
     out = out_dir(args.out, "session")
-    mic = SimMic(read_wav_16k_mono(args.wav), echo_db=parse_db(args.echo_db))
+    echo_db = parse_db(args.echo_db)
+    mic = SimMic(read_wav_16k_mono(args.wav), echo_db=echo_db)
     sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
-    print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={args.echo_db}dB  "
+    started_dt = datetime.now()
+    started_at = started_dt.isoformat(timespec="seconds")
+    echo = "不放回声" if echo_db is None else f"{echo_db:g}dB"
+    print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={echo}  "
           f"{model_labels(setup, services, config.eot_policy)}  输出：{out}", flush=True)
 
-    records = asyncio.run(run_session(mic, sink, services, config, on_event=live_printer(t0)))
+    prompt_source, companion = open_prompt_source(services, args.user)
+    if companion is not None and setup.speaker is None and companion.persona.voice.speaker:
+        services.tts.set_speaker(companion.persona.voice.speaker)
+    conversation = Conversation()
+
+    async def main():
+        try:
+            return await run_session(mic, sink, services, config, prompt_source=prompt_source,
+                                     conversation=conversation, on_event=live_printer(t0))
+        finally:
+            if companion is not None:
+                report = await companion.finish(conversation, SessionInfo(
+                    session_id=out.name, user_id=args.user, started_at=started_dt,
+                    ended_at=datetime.now(), turns=len(conversation.turns)))
+                detail = f"，{report.memories} 条" if report.memories else ""
+                error = f"，{report.error}" if report.error else ""
+                print(f"[记忆] {report.status}{detail}，{report.ms:.0f}ms{error}", flush=True)
+
+    records = asyncio.run(main())
     writer = TraceWriter(out / "trace.jsonl")
     for r in records:
         writer.write(r)
     writer.close()
     write_wav(out / "mic.wav", mic.heard_pcm)          # 麦克风实际听到的（用户声 + 回声）
+    write_session_record(out, SessionRecord(
+        session_id=out.name,
+        started_at=started_at,
+        ended_at=datetime.now().isoformat(timespec="seconds"),
+        duration_sec=time.perf_counter() - t0,
+        end_reason=EndReason.CAPTURE_EOF,
+        turns=len(records),
+        config=config_snapshot(setup, config),
+        system=system_info(),
+        user_id=args.user if companion is not None else None,
+        persona_id=companion.persona.id if companion is not None else None,
+    ))
 
     print()
     for r in records:
@@ -138,12 +212,110 @@ def cmd_session(args: argparse.Namespace) -> None:
     print(format_session_table([r.to_dict() for r in records]))
 
 
+def cmd_replay(args: argparse.Namespace) -> None:
+    """录音回放：把用户侧 WAV 逐个喂给连续会话，每个输入写一个完整的会话目录。
+
+    输入是助手麦克风收到的声音，不放回声；和 `session` 一样按实时速度播放，延迟指标才有意义。
+    """
+    setup, services, config = session_setup(args)
+    if services.companion is not None:
+        sys.exit("replay 不写记忆；陪伴场景请用 session 或 serve")
+    prompt_source = services.require_prompt_source()
+    echo_db = parse_db(args.echo_db)
+    echo = "不放回声" if echo_db is None else f"{echo_db:g}dB"
+    root = Path(args.out)
+    root.mkdir(parents=True, exist_ok=True)
+    wavs: list[Path] = []
+    for raw in args.wav:
+        path = Path(raw)
+        if path.is_dir():
+            wavs.extend(sorted(path.glob("*.wav")))
+        elif path.is_file() and path.suffix.lower() == ".wav":
+            wavs.append(path)
+        else:
+            sys.exit(f"不是 WAV 文件或目录：{path}")
+    if not wavs:
+        sys.exit("没有找到 WAV 文件")
+    names = [wav.stem for wav in wavs]
+    duplicated = sorted({name for name in names if names.count(name) > 1})
+    if duplicated:
+        sys.exit(f"文件名重复，无法确定输出目录：{'、'.join(duplicated)}")
+    print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={echo}  "
+          f"{model_labels(setup, services, config.eot_policy)}  输入 {len(wavs)} 个 WAV -> {root}", flush=True)
+
+    for wav in wavs:
+        out = root / wav.stem
+        if not args.force and (out / "trace.jsonl").is_file():
+            print(f"跳过 {wav.name}（已有轨迹）", flush=True)
+            continue
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "trace.jsonl").unlink(missing_ok=True)
+        mic = SimMic(read_wav_16k_mono(wav), echo_db=echo_db)
+        sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+        t0 = time.perf_counter()
+        started_at = datetime.now().isoformat(timespec="seconds")
+        records = asyncio.run(run_session(mic, sink, services, config, prompt_source=prompt_source))
+        writer = TraceWriter(out / "trace.jsonl")
+        for record in records:
+            writer.write(record)
+        writer.close()
+        write_wav(out / "mic.wav", mic.heard_pcm)
+        write_session_record(out, SessionRecord(
+            session_id=out.name,
+            started_at=started_at,
+            ended_at=datetime.now().isoformat(timespec="seconds"),
+            duration_sec=time.perf_counter() - t0,
+            end_reason=EndReason.CAPTURE_EOF,
+            turns=len(records),
+            config=config_snapshot(setup, config),
+            system=system_info(),
+        ))
+        print(f"{wav.name}：{len(records)} 轮 -> {out}", flush=True)
+
+
+def cmd_memory(args: argparse.Namespace) -> None:
+    """查看或删除陪伴记忆。直接操作记忆库，不加载识别/生成/合成模型。"""
+    setup = services_config(args, args.cfg)
+    embedder = build_embedder(setup, setup.companion.embedding_model)
+    if args.action == "reindex":
+        count = MemoryStore.reindex(Path(setup.companion.db), embedder)
+        print(f"已重建 {count} 条记忆的向量")
+        return
+    store = MemoryStore(Path(setup.companion.db), embedder, dedupe_score=setup.companion.dedupe_score)
+    try:
+        if args.action == "list":
+            rows = store.list_memories(args.user)
+            if not rows:
+                print(f"用户 {args.user} 没有记忆")
+                return
+            table = [[str(m.id), m.kind, "是" if m.pinned else "", m.created_at.date().isoformat(), m.text]
+                     for m in rows]
+            print(render_table(["id", "kind", "pinned", "日期", "内容"], table))
+        elif args.action == "forget":
+            if args.memory_id is None:
+                sys.exit("forget 需要记忆 id：python -m rawpipe memory forget <id> --user <用户>")
+            if not store.forget(args.user, args.memory_id):
+                sys.exit(f"没有找到记忆 {args.memory_id}（用户 {args.user}）")
+            print(f"已删除记忆 {args.memory_id}")
+        else:
+            if not args.yes:
+                count = len(store.list_memories(args.user))
+                sys.exit(f"这会删除用户 {args.user} 的 {count} 条记忆；确认请加 --yes")
+            store.clear(args.user)
+            print(f"已清除用户 {args.user} 的记忆")
+    finally:
+        store.close()
+
+
 def cmd_serve(args: argparse.Namespace) -> None:
     """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
-    _, services, config = session_setup(args)
+    setup, services, config = session_setup(args)
     host, port, out = serve_address(args, args.cfg)
     try:
         asyncio.run(server.serve_forever(host, port, services, config, out=out,
+                                         config_snapshot=config_snapshot(setup, config),
+                                         default_user=args.user,
+                                         speaker_locked=setup.speaker is not None,
                                          on_event=live_printer(time.perf_counter())))
     except KeyboardInterrupt:
         print("\n已停止")
@@ -340,6 +512,7 @@ def session_config(args: argparse.Namespace, cfg: RawpipeConfig | None, lang: st
         "min_speech_sec": args.min_speech_sec, "min_silence_sec": args.min_silence_sec,
         "max_utterance_sec": args.max_utterance_sec, "preroll_sec": args.preroll_sec,
         "entity_hold": args.entity_hold, "entity_silence_sec": args.entity_silence_sec,
+        "history_turns": args.history_turns,
         "guard": guard,
         "eot_policy": _given({"pause_sec": args.eot_pause, "recheck_sec": args.eot_recheck,
                               "threshold": args.eot_threshold}),
@@ -391,7 +564,8 @@ def cmd_eval_tools(args: argparse.Namespace) -> None:
     agent = build_agent(setup, build_llm(setup))
     out = out_dir(args.out, "tools")
     print(f"场景={setup.profile}  评测集={args.set}  输出：{out}", flush=True)
-    results = tool_evals.run_tools(agent, cases)
+    results = tool_evals.run_tools(agent, cases,
+                                   system_prompt=system_prompt(setup.lang, setup.long_replies, setup.profile))
     for r in results:
         rejected = f"  拦下 {r['rejected']} 次没有依据的调用" if r["rejected"] else ""
         print(f"  {r['id']:<10s} {'通过' if r['ok'] else '失败'}  {'；'.join(r['problems'])}{rejected}", flush=True)
@@ -409,6 +583,92 @@ def cmd_eval_tools(args: argparse.Namespace) -> None:
     print(f"结果：{out / 'tools.json'}")
 
 
+def cmd_eval_companion(args: argparse.Namespace) -> None:
+    """文本级多会话评测：记忆召回、用户隔离、人设。用临时记忆库，不碰真实用户数据。"""
+    setup = services_config(args, args.cfg)
+    if setup.profile != "companion":
+        setup = setup.model_copy(update={"profile": "companion"})
+    try:
+        data = companion_evals.load_scenarios(args.set)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    out = out_dir(args.out, "companion")
+    llm = build_llm(setup)
+    embedder = build_embedder(setup, setup.companion.embedding_model)
+    configured = (args.cfg.dialogue.history_turns
+                  if args.cfg is not None and args.cfg.dialogue.history_turns is not None
+                  else SessionConfig().history_turns)
+    history_turns = args.history_turns if args.history_turns is not None else configured
+    settings = setup.companion.model_copy(update={"db": str(out / "memory.db")})
+    try:
+        store = MemoryStore(Path(settings.db), embedder, dedupe_score=settings.dedupe_score)
+    except MemoryStoreError as exc:
+        sys.exit(str(exc))
+    try:
+        try:
+            personas = PersonaCatalog(settings.persona_dir)
+        except PersonaError as exc:
+            sys.exit(str(exc))
+        backend = CompanionBackend(settings, personas, store, embedder,
+                                   MemoryExtractor(llm, max_chars=settings.extract_chars),
+                                   build_emotion_model(setup))
+        result = asyncio.run(companion_evals.run_eval(
+            backend, build_agent(setup, llm), data, history_turns=history_turns, limit=args.limit))
+    finally:
+        store.close()
+    save_json(out / "result.json", result)
+    summary = result["summary"]
+    print(f"\n场景 {summary['scenarios']}｜记忆召回 {summary['memory']['ok']}/{summary['memory']['n']}"
+          f"｜用户隔离 {summary['isolation']['ok']}/{summary['isolation']['n']}"
+          f"｜情绪共情 {summary['emotion']['ok']}/{summary['emotion']['n']}"
+          f"｜人设 {summary['persona']['ok']}/{summary['persona']['n']}"
+          f"｜抽取失败 {summary['extract_failed']}")
+    for scenario in result["scenarios"]:
+        for probe in scenario["probes"]:
+            if not probe["ok"]:
+                print(f"  记忆失败 {scenario['id']}：{probe['question']} -> {probe['reply']!r} 缺 {probe['missing']}")
+        for probe in scenario["isolation"]:
+            if not probe["ok"]:
+                print(f"  隔离失败 {scenario['id']}：{probe['question']} -> {probe['reply']!r} 泄露 {probe['leaked']}")
+        for probe in scenario["emotion_probes"]:
+            if not probe["ok"]:
+                print(f"  情绪失败 {scenario['id']}：{probe['question']} -> 策略 {probe['strategy']}"
+                      f"（期望 {probe['expect_strategy']}）禁用语 {probe['forbidden']}"
+                      f" 缺关键词 {probe['missing_keywords']}；回复 {probe['reply']!r}")
+        if not scenario["persona"]["ok"]:
+            print(f"  人设失败 {scenario['id']}：{scenario['persona']['violations']}")
+    print(f"结果：{out / 'result.json'}")
+
+
+def cmd_eval_emotion(args: argparse.Namespace) -> None:
+    """情绪分类模型评测：准确率、macro-F1、混淆矩阵和每句耗时。"""
+    setup = services_config(args, args.cfg)
+    try:
+        examples = emotion_evals.load_utterances(args.set)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    model = build_emotion_model(setup)
+    if model is None:
+        sys.exit("情绪模型被关闭（companion.emotion.model=none），无法评测")
+    out = out_dir(args.out, "emotion")
+    print(f"情绪模型={setup.companion.emotion.model}  例子={len(examples)}  输出：{out}", flush=True)
+    result = emotion_evals.evaluate(model, examples)
+    save_json(out / "result.json", result)
+    print()
+    print(f"准确率 {result['accuracy']:.1%}  macro-F1 {result['macro_f1']:.3f}  "
+          f"耗时均值 {result['latency_ms']['mean']:.1f}ms  P95 {result['latency_ms']['p95']:.1f}ms")
+    rows = [[label, f"{m['precision']:.2f}", f"{m['recall']:.2f}", f"{m['f1']:.2f}"]
+            for label, m in result["per_class"].items()]
+    print(render_table(["类别", "精确率", "召回率", "F1"], rows))
+    errors = [row for row in result["rows"] if row["gold"] != row["predicted"]]
+    if errors:
+        print(f"\n错分 {len(errors)} 条：")
+        for row in errors:
+            print(f"  {row['id']}  金标 {row['gold']} -> 预测 {row['predicted']}"
+                  f"（{row['confidence']:.2f}）  {row['text']}")
+    print(f"\n结果：{out / 'result.json'}")
+
+
 def cmd_eval_rag(args: argparse.Namespace) -> None:
     """知识问答评测：20 道范围内看召回和答案，5 道范围外看有没有如实说不知道。"""
     setup = services_config(args, args.cfg)
@@ -416,7 +676,8 @@ def cmd_eval_rag(args: argparse.Namespace) -> None:
     agent = build_agent(setup, build_llm(setup))
     out = out_dir(args.out, "rag")
     print(f"评测集={args.set}  输出：{out}", flush=True)
-    result = asyncio.run(kb_evals.eval_rag(agent, cases))
+    result = asyncio.run(kb_evals.eval_rag(agent, cases,
+                                           system_prompt=system_prompt(setup.lang, setup.long_replies, setup.profile)))
     for r in result["in_scope"]:
         mark = "好" if r["on_topic"] else "答非所问"
         recall = "召回" if r["recalled"] else "没召回"

@@ -1,0 +1,36 @@
+# 陪伴助手：人设 + 跨会话长期记忆。
+# 用法：python -m rawpipe --profile companion --config configs/companion.yaml serve
+# 字段含义见 configs/README.md 和 rawpipe/core/config.py 的 CompanionSettings。
+
+general:
+  lang: zh
+  profile: companion
+
+companion:
+  # SQLite 记忆库；运行时创建，已在 .gitignore 里忽略。
+  db: data/companion/memory.db
+  persona: xiaoman
+  persona_dir: configs/personas
+  embedding_model: bge-small-zh-v1.5
+  top_k: 6
+  min_score: 0.35
+  max_chars: 600
+  max_pinned: 8
+  extract: true
+  dedupe_score: 0.93
+  extract_chars: 12000
+  emotion:
+    # 情绪分类模型：emotion-zh-bert / emotion-zh-deberta / none
+    model: emotion-zh-bert
+    device: cuda
+    min_confidence: 0.5
+    secondary_threshold: 0.25
+    crisis_guard: true
+
+dialogue:
+  # vLLM 2048 上下文时用 6；local 或 AWQ 4096 可以用 8-10。
+  history_turns: 8
+
+splitter:
+  first_max: 24
+  soft_min: 2

@@ -1,0 +1,204 @@
+"""陪伴会话：按用户加载人设和记忆，每轮生成提示词，会话结束后抽取记忆。"""
+
+import asyncio
+import re
+from typing import Any, Literal, Sequence
+
+import numpy as np
+
+from ..core.config import CompanionSettings
+from ..core.tracing import now
+from ..dialog.conversation import Conversation
+from ..dialog.prompt import TurnPrompt
+from ..services.embeddings import QUERY_PREFIX, TextEmbedder, normalized
+from ..services.emotion import EmotionModel, EmotionResult
+from ..services.llm import Message
+from .empathy import select_strategy
+from .extract import ExtractionError, Extractor
+from .models import FinishReport, Memory, Persona, SessionInfo, UserRecord, UserSnapshot
+from .persona import PersonaCatalog
+from .prompt import build_prompt
+from .store import MemoryStore, MemoryStoreError
+
+USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+class CompanionError(ValueError):
+    """用户 id 或人设不合法。"""
+
+
+def render_transcript(conversation: Conversation) -> str:
+    """把会话历史分开写成用户原话和助手原话；工具消息不写。
+
+    分开是为了让抽取器只能从用户原话里取事实/偏好/事件，助手的话只用于判断承诺。
+    """
+    user_lines: list[str] = []
+    assistant_lines: list[str] = []
+    for turn in conversation.turns:
+        for message in turn.messages:
+            role = message.get("role")
+            if role == "user":
+                user_lines.append(f"用户：{message.get('content', '')}")
+            elif role == "assistant" and message.get("content"):
+                assistant_lines.append(f"助手：{message['content']}")
+    parts = []
+    if user_lines:
+        parts.append("[用户原话]\n" + "\n".join(user_lines))
+    if assistant_lines:
+        parts.append("[助手原话；只用于判断承诺，不能作为用户事实、情绪或状态的依据]\n"
+                     + "\n".join(assistant_lines))
+    return "\n\n".join(parts)
+
+
+class CompanionBackend:
+    """进程级：持有记忆库、人设目录、编码器和抽取器。"""
+
+    def __init__(self, settings: CompanionSettings, personas: PersonaCatalog, store: MemoryStore,
+                 embedder: TextEmbedder, extractor: Extractor, emotion: EmotionModel | None = None):
+        self._settings = settings
+        self._personas = personas
+        self._store = store
+        self._embedder = embedder
+        self._extractor = extractor
+        self._emotion = emotion
+
+    def open(self, user_id: str, persona_id: str | None = None) -> "Companion":
+        if not USER_ID_PATTERN.fullmatch(user_id):
+            raise CompanionError(f"用户 id 不合法：{user_id!r}（只允许字母、数字、_、.、-，最长 64）")
+        user = self._store.get_user(user_id)
+        if user is None:
+            chosen = persona_id or self._settings.persona
+            persona = self._personas.get(chosen)      # 先校验人设，不留下半个用户
+            user = self._store.create_user(user_id, chosen)
+        elif persona_id is not None and persona_id != user.persona_id:
+            persona = self._personas.get(persona_id)
+            user = self._store.set_persona(user_id, persona_id)
+        else:
+            persona = self._personas.get(user.persona_id)
+        snapshot = self._store.load_snapshot(user)
+        return Companion(self._settings, persona, user, snapshot, self._embedder, self._store,
+                         self._extractor, self._emotion)
+
+    def close(self) -> None:
+        self._store.close()
+
+
+class Companion:
+    """一次会话的陪伴上下文；实现 PromptSource。"""
+
+    def __init__(self, settings: CompanionSettings, persona: Persona, user: UserRecord,
+                 snapshot: UserSnapshot, embedder: TextEmbedder, store: MemoryStore,
+                 extractor: Extractor, emotion: EmotionModel | None = None):
+        self._settings = settings
+        self.persona = persona
+        self.user = user
+        self.snapshot = snapshot
+        self._embedder = embedder
+        self._store = store
+        self._extractor = extractor
+        self._emotion = emotion
+        self._emotion_history: list[EmotionResult] = []
+
+    async def for_turn(self, user_text: str, recent: Sequence[Message]) -> TurnPrompt:
+        query = self._query(user_text, recent)
+
+        async def encode_memory() -> tuple[np.ndarray, float]:
+            started = now()
+            vector = await asyncio.to_thread(self._encode_query, query)
+            return vector, now() - started
+
+        async def classify_emotion() -> tuple[EmotionResult | None, float]:
+            if self._emotion is None:
+                return None, 0.0
+            started = now()
+            result = await asyncio.to_thread(self._emotion.classify, user_text)
+            return result, now() - started
+
+        (vector, memory_ms), (emotion, emotion_ms) = await asyncio.gather(encode_memory(), classify_emotion())
+        relevant = self._rank(vector)
+        if emotion is None:
+            strategy_trace: dict[str, Any] = {"disabled": True}
+            guidance = ""
+        else:
+            strategy = select_strategy(
+                emotion, self._emotion_history, text=user_text,
+                min_confidence=self._settings.emotion.min_confidence,
+                crisis_guard=self._settings.emotion.crisis_guard)
+            self._emotion_history.append(emotion)
+            self._emotion_history = self._emotion_history[-3:]
+            strategy_trace = {
+                "label": emotion.label,
+                "confidence": emotion.confidence,
+                "secondary": list(emotion.secondary),
+                "scores": emotion.scores,
+                "strategy": strategy.name,
+                "risk": strategy.risk,
+                "low_confidence": (emotion.label != "neutral"
+                                   and emotion.confidence < self._settings.emotion.min_confidence),
+            }
+            guidance = strategy.guidance
+        built = build_prompt(self.persona, self.user, self.snapshot.pinned, self.snapshot.summary,
+                             relevant, max_chars=self._settings.max_chars,
+                             max_pinned=self._settings.max_pinned,
+                             emotion=emotion, emotion_guidance=guidance)
+        scores = {memory.id: score for memory, score in relevant}
+        trace = {
+            "used": [{"id": memory.id, "kind": memory.kind, "score": round(scores.get(memory.id, 0.0), 3)}
+                     for memory in built.used],
+            "pinned": len(self.snapshot.pinned),
+            "summary": self.snapshot.summary.id if self.snapshot.summary is not None else None,
+            "chars": built.chars,
+            "emotion": strategy_trace,
+        }
+        timings = {"memory": memory_ms, "emotion": emotion_ms}
+        return TurnPrompt(built.system, trace, timings)
+
+    def _query(self, user_text: str, recent: Sequence[Message]) -> str:
+        parts = [str(message.get("content", "")) for message in recent if message.get("role") == "user"][-2:]
+        parts.append(user_text)
+        return "；".join(part for part in parts if part)[-200:]
+
+    def _encode_query(self, query: str) -> np.ndarray:
+        return normalized(self._embedder.encode([QUERY_PREFIX + query]))[0]
+
+    def _rank(self, vector: np.ndarray) -> list[tuple[Memory, float]]:
+        if not self.snapshot.memories:
+            return []
+        scores = self.snapshot.vectors @ vector
+        found: list[tuple[Memory, float]] = []
+        for index, memory in enumerate(self.snapshot.memories):
+            if memory.pinned or memory.kind == "summary":
+                continue
+            score = float(scores[index])
+            if score >= self._settings.min_score:
+                found.append((memory, score))
+        found.sort(key=lambda pair: pair[1], reverse=True)
+        return found[: self._settings.top_k]
+
+    async def finish(self, conversation: Conversation, session: SessionInfo) -> FinishReport:
+        started = now()
+
+        def report(status: Literal["ok", "failed", "disabled"], memories: int = 0,
+                   error: str | None = None) -> FinishReport:
+            return FinishReport(status, memories, error, round((now() - started) * 1000, 1))
+
+        try:
+            self._store.begin_session(session)
+        except MemoryStoreError as exc:
+            return report("failed", error=str(exc))
+        if not self._settings.extract:
+            self._store.set_extract_status(session.session_id, "disabled")
+            return report("disabled")
+        transcript = render_transcript(conversation)
+        if not transcript.strip():
+            self._store.set_extract_status(session.session_id, "ok")
+            return report("ok")
+        try:
+            existing = [memory.text for memory in self.snapshot.memories if memory.kind != "summary"][:30]
+            extracted = await self._extractor.extract(transcript, session.ended_at.date(), existing)
+            count = await asyncio.to_thread(self._store.add_memories, session, extracted)
+        except (ExtractionError, MemoryStoreError) as exc:
+            self._store.set_extract_status(session.session_id, "failed", str(exc))
+            return report("failed", error=str(exc))
+        self._store.set_extract_status(session.session_id, "ok")
+        return report("ok", memories=count)

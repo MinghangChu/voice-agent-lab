@@ -8,16 +8,15 @@ BGE 的中文检索模型要求问题前加一句固定的前缀（官方说明�
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
 import numpy as np
 
-QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
+from ..services.embeddings import QUERY_PREFIX, Encoder, normalized
+
 ENTRIES_FILE = Path("data/kb/entries.json")
 # 没有检索到相关的条目时，作为参考资料交给大模型的那句话（见 Agent.answer）。
 NO_MATCH = "没有检索到相关条目。"
-
-Encoder = Callable[[Sequence[str]], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -30,11 +29,6 @@ class Entry:
 class Hit:
     entry: Entry
     score: float
-
-
-def _normalized(matrix: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    return matrix / np.maximum(norms, 1e-12)
 
 
 class KnowledgeBase:
@@ -52,7 +46,7 @@ class KnowledgeBase:
         self.k = k
         self.min_score = min_score
         self._encode = encode
-        self._vectors = _normalized(np.asarray(encode([entry.text for entry in entries]), dtype=np.float64))
+        self._vectors = normalized(encode([entry.text for entry in entries]))
 
     @classmethod
     def from_json(cls, path: str | Path, encode: Encoder, k: int = 1, min_score: float = 0.52) -> "KnowledgeBase":
@@ -65,7 +59,7 @@ class KnowledgeBase:
         31 条、一问对应一条的库里，把三条都给模型，它会在相关性接近的条目之间选错
         （评测里「十天充不进电能不能换新」答成了充电故障的排查步骤）。
         """
-        vector = _normalized(np.asarray(self._encode([QUERY_PREFIX + query]), dtype=np.float64))[0]
+        vector = normalized(self._encode([QUERY_PREFIX + query]))[0]
         scores = self._vectors @ vector
         order = np.argsort(-scores)[: self.k]
         return [Hit(self.entries[i], float(scores[i])) for i in order]

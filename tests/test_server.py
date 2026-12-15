@@ -7,17 +7,21 @@
 
 import asyncio
 import json
+import time
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
 import numpy as np
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedError
 
 from rawpipe.audio.format import FRAME_BYTES
+from rawpipe.companion.models import FinishReport
 from rawpipe.core.config import BargeGuard, SessionConfig
 from rawpipe.core.tracing import load_traces
 from rawpipe.dialog.agent import Agent
+from rawpipe.dialog.prompt import StaticPrompt, TurnPrompt
 from rawpipe.endpointing.vad import FakeVAD
 from rawpipe.server import websocket as server
 from rawpipe.services.factory import Services
@@ -43,13 +47,39 @@ def fake_services():
     return stt, llm, tts, vad
 
 
-def open_server(services, tmp_path, two_pass=None):
+class FakeCompanion:
+    def __init__(self):
+        self.persona = SimpleNamespace(name="小满", voice=SimpleNamespace(speaker=None))
+        self.finished = []
+
+    async def for_turn(self, user_text, recent) -> TurnPrompt:
+        return TurnPrompt("你是小满。")
+
+    async def finish(self, conversation, session) -> FinishReport:
+        self.finished.append(session)
+        return FinishReport("ok", memories=1, ms=1.0)
+
+
+class FakeCompanionBackend:
+    def __init__(self):
+        self.opened = []
+        self.companion = FakeCompanion()
+
+    def open(self, user_id, persona_id=None):
+        self.opened.append((user_id, persona_id))
+        return self.companion
+
+
+def open_server(services, tmp_path, two_pass=None, companion=None):
     stt, llm, tts, vad = services
-    services = Services(stt, llm, tts, vad, agent=Agent(llm), two_pass=two_pass)
+    services = Services(stt, llm, tts, vad, agent=Agent(llm), two_pass=two_pass,
+                        prompt_source=None if companion is not None else StaticPrompt("你是语音助手。"),
+                        companion=companion)
     config = SessionConfig(
         min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
         guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
-    return server.start("127.0.0.1", 0, services, config, out=tmp_path)
+    snapshot = {"session": config.model_dump(mode="json"), "services": {"fake": True}}
+    return server.start("127.0.0.1", 0, services, config, out=tmp_path, config_snapshot=snapshot)
 
 
 async def send_frames(ws, frame: bytes, n: int) -> None:
@@ -111,6 +141,28 @@ def test_page_is_served(tmp_path):
     asyncio.run(main())
 
 
+def test_companion_session_uses_the_user_id_and_finishes(tmp_path):
+    backend = FakeCompanionBackend()
+
+    async def main():
+        async with open_server(fake_services(), tmp_path, companion=backend) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000,
+                                          "user_id": "u1", "persona": "xiaoman"}))
+                await send_frames(ws, QUIET, 32)
+                await send_frames(ws, LOUD, 62)
+                await send_frames(ws, QUIET, 22)
+                await read_until(ws, lambda m: m == "audio")
+                await ws.send(json.dumps({"type": "end"}))
+                await read_until(ws, lambda m: m == {"type": "done"})
+
+    asyncio.run(main())
+    assert backend.opened == [("u1", "xiaoman")]
+    assert backend.companion.finished[0].user_id == "u1"
+    assert backend.companion.finished[0].turns == 1
+
+
 def test_reply_and_barge_in(tmp_path):
     """一句话 -> 回复 -> 回复还在播的时候插话 -> 收到 stop 和被打断的标记 -> 新回复 -> 关麦 -> done。
 
@@ -127,6 +179,9 @@ def test_reply_and_barge_in(tmp_path):
                 await send_frames(ws, QUIET, 22)          # 到第 115 帧，刚好判说完
                 got = await read_until(ws, lambda m: m == "audio")
                 assert {"type": "asr", "text": FakeSTT().text} in got
+                start = next(i for i, m in enumerate(got) if isinstance(m, dict) and m.get("type") == "audio_start")
+                assert got[start] == {"type": "audio_start", "turn": 1}
+                assert start < got.index("audio")             # 第一帧音频之前先告诉网页这是哪一轮
 
                 # 回复正在播（哔声 1.2 秒）。把帧号续到第 185 帧：静音、插话、静音
                 await send_frames(ws, QUIET, 9)
@@ -147,11 +202,15 @@ def test_reply_and_barge_in(tmp_path):
                 assert ws.close_code == 1000                      # 服务器正常收尾后主动关闭
 
         (out,) = (tmp_path / "live").iterdir()
-        assert {p.name for p in out.iterdir()} == {"trace.jsonl", "reply.wav", "mic.wav"}
+        assert {p.name for p in out.iterdir()} == {"trace.jsonl", "reply.wav", "mic.wav", "session.json"}
         traces = load_traces(out / "trace.jsonl")
         assert len(traces) == 2
         assert traces[0]["interrupted"] is True and traces[0]["interrupt"]["dropped_frames"] > 0
         assert traces[1].get("interrupted") is False
+        session = json.loads((out / "session.json").read_text(encoding="utf-8"))
+        assert session["end_reason"] == "completed" and session["turns"] == 2
+        assert session["config"]["session"]["min_silence_sec"] == 0.7
+        assert session["system"]["version"]
     asyncio.run(main())
 
 
@@ -181,6 +240,40 @@ def test_two_pass_text_is_sent_to_the_page(tmp_path):
     assert trace["asr_text"] == "二遍文本" and trace["asr_1pass"] == FakeSTT().text
 
 
+def test_browser_clock_sync_and_timing_land_in_the_turn(tmp_path):
+    """网页对时后回传两个时刻，服务器把它们写进对应轮次；换算是网页做的，服务器只校验并落盘。"""
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, QUIET, 32)
+                await send_frames(ws, LOUD, 62)
+                await send_frames(ws, QUIET, 22)
+                got = await read_until(ws, lambda m: m == "audio")
+                start = next(m for m in got if isinstance(m, dict) and m.get("type") == "audio_start")
+
+                sent_at = time.perf_counter()
+                await ws.send(json.dumps({"type": "sync", "id": 7, "t": sent_at}))
+                got = await read_until(ws, lambda m: isinstance(m, dict) and m.get("type") == "sync_reply")
+                reply = next(m for m in got if isinstance(m, dict) and m.get("type") == "sync_reply")
+                assert reply["id"] == 7 and reply["client_t"] == sent_at
+                assert reply["server_recv"] <= reply["server_send"]
+
+                net = time.perf_counter()
+                await ws.send(json.dumps({"type": "timing", "turn": start["turn"], "net_first_recv": net,
+                                          "play_begin": net + 0.05, "rtt_ms": 1.2}))
+                await ws.send(json.dumps({"type": "end"}))
+                await read_until(ws, lambda m: m == {"type": "done"})
+    asyncio.run(main())
+
+    (out,) = (tmp_path / "live").iterdir()
+    trace = load_traces(out / "trace.jsonl")[0]
+    diff = trace["events_ms"]["play_begin"] - trace["events_ms"]["net_first_recv"]
+    assert abs(diff - 50.0) < 0.2
+    assert trace["browser_rtt_ms"] == 1.2
+
+
 def test_end_without_speech_closes_cleanly(tmp_path):
     """开麦之后一句话都没说就关麦：不发回复，但照样发 done 并关掉连接。"""
     async def main():
@@ -194,6 +287,22 @@ def test_end_without_speech_closes_cleanly(tmp_path):
                 await ws.wait_closed()
                 assert ws.close_code == 1000
     asyncio.run(main())
+
+
+def test_start_timeout_is_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "START_TIMEOUT", 0.05)
+
+    async def main():
+        async with open_server(fake_services(), tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.wait_closed()
+
+    asyncio.run(main())
+
+    (record,) = list((tmp_path / "live").glob("*/session.json"))
+    session = json.loads(record.read_text(encoding="utf-8"))
+    assert session["end_reason"] == "start_timeout" and session["turns"] == 0
 
 
 def test_one_browser_at_a_time_and_release_on_disconnect(tmp_path):
@@ -211,6 +320,15 @@ def test_one_browser_at_a_time_and_release_on_disconnect(tmp_path):
                 except ConnectionClosedError:
                     pass
                 assert msg == {"type": "busy"}
+
+            for _ in range(100):                         # 断线后服务器要一点时间写 session.json
+                records = list((tmp_path / "live").glob("*/session.json"))
+                if records:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(records) == 1
+            session = json.loads(records[0].read_text(encoding="utf-8"))
+            assert session["end_reason"] == "browser_gone"
 
             async def reopen():
                 """断线到服务器发现之间有一点时间，所以重试几回。"""

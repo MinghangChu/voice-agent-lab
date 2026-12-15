@@ -64,8 +64,7 @@ def worker(tmp_path):
 def make_llm(worker, tmp_path, mode="stream", text="", ready_timeout=5.0):
     os.environ["FAKE_MODE"] = mode
     os.environ["FAKE_TEXT"] = text
-    return VLLMPipeLLM(tmp_path, python=sys.executable, worker=worker,
-                       system_prompt="你是助手。", ready_timeout=ready_timeout)
+    return VLLMPipeLLM(tmp_path, python=sys.executable, worker=worker, ready_timeout=ready_timeout)
 
 
 def merge_text(items):
@@ -78,9 +77,10 @@ def merge_text(items):
     return out
 
 
-async def collect(llm, should_stop=None, tools=(), context=None):
+async def collect(llm, should_stop=None, tools=(), context=None, system_prompt="你是助手。"):
     return merge_text([item async for item in llm.stream(
-        [{"role": "user", "content": "你好"}], tools=tools, context=context, should_stop=should_stop)])
+        [{"role": "user", "content": "你好"}], system_prompt=system_prompt,
+        tools=tools, context=context, should_stop=should_stop)])
 
 
 def test_the_request_carries_the_system_messages_and_tool_definitions(worker, tmp_path):
@@ -90,7 +90,8 @@ def test_the_request_carries_the_system_messages_and_tool_definitions(worker, tm
 
     async def run():
         return merge_text([item async for item in llm.stream(
-            [{"role": "user", "content": "查订单"}], tools=[tool], context="- 充电约 4 小时。")])
+            [{"role": "user", "content": "查订单"}], system_prompt="你是助手。",
+            tools=[tool], context="- 充电约 4 小时。")])
 
     items = asyncio.run(run())[0]
     request = json.loads(items)
@@ -139,13 +140,15 @@ def test_stopping_a_stream_aborts_it_and_the_worker_keeps_serving(worker, tmp_pa
         stop = asyncio.Event()
 
         async def consume():
-            async for _ in llm.stream([{"role": "user", "content": "你好"}], should_stop=stop.is_set):
+            async for _ in llm.stream([{"role": "user", "content": "你好"}], system_prompt="你是助手。",
+                                      should_stop=stop.is_set):
                 stop.set()
 
         await asyncio.wait_for(asyncio.create_task(consume()), 2)
         assert llm.generating is False
 
-        items = merge_text([item async for item in llm.stream([{"role": "user", "content": "再来"}])])
+        items = merge_text([item async for item in llm.stream(
+            [{"role": "user", "content": "再来"}], system_prompt="你是助手。")])
         return items
 
     assert asyncio.run(main()) == ["x" * 200]

@@ -35,10 +35,9 @@ class VLLMPipeLLM:
     """和 LocalQwenLLM 同一个接口的 vLLM 后端。模型加载、显存分配都在子进程里。"""
 
     def __init__(self, model_dir: str | Path, *, python: str | Path, worker: str | Path,
-                 system_prompt: str, max_model_len: int = 2048, gpu_memory_utilization: float = 0.88,
+                 max_model_len: int = 2048, gpu_memory_utilization: float = 0.88,
                  max_num_batched_tokens: int = 2048, max_new_tokens: int = 128,
                  ready_timeout: float = READY_TIMEOUT):
-        self.system_prompt = system_prompt
         self.max_new_tokens = max_new_tokens
         self.generating = False
         self.generate_ends: list[float] = []
@@ -98,11 +97,13 @@ class VLLMPipeLLM:
                 continue                      # 上一次请求中止后残留的输出
             return message
 
-    async def stream(self, messages: Sequence[Message], *, tools: Sequence[ToolSpec] = (),
-                     context: str | None = None, should_stop=None) -> AsyncIterator[LLMItem]:
-        request = {"type": "generate", "system": system_text(self.system_prompt, context),
+    async def stream(self, messages: Sequence[Message], *, system_prompt: str,
+                     tools: Sequence[ToolSpec] = (), context: str | None = None,
+                     max_tokens: int | None = None,
+                     should_stop=None) -> AsyncIterator[LLMItem]:
+        request = {"type": "generate", "system": system_text(system_prompt, context),
                    "messages": list(messages), "tools": tool_definitions(tools),
-                   "max_tokens": self.max_new_tokens}
+                   "max_tokens": max_tokens or self.max_new_tokens}
         async with self._lock:
             self._next_id += 1
             request_id = self._next_id

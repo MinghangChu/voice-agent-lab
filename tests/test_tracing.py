@@ -34,6 +34,14 @@ def test_session_table_marks_interrupted_turns():
     assert lines[1].split()[-2:] == ["5", "2.3"]
 
 
+def test_trace_event_comes_from_the_shared_contract():
+    from metrics.events import TraceEvent as Shared
+
+    from rawpipe.core.tracing import TraceEvent
+
+    assert TraceEvent is Shared
+
+
 def test_events_are_named_by_their_enum_and_serialize_as_strings():
     import json
 
@@ -48,6 +56,53 @@ def test_events_are_named_by_their_enum_and_serialize_as_strings():
     assert "play_last" in trace.events                      # 枚举和字符串等值同哈希
     dumped = json.loads(json.dumps(trace.to_dict(), ensure_ascii=False))
     assert set(dumped["events_ms"]) == {"turn_start", "play_last"}
+
+
+def test_turn_trace_writes_the_session_offset_when_given():
+    from rawpipe.core.tracing import TraceEvent, TurnTrace
+
+    trace = TurnTrace(3, session_start_sec=1.25)
+    trace.mark(TraceEvent.TURN_START)
+
+    assert trace.to_dict()["session_start_ms"] == 1250.0
+
+
+def test_session_record_roundtrips_with_enum_reason(tmp_path):
+    import json
+
+    from rawpipe.core.tracing import EndReason, SessionRecord, write_session_record
+
+    record = SessionRecord(
+        session_id="1211-144857",
+        started_at="2026-12-11T14:48:57",
+        ended_at="2026-12-11T14:50:02",
+        duration_sec=64.8,
+        end_reason=EndReason.COMPLETED,
+        turns=5,
+        config={"session": {"lang": "zh"}, "services": {"profile": "support"}},
+        system={"name": "rawpipe", "version": "0.2.0", "commit": "a070303", "dirty": True},
+        user_id="u1",
+        persona_id="xiaoman",
+    )
+
+    path = write_session_record(tmp_path, record)
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    assert data == {
+        "schema": 2,
+        "session_id": "1211-144857",
+        "started_at": "2026-12-11T14:48:57",
+        "ended_at": "2026-12-11T14:50:02",
+        "duration_sec": 64.8,
+        "end_reason": "completed",
+        "turns": 5,
+        "config": {"session": {"lang": "zh"}, "services": {"profile": "support"}},
+        "system": {"name": "rawpipe", "version": "0.2.0", "commit": "a070303", "dirty": True},
+        "error": None,
+        "user_id": "u1",
+        "persona_id": "xiaoman",
+    }
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["session.json"]
 
 
 def test_state_log_kinds_serialize_as_strings():

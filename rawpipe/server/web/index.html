@@ -55,6 +55,8 @@
 const UPLINK_RATE = 16000;        // 麦克风的采样率。每帧 512 点 = 32ms，和服务器一致
 const FRAME_SEC = 0.032;
 const PRE_ROLL = 0.08;            // 每段回复先攒这么多再开播（s）。网络抖动大、声音断续就调大
+const SYNC_PROBES = 5;            // 会话开始时的对时探测次数
+const SYNC_INTERVAL_MS = 30;      // 两次探测的间隔
 const STATES = { "听": "在听，请说", "用户在说": "识别中…", "思考中": "思考中…", "助手在说": "助手在说（可以打断）" };
 const TOOL_NAMES = { get_order: "查询订单", create_ticket: "创建工单", transfer_to_agent: "转人工" };
 
@@ -96,6 +98,10 @@ let meterTimer = 0;
 let capturing = false;           // 关麦之后不再往服务器发音频
 let playAt = 0;                  // 下一帧从什么时候开始播（outCtx 的时间轴）
 const live = new Set();          // 已经排了播放时间、还没放完的音频
+let clockOffset = null;          // 服务器 perf_counter - 本机 performance.now()/1000，秒
+let clockRtt = Infinity;         // 对时探测里最小的往返时间
+let pendingTimings = [];         // 对时完成前先攒着的时刻
+let answerTurn = null;           // 收到 audio_start 后，下一帧音频属于这一轮
 
 const $ = (id) => document.getElementById(id);
 
@@ -126,28 +132,93 @@ function playPcm(buf) {
   // 队列里没货了（一段回复刚开始，或者上一帧已经播完）：先攒一点缓冲再开播
   const now = outCtx.currentTime;
   if (playAt < now) playAt = now + PRE_ROLL;
-  src.start(playAt);
+  const scheduled = playAt;
+  src.start(scheduled);
   playAt += audio.duration;
   live.add(src);
   src.onended = () => live.delete(src);
+  return scheduledAtPerf(scheduled);
+}
+
+// 把 AudioContext 时间轴上的时刻换算成 performance.now() 时间轴。
+// getOutputTimestamp 给出的两个值本身就分属这两条时间轴；不支持时退化为按当前时刻估算。
+function scheduledAtPerf(audioTime) {
+  if (typeof outCtx.getOutputTimestamp === "function") {
+    const ts = outCtx.getOutputTimestamp();
+    if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+      return ts.performanceTime + Math.max(0, audioTime - ts.contextTime) * 1000;
+    }
+  }
+  return performance.now() + Math.max(0, audioTime - outCtx.currentTime) * 1000;
 }
 
 function stopPlayback() {
   for (const src of live) { try { src.stop(); } catch (e) { /* 已经停了 */ } }
   live.clear();
   playAt = 0;
+  answerTurn = null;
+}
+
+// ---------------------------------------------------------------- 对时与浏览器时刻
+function probeClock() {
+  for (let i = 0; i < SYNC_PROBES; i++) {
+    setTimeout(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "sync", id: i, t: performance.now() }));
+      }
+    }, i * SYNC_INTERVAL_MS);
+  }
+}
+
+function applyClockSample(msg) {
+  const rtt = performance.now() - msg.client_t;      // 毫秒
+  if (!(rtt >= 0)) return;
+  if (rtt < clockRtt) {
+    clockRtt = rtt;
+    // 服务器时间是 perf_counter 秒；本机时间是 performance.now() 毫秒。偏移也换成秒。
+    clockOffset = (msg.server_recv + msg.server_send) / 2 - msg.client_t / 1000;
+  }
+  flushTimings();
+}
+
+function sendTiming(turn, netFirstRecv, playBegin) {
+  pendingTimings.push({ turn, netFirstRecv, playBegin });   // 本机的毫秒时刻
+  flushTimings();
+}
+
+function flushTimings() {
+  if (clockOffset === null || !ws || ws.readyState !== WebSocket.OPEN) return;
+  for (const t of pendingTimings) {
+    ws.send(JSON.stringify({
+      type: "timing", turn: t.turn,
+      net_first_recv: t.netFirstRecv / 1000 + clockOffset,
+      play_begin: t.playBegin / 1000 + clockOffset,
+      rtt_ms: Number.isFinite(clockRtt) ? clockRtt : null,
+    }));
+  }
+  pendingTimings = [];
 }
 
 // ---------------------------------------------------------------- 服务器的消息
 function onMessage(ev) {
   if (ev.data instanceof ArrayBuffer) {
-    playPcm(ev.data);
+    const turn = answerTurn;
+    const netFirstRecv = turn === null ? null : performance.now();
+    answerTurn = null;
+    const playBegin = playPcm(ev.data);
+    if (turn !== null) sendTiming(turn, netFirstRecv, playBegin);
     return;
   }
   const msg = JSON.parse(ev.data);
   switch (msg.type) {
     case "state":
       setState(STATES[msg.to] || msg.to, msg.to !== "听");
+      break;
+    case "audio_start":
+      answerTurn = msg.turn;
+      break;
+    case "sync_reply":
+      applyClockSample(msg);
       break;
     case "asr":
       logLine("user", msg.text);
@@ -212,6 +283,10 @@ function onClose() {
 async function start() {
   const aec = $("aec").checked;
   const micId = $("mic").value;   // 空字符串 = 让浏览器用系统默认的
+  clockOffset = null;
+  clockRtt = Infinity;
+  pendingTimings = [];
+  answerTurn = null;
   $("start").disabled = true;
   $("stop").disabled = false;
   $("aec").disabled = true;       // 采样参数在开麦时就定下来了
@@ -267,13 +342,20 @@ async function start() {
 
     await Promise.all([micCtx.resume(), outCtx.resume()]);
 
+    let userId = localStorage.getItem("rawpipe.user_id");
+    if (!userId) {
+      userId = crypto.randomUUID ? crypto.randomUUID()
+        : "u-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("rawpipe.user_id", userId);
+    }
     const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
     ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     ws.onmessage = onMessage;
     ws.onclose = onClose;
     await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("连不上服务器")); });
-    ws.send(JSON.stringify({ type: "start", sample_rate: UPLINK_RATE }));
+    ws.send(JSON.stringify({ type: "start", sample_rate: UPLINK_RATE, user_id: userId }));
+    probeClock();
     setState("在听，请说", true);
   } catch (err) {
     let why = err;

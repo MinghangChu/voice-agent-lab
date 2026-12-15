@@ -1,5 +1,8 @@
 # W1 实测可用的版本（Python 3.10，RTX 2080 Ti，驱动 550）
 #
+# 事件契约来自 voice-agent-evals 的 metrics 包，不在 PyPI，装一次：
+#   .venv/bin/python -m pip install -e /root/autodl-tmp/voice-agent-evals
+#
 # torch 必须用 CUDA 12.x 构建的版本。PyPI 上 2.10 及以后的默认版本是 CUDA 13 构建，
 # 需要驱动 580 以上，这台机器（驱动 550）跑不了；2.7.1 是 CUDA 12.6 构建，可用。
 torch==2.7.1

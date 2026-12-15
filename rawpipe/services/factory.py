@@ -13,11 +13,19 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..companion.extract import MemoryExtractor
+from ..companion.persona import PersonaCatalog, PersonaError
+from ..companion.service import Companion, CompanionBackend
+from ..companion.store import MemoryStore, MemoryStoreError
 from ..core import model_dirs
 from ..core.config import ServicesConfig
 from ..dialog.agent import Agent
+from ..dialog.prompt import PromptSource, StaticPrompt
+from ..dialog.prompts import system_prompt
 from ..endpointing.eot import EOTModel
 from ..endpointing.vad import VAD
+from .embeddings import TextEmbedder, fake_text_embedder
+from .emotion import EMOTION_MODELS, EmotionModel, FakeEmotionModel, HuggingFaceEmotionModel
 from .llm import LLM
 from .stt import STT, OfflineSTT
 from .tts import TTS, Filler
@@ -39,6 +47,15 @@ class Services:
     eot: EOTModel | None = None            # 可选的语义端点模型
     agent: Agent = field(kw_only=True)     # 回复的编排：生成、执行工具调用
     filler: Filler | None = None           # 调用工具期间播的一句话
+    prompt_source: PromptSource | None = field(default=None, kw_only=True)  # 静态提示词；陪伴场景由 Companion 提供
+    companion: CompanionBackend | None = field(default=None, kw_only=True)  # 陪伴场景的记忆库和人设
+    emotion: EmotionModel | None = field(default=None, kw_only=True)       # 陪伴场景的情绪分类器
+
+    def require_prompt_source(self) -> PromptSource:
+        """取静态提示词。陪伴场景没有它（由 Companion 按用户生成），不能走这里。"""
+        if self.prompt_source is None:
+            raise RuntimeError("这个 Services 没有静态提示词；陪伴场景要用 Companion 生成")
+        return self.prompt_source
 
 
 def require_models(root: Path, *dirs: str) -> None:
@@ -70,7 +87,7 @@ def build_stt(config: ServicesConfig):
 
 
 def build_llm(config: ServicesConfig):
-    from .llm import LocalQwenLLM, system_prompt
+    from .llm import LocalQwenLLM
 
     if config.fake:
         from .llm import FakeLLM
@@ -78,7 +95,6 @@ def build_llm(config: ServicesConfig):
     llm_dir = config.llm_model_dir or model_dirs.LLM
     require_models(config.models_root, llm_dir)
     model_dir = config.models_root / llm_dir
-    prompt = system_prompt(config.lang, config.long_replies, config.profile)
     if config.llm_backend != "vllm" and config.llm_model_dir:
         raise ServiceSetupError("llm.model_dir / --llm-model-dir 只用于 vllm 后端；local 后端加载不了量化模型")
     if config.llm_backend == "vllm":
@@ -95,11 +111,11 @@ def build_llm(config: ServicesConfig):
             raise ServiceSetupError(f"找不到 vLLM worker 脚本：{worker}")
         from .vllm_client import VLLMPipeLLM
         return _load("LLM(vLLM)", lambda: VLLMPipeLLM(
-            model_dir, python=python, worker=worker, system_prompt=prompt,
+            model_dir, python=python, worker=worker,
             max_model_len=config.vllm_max_model_len,
             gpu_memory_utilization=config.vllm_gpu_memory_utilization,
             max_num_batched_tokens=config.vllm_max_num_batched_tokens))
-    return _load("LLM", lambda: LocalQwenLLM(model_dir, system_prompt=prompt))
+    return _load("LLM", lambda: LocalQwenLLM(model_dir))
 
 
 def resolve_tts_backend(config: ServicesConfig) -> str:
@@ -196,28 +212,103 @@ def build_eot(config: ServicesConfig):
     return model
 
 
-def build_kb(config: ServicesConfig):
+def build_embedder(config: ServicesConfig, model_name: str | None = None) -> TextEmbedder:
+    """加载一次文本编码器；知识库和长期记忆共用。"""
+    if config.fake:
+        return fake_text_embedder()
     from sentence_transformers import SentenceTransformer
 
+    name = model_name or model_dirs.KB_EMBEDDING
+    require_models(config.models_root, name)
+    model = _load("文本编码器", lambda: SentenceTransformer(str(config.models_root / name), device="cpu"))
+    dim = model.get_embedding_dimension()
+    if dim is None:
+        raise ServiceSetupError(f"文本编码器没有给出向量维度：{name}")
+    return TextEmbedder(lambda texts: model.encode(list(texts), batch_size=64), f"{name}:{dim}", dim)
+
+
+def build_kb(config: ServicesConfig, embedder: TextEmbedder):
     from ..dialog.kb import ENTRIES_FILE, KnowledgeBase
 
-    require_models(config.models_root, model_dirs.KB_EMBEDDING)
-    model = _load("知识库检索模型", lambda: SentenceTransformer(
-        str(config.models_root / model_dirs.KB_EMBEDDING), device="cpu"))
-    return KnowledgeBase.from_json(ENTRIES_FILE, lambda texts: model.encode(list(texts), batch_size=64))
+    return KnowledgeBase.from_json(ENTRIES_FILE, embedder.encode)
 
 
-def build_agent(config: ServicesConfig, llm: LLM) -> Agent:
-    if config.profile == "chat":
+def build_agent(config: ServicesConfig, llm: LLM, embedder: TextEmbedder | None = None) -> Agent:
+    if config.profile in ("chat", "companion"):
         return Agent(llm)
     from ..dialog.business import SupportDesk, support_tools
 
-    return Agent(llm, support_tools(SupportDesk.load()), kb=build_kb(config))
+    return Agent(llm, support_tools(SupportDesk.load()),
+                 kb=build_kb(config, embedder if embedder is not None else build_embedder(config)))
+
+
+def build_emotion_model(config: ServicesConfig) -> EmotionModel | None:
+    settings = config.companion.emotion
+    if settings.model == "none":
+        return None
+    if config.fake:
+        return FakeEmotionModel()
+    spec = EMOTION_MODELS.get(settings.model)
+    if spec is None:
+        raise ServiceSetupError(f"没有这个情绪模型：{settings.model}")
+    require_models(config.models_root, spec.dir_name)
+    device = settings.device
+    if device in ("auto", "cuda"):
+        import torch
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif not torch.cuda.is_available():
+            print("[情绪模型] CUDA 不可用，回退 CPU", file=sys.stderr)
+            device = "cpu"
+    return _load("情绪模型", lambda: HuggingFaceEmotionModel(
+        config.models_root / spec.dir_name, spec, device=device,
+        secondary_threshold=settings.secondary_threshold))
+
+
+def build_companion(config: ServicesConfig, llm: LLM, embedder: TextEmbedder,
+                    emotion: EmotionModel | None = None) -> CompanionBackend:
+    settings = config.companion
+    if config.fake:
+        # 假服务不落盘、不抽取，避免污染真实记忆库
+        settings = settings.model_copy(update={"db": ":memory:", "extract": False})
+    try:
+        personas = PersonaCatalog(settings.persona_dir)
+        store = MemoryStore(settings.db, embedder, dedupe_score=settings.dedupe_score)
+    except (PersonaError, MemoryStoreError) as exc:
+        raise ServiceSetupError(str(exc)) from exc
+    extractor = MemoryExtractor(llm, max_chars=settings.extract_chars)
+    return CompanionBackend(settings, personas, store, embedder, extractor, emotion)
+
+
+def open_prompt_source(services: Services, user_id: str,
+                       persona_id: str | None = None) -> tuple[PromptSource, Companion | None]:
+    """按场景打开一次会话的提示词来源；陪伴场景同时返回 Companion，用于会话结束整理记忆。"""
+    if services.companion is not None:
+        companion = services.companion.open(user_id, persona_id)
+        return companion, companion
+    return services.require_prompt_source(), None
 
 
 def build_services(config: ServicesConfig) -> Services:
     """建齐一次会话要用的服务。模型只加载一次，所有会话共用。"""
     llm = build_llm(config)
     tts = build_tts(config)
+    companion: CompanionBackend | None = None
+    emotion: EmotionModel | None = None
+    if config.profile == "companion":
+        embedder = build_embedder(config, config.companion.embedding_model)
+        emotion = build_emotion_model(config)
+        companion = build_companion(config, llm, embedder, emotion)
+        agent = Agent(llm)
+        prompt_source: PromptSource | None = None
+        filler = None
+    elif config.profile == "support":
+        agent = build_agent(config, llm, build_embedder(config))
+        prompt_source = StaticPrompt(system_prompt(config.lang, config.long_replies, config.profile))
+        filler = Filler(tts)
+    else:
+        agent = Agent(llm)
+        prompt_source = StaticPrompt(system_prompt(config.lang, config.long_replies, config.profile))
+        filler = None
     return Services(build_stt(config), llm, tts, build_vad(config), build_two_pass(config), build_eot(config),
-                    agent=build_agent(config, llm), filler=Filler(tts) if config.profile == "support" else None)
+                    agent=agent, filler=filler, prompt_source=prompt_source, companion=companion, emotion=emotion)

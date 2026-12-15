@@ -68,17 +68,19 @@ async def check_asr(stt, questions_dir: Path, realtime: bool, stt2=None) -> None
         print(f"\n5 段平均字错误率：{np.mean(errors):.1%}")
 
 
-async def check_llm(llm) -> None:
+async def check_llm(llm, system_prompt: str) -> None:
     """3b：流式生成，测首 token 延迟和每秒 token 数。"""
     try:
         import torch
         torch.cuda.reset_peak_memory_stats()
     except Exception:  # noqa: BLE001
         torch = None
-    for i, q in enumerate(QUESTIONS[:2], 1):
+    for q in QUESTIONS[:2]:
         t0, first, n = now(), None, 0
         text = ""
-        async for chunk in llm.stream(q, history=()):
+        async for chunk in llm.stream([{"role": "user", "content": q}], system_prompt=system_prompt):
+            if not isinstance(chunk, str):
+                continue
             if first is None:
                 first = now()
             n += 1

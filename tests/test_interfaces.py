@@ -1,8 +1,11 @@
 """接口一致性：假实现满足协议，会话依赖的属性都齐全。"""
 
+import pytest
+
+from rawpipe.dialog.conversation import Conversation
 from rawpipe.endpointing.eot import EOTModel
 from rawpipe.endpointing.vad import VAD, EnergyVAD, FakeVAD
-from rawpipe.services.llm import LLM, Conversation, FakeLLM
+from rawpipe.services.llm import LLM, FakeLLM, ToolRecord
 from rawpipe.services.stt import STT, FakeSTT, OfflineSTT
 from rawpipe.services.tts import TTS, FakeTTS
 
@@ -42,3 +45,23 @@ def test_conversation_records_question_answer_pairs():
         {"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好呀"},
         {"role": "user", "content": "再见"}, {"role": "assistant", "content": "再见"},
     ]
+
+
+def test_recent_history_keeps_whole_turns():
+    conv = Conversation()
+    conv.record("第一句", "第一答")
+    conv.record("第二句", "第二答")
+    assert conv.recent(1) == [
+        {"role": "user", "content": "第二句"}, {"role": "assistant", "content": "第二答"},
+    ]
+    assert conv.recent(2) == conv.messages
+    with pytest.raises(ValueError):
+        conv.recent(0)
+
+
+def test_recent_history_does_not_split_a_turn_with_tool_calls():
+    conv = Conversation()
+    conv.record("帮我查订单", "已经发货了", [ToolRecord("get_order", {"order_id": "1"}, {"status": "已发货"}, 2.0)])
+    conv.record("谢谢", "不客气")
+    assert [m["role"] for m in conv.recent(1)] == ["user", "assistant"]
+    assert [m["role"] for m in conv.recent(2)] == ["user", "assistant", "tool", "assistant", "user", "assistant"]

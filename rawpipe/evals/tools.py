@@ -4,7 +4,8 @@ import asyncio
 from typing import Any, Sequence
 
 from ..dialog.agent import Agent
-from ..services.llm import Conversation, ToolRecord
+from ..dialog.conversation import Conversation
+from ..services.llm import ToolRecord
 
 
 def score_tools(calls: Sequence[ToolRecord], expect: Sequence[dict], allow: Sequence[str]) -> list[str]:
@@ -28,7 +29,7 @@ def _contains(actual: dict, expected: dict) -> bool:
     return all(str(part) in str(actual.get(key)) for key, part in expected.items())
 
 
-async def eval_tools(agent: Agent, cases: list[dict]) -> list[dict[str, Any]]:
+async def eval_tools(agent: Agent, cases: list[dict], *, system_prompt: str) -> list[dict[str, Any]]:
     """逐例跑工具调用评测。每例从空的对话历史开始，turns 里的每一句依次说给助手。"""
     results = []
     for case in cases:
@@ -37,7 +38,7 @@ async def eval_tools(agent: Agent, cases: list[dict]) -> list[dict[str, Any]]:
         replies = []
         for turn in case["turns"]:
             records, text = [], ""
-            async for item in agent.answer(turn, conversation.messages):
+            async for item in agent.answer(turn, conversation.messages, system_prompt=system_prompt):
                 if isinstance(item, ToolRecord):
                     records.append(item)
                 elif isinstance(item, str):
@@ -55,5 +56,5 @@ async def eval_tools(agent: Agent, cases: list[dict]) -> list[dict[str, Any]]:
     return results
 
 
-def run_tools(agent: Agent, cases: list[dict]) -> list[dict[str, Any]]:
-    return asyncio.run(eval_tools(agent, cases))
+def run_tools(agent: Agent, cases: list[dict], *, system_prompt: str) -> list[dict[str, Any]]:
+    return asyncio.run(eval_tools(agent, cases, system_prompt=system_prompt))

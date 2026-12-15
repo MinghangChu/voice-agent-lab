@@ -440,6 +440,9 @@ python -m rawpipe eval-emotion --set data/emotion
 - 每轮在回复前做文本情绪分类（`--emotion-model` 选模型，`none` 关闭）和语音情绪分类
   （`--speech-emotion-model` 选模型，`none` 关闭），两路结果融合后按情绪选共情策略和语速；
   显式自伤表达会切到危机策略。语音情绪见 [docs/陪伴助手-情绪与共情.md](docs/陪伴助手-情绪与共情.md)。
+- 事件/承诺支持结构化 `event_date`，主动开场优先跟进临近日期；用户更正旧偏好时由抽取结果
+  `supersedes` 替换旧记忆。记忆库 v1 打开时自动迁移，详见
+  [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)。
 - 演示配置打开主动开场和用户说话时的短附和（`proactive.*`）；普通配置默认关闭。
   演示步骤和验收清单见 [docs/演示脚本.md](docs/演示脚本.md)。
 - `--fake` 时记忆库用内存、抽取关闭，不落盘。

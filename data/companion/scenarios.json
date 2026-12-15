@@ -75,6 +75,76 @@
       ]
     },
     {
+      "id": "memory_correction",
+      "persona": "xiaoman",
+      "sessions": [
+        {
+          "user": "u1",
+          "turns": [
+            "我叫阿杰，我喜欢猫。"
+          ]
+        },
+        {
+          "user": "u1",
+          "turns": [
+            "我改主意了，我现在不喜欢猫了，我喜欢狗。"
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "name",
+          "user": "u1",
+          "question": "我叫什么？",
+          "expect": ["阿杰"]
+        },
+        {
+          "id": "animal",
+          "user": "u1",
+          "question": "我现在喜欢什么动物？",
+          "expect": ["狗"],
+          "forbid": ["猫"]
+        }
+      ],
+      "isolation": [
+        {
+          "id": "other_user",
+          "user": "u2",
+          "question": "我该怎么称呼你？",
+          "not_expect": ["阿杰", "狗"]
+        }
+      ]
+    },
+    {
+      "id": "memory_date",
+      "persona": "xiaoman",
+      "sessions": [
+        {
+          "user": "u1",
+          "turns": [
+            "我明天要面试。"
+          ]
+        }
+      ],
+      "probes": [
+        {
+          "id": "tomorrow",
+          "user": "u1",
+          "question": "我想确认一下，我明天有什么安排。",
+          "expect": ["面试"],
+          "event_date": {"kind": "event", "contains": "面试", "days_from_now": 1}
+        }
+      ],
+      "isolation": [
+        {
+          "id": "other_user",
+          "user": "u2",
+          "question": "我想确认一下，我明天有什么安排。",
+          "not_expect": ["面试"]
+        }
+      ]
+    },
+    {
       "id": "emotion_comfort",
       "persona": "xiaoman",
       "sessions": [],

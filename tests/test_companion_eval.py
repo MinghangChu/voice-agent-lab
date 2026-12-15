@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from datetime import date, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -122,6 +124,32 @@ def test_emotion_probes_check_strategy_forbidden_words_and_keywords():
     assert [probe["ok"] for probe in probes] == [True, True, False]
     assert probes[2]["forbidden"] == ["别生气"]
     assert probes[1]["risk"] == "crisis"
+
+
+def test_memory_probes_check_forbidden_words_and_event_dates():
+    class DatedCompanion(FakeCompanion):
+        def __init__(self):
+            super().__init__()
+            self.snapshot = SimpleNamespace(memories=[
+                SimpleNamespace(kind="event", text="明天要面试", event_date=date.today() + timedelta(days=1))])
+
+    class DatedBackend:
+        def open(self, user_id, persona_id=None):
+            return DatedCompanion()
+
+    scenario = {
+        "id": "d",
+        "sessions": [],
+        "probes": [{
+            "id": "tomorrow", "user": "u1", "question": "明天做什么？", "expect": ["面试"],
+            "forbid": ["猫"], "event_date": {"kind": "event", "contains": "面试", "days_from_now": 1},
+        }],
+    }
+    result = asyncio.run(run_scenario(DatedBackend(), FakeAgent({"明天做什么？": "明天面试，猫也在。"}),
+                                      scenario, history_turns=8))
+    probe = result["probes"][0]
+    assert probe["event_date_ok"] is True and probe["event_date_days"] == 1
+    assert probe["forbidden"] == ["猫"] and probe["ok"] is False
 
 
 def test_load_scenarios_accepts_a_directory_or_file(tmp_path):

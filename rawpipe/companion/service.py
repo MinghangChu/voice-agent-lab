@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from datetime import date
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -16,7 +17,7 @@ from ..services.llm import Message
 from .emotion_fusion import fuse_emotions
 from .empathy import select_strategy
 from .extract import ExtractionError, Extractor
-from .models import FinishReport, Memory, Persona, SessionInfo, UserRecord, UserSnapshot
+from .models import ExistingMemory, FinishReport, Memory, Persona, SessionInfo, UserRecord, UserSnapshot
 from .persona import PersonaCatalog
 from .prompt import OPENER_INSTRUCTION, build_prompt
 from .store import MemoryStore, MemoryStoreError
@@ -171,7 +172,9 @@ class Companion:
                              emotion=fused.result, emotion_guidance=guidance)
         scores = {memory.id: score for memory, score in relevant}
         trace = {
-            "used": [{"id": memory.id, "kind": memory.kind, "score": round(scores.get(memory.id, 0.0), 3)}
+            "used": [{"id": memory.id, "kind": memory.kind,
+                      "score": round(scores.get(memory.id, 0.0), 3),
+                      "event_date": memory.event_date.isoformat() if memory.event_date is not None else None}
                      for memory in built.used],
             "pinned": len(self.snapshot.pinned),
             "summary": self.snapshot.summary.id if self.snapshot.summary is not None else None,
@@ -181,18 +184,40 @@ class Companion:
         timings = {"memory": memory_ms, "emotion": emotion_ms}
         return TurnPrompt(built.system, trace, timings, speech)
 
-    async def opener(self, recent: Sequence[Message]) -> TurnPrompt:
-        """新会话开始时主动开场：优先跟进最近的 event/commitment，没有就按人设打招呼。"""
-        memories = [memory for memory in self.snapshot.memories
-                    if memory.kind in ("event", "commitment")]
-        relevant = tuple((memory, 1.0) for memory in reversed(memories[-4:]))
+    async def opener(self, recent: Sequence[Message], *, today: date | None = None) -> TurnPrompt:
+        """新会话开始时主动开场：优先跟进临近的事件或承诺，其次最近发生的，没有日期再按最近记忆。"""
+        today = today or date.today()
+        events = [memory for memory in self.snapshot.memories
+                  if memory.kind in ("event", "commitment")]
+        upcoming: list[tuple[int, Memory]] = []
+        recent_past: list[tuple[int, Memory]] = []
+        undated: list[Memory] = []
+        for memory in events:
+            if memory.event_date is None:
+                undated.append(memory)
+                continue
+            delta = (memory.event_date - today).days
+            if 0 <= delta <= 7:
+                upcoming.append((delta, memory))
+            elif -3 <= delta < 0:
+                recent_past.append((-delta, memory))
+        order = lambda pair: (pair[0], -pair[1].created_at.timestamp(), -pair[1].id)  # noqa: E731
+        if upcoming:
+            chosen = [memory for _, memory in sorted(upcoming, key=order)[:4]]
+        elif recent_past:
+            chosen = [memory for _, memory in sorted(recent_past, key=order)[:4]]
+        else:
+            chosen = list(reversed(undated[-4:]))
+        relevant = tuple((memory, 1.0) for memory in chosen)
         built = build_prompt(self.persona, self.user, self.snapshot.pinned, self.snapshot.summary,
                              relevant, max_chars=self._settings.max_chars,
-                             max_pinned=self._settings.max_pinned)
+                             max_pinned=self._settings.max_pinned, today=today)
         scores = {memory.id: score for memory, score in relevant}
         trace = {
             "opener": True,
-            "used": [{"id": memory.id, "kind": memory.kind, "score": round(scores.get(memory.id, 0.0), 3)}
+            "used": [{"id": memory.id, "kind": memory.kind,
+                      "score": round(scores.get(memory.id, 0.0), 3),
+                      "event_date": memory.event_date.isoformat() if memory.event_date is not None else None}
                      for memory in built.used],
             "pinned": len(self.snapshot.pinned),
             "summary": self.snapshot.summary.id if self.snapshot.summary is not None else None,
@@ -241,7 +266,8 @@ class Companion:
             self._store.set_extract_status(session.session_id, "ok")
             return report("ok")
         try:
-            existing = [memory.text for memory in self.snapshot.memories if memory.kind != "summary"][:30]
+            existing = [ExistingMemory(memory.id, memory.kind, memory.text, memory.event_date)
+                        for memory in self.snapshot.memories if memory.kind != "summary"][:30]
             extracted = await self._extractor.extract(transcript, session.ended_at.date(), existing)
             count = await asyncio.to_thread(self._store.add_memories, session, extracted)
         except (ExtractionError, MemoryStoreError) as exc:

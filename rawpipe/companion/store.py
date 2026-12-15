@@ -6,7 +6,7 @@
 
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS memories (
   text TEXT NOT NULL,
   importance REAL NOT NULL CHECK (importance BETWEEN 0 AND 1),
   pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
+  event_date TEXT,
   embedding BLOB NOT NULL,
   embedding_model TEXT NOT NULL,
   source_session TEXT NOT NULL REFERENCES sessions(session_id),
@@ -68,8 +69,9 @@ def _user(row: sqlite3.Row) -> UserRecord:
 
 
 def _memory(row: sqlite3.Row) -> Memory:
+    event_date = date.fromisoformat(row["event_date"]) if row["event_date"] else None
     return Memory(row["id"], row["kind"], row["text"], row["importance"],
-                  bool(row["pinned"]), datetime.fromisoformat(row["created_at"]))
+                  bool(row["pinned"]), datetime.fromisoformat(row["created_at"]), event_date)
 
 
 class MemoryStore:
@@ -101,9 +103,12 @@ class MemoryStore:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 self._db.executescript(SCHEMA)
-                self._db.execute("PRAGMA user_version = 1")
-            elif version != 1:
-                raise MemoryStoreError(f"记忆库 schema 版本是 {version}，当前只支持 1：{self._path}")
+                self._db.execute("PRAGMA user_version = 2")
+            elif version == 1:
+                self._db.execute("ALTER TABLE memories ADD COLUMN event_date TEXT")
+                self._db.execute("PRAGMA user_version = 2")
+            elif version != 2:
+                raise MemoryStoreError(f"记忆库 schema 版本是 {version}，当前只支持 1–2：{self._path}")
             model = self._db.execute("SELECT value FROM meta WHERE key = 'embedder_id'").fetchone()
             dim = self._db.execute("SELECT value FROM meta WHERE key = 'embedding_dim'").fetchone()
             if model is None:
@@ -128,8 +133,8 @@ class MemoryStore:
         db.row_factory = sqlite3.Row
         try:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != 1:
-                raise MemoryStoreError(f"记忆库 schema 版本是 {version}，当前只支持 1：{path}")
+            if version not in (1, 2):
+                raise MemoryStoreError(f"记忆库 schema 版本是 {version}，当前只支持 1–2：{path}")
             rows = db.execute("SELECT id, text FROM memories ORDER BY id").fetchall()
             try:
                 vectors: np.ndarray = normalized(embedder.encode([row["text"] for row in rows])).astype(np.float32) \
@@ -232,7 +237,11 @@ class MemoryStore:
         return UserSnapshot(user, memories, vectors, pinned, summary)
 
     def add_memories(self, session: SessionInfo, report: MemoryReport) -> int:
-        """把抽取结果写进记忆库；同 kind 且余弦 ≥ dedupe_score 的条目原地更新。"""
+        """把抽取结果写进记忆库；同 kind 且余弦 ≥ dedupe_score 的条目原地更新。
+
+        先删除 `report.supersedes` 里属于当前用户的旧记忆，再处理新条目，避免新记忆被
+        去重逻辑写回即将删除的旧 id；不属于当前用户的 id 忽略，不会跨用户删除。
+        """
         texts = [item.text for item in report.items] + [report.summary]
         try:
             vectors: np.ndarray = normalized(self._embedder.encode(texts)).astype(np.float64)
@@ -248,8 +257,17 @@ class MemoryStore:
                 known = [(row["id"], row["kind"], row["text"],
                           normalized(np.frombuffer(row["embedding"], dtype=np.float32).reshape(1, -1))[0])
                          for row in existing]
+                own_ids = {memory_id for memory_id, _, _, _ in known}
+                removed = {memory_id for memory_id in report.supersedes if memory_id in own_ids}
+                if removed:
+                    placeholders = ",".join("?" for _ in removed)
+                    self._db.execute(
+                        f"DELETE FROM memories WHERE user_id = ? AND id IN ({placeholders})",
+                        (session.user_id, *sorted(removed)))
+                    known = [entry for entry in known if entry[0] not in removed]
                 for index, item in enumerate(report.items):
                     vector = vectors[index]
+                    event_date = item.event_date.isoformat() if item.event_date is not None else None
                     same_kind = [(memory_id, text, vec)
                                  for memory_id, kind, text, vec in known if kind == item.kind]
                     scores = [float(np.dot(vector, vec)) for _, _, vec in same_kind]
@@ -260,28 +278,31 @@ class MemoryStore:
                         if len(item.text) > len(existing_text):
                             self._db.execute(
                                 "UPDATE memories SET text = ?, importance = ?, pinned = ?, embedding = ?, "
-                                "embedding_model = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                                "embedding_model = ?, event_date = COALESCE(?, event_date), updated_at = ? "
+                                "WHERE id = ? AND user_id = ?",
                                 (item.text, item.importance, int(item.pinned),
-                                 vector.astype(np.float32).tobytes(), self._embedder.id, now,
+                                 vector.astype(np.float32).tobytes(), self._embedder.id, event_date, now,
                                  memory_id, session.user_id))
                         else:
                             self._db.execute(
-                                "UPDATE memories SET importance = ?, pinned = ?, updated_at = ? "
+                                "UPDATE memories SET importance = ?, pinned = ?, "
+                                "event_date = COALESCE(?, event_date), updated_at = ? "
                                 "WHERE id = ? AND user_id = ?",
-                                (item.importance, int(item.pinned), now, memory_id, session.user_id))
+                                (item.importance, int(item.pinned), event_date, now, memory_id, session.user_id))
                     elif scores and max(scores) >= self._dedupe_score:
                         memory_id = same_kind[int(np.argmax(scores))][0]
                         self._db.execute(
                             "UPDATE memories SET text = ?, importance = ?, pinned = ?, embedding = ?, "
-                            "embedding_model = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                            "embedding_model = ?, event_date = COALESCE(?, event_date), updated_at = ? "
+                            "WHERE id = ? AND user_id = ?",
                             (item.text, item.importance, int(item.pinned), vector.astype(np.float32).tobytes(),
-                             self._embedder.id, now, memory_id, session.user_id))
+                             self._embedder.id, event_date, now, memory_id, session.user_id))
                     else:
                         cur = self._db.execute(
-                            "INSERT INTO memories(user_id, kind, text, importance, pinned, embedding, "
+                            "INSERT INTO memories(user_id, kind, text, importance, pinned, event_date, embedding, "
                             "embedding_model, source_session, created_at, updated_at) "
-                            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (session.user_id, item.kind, item.text, item.importance, int(item.pinned),
+                            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (session.user_id, item.kind, item.text, item.importance, int(item.pinned), event_date,
                              vector.astype(np.float32).tobytes(), self._embedder.id, session.session_id, now, now))
                         if cur.lastrowid is None:
                             raise MemoryStoreError("插入记忆后没有拿到 id")

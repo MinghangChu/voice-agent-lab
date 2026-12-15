@@ -1,6 +1,7 @@
 """陪伴核心：SQLite 记忆、人设、提示词、抽取和跨会话续接。全部用假编码器/假 LLM。"""
 
 import asyncio
+import sqlite3
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -22,8 +23,8 @@ from rawpipe.companion import (
     SessionInfo,
     render_transcript,
 )
-from rawpipe.companion.models import Memory, Persona, UserRecord
-from rawpipe.companion.prompt import build_prompt
+from rawpipe.companion.models import ExistingMemory, Memory, Persona, UserRecord
+from rawpipe.companion.prompt import build_prompt, relative_day
 from rawpipe.core.config import CompanionSettings
 from rawpipe.dialog.conversation import Conversation
 from rawpipe.services.embeddings import TextEmbedder
@@ -242,6 +243,92 @@ def test_reindex_switches_the_embedder_and_keeps_the_texts(tmp_path):
         reopened.close()
 
 
+def test_store_persists_event_date_and_migrates_v1_schema(tmp_path):
+    path = tmp_path / "memory.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE users (
+      user_id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, session_count INTEGER NOT NULL DEFAULT 0,
+      last_seen_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE sessions (
+      session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+      started_at TEXT NOT NULL, ended_at TEXT NOT NULL, turns INTEGER NOT NULL,
+      extract_status TEXT NOT NULL CHECK (extract_status IN ('pending', 'ok', 'failed', 'disabled')),
+      extract_error TEXT);
+    CREATE TABLE memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('fact', 'preference', 'event', 'commitment', 'summary')),
+      text TEXT NOT NULL, importance REAL NOT NULL CHECK (importance BETWEEN 0 AND 1),
+      pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)), embedding BLOB NOT NULL, embedding_model TEXT NOT NULL,
+      source_session TEXT NOT NULL REFERENCES sessions(session_id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    PRAGMA user_version = 1;
+    """)
+    now = datetime.now().isoformat(timespec="seconds")
+    old.execute("INSERT INTO meta VALUES('embedder_id', ?), ('embedding_dim', '4')", (EMBEDDER.id,))
+    old.execute("INSERT INTO users VALUES('u1', 'xiaoman', 1, ?, ?, ?)", (now, now, now))
+    old.execute("INSERT INTO sessions VALUES('s1', 'u1', ?, ?, 1, 'ok', NULL)", (now, now))
+    vector = fake_encode(["旧记忆"]).astype(np.float32).tobytes()
+    old.execute("INSERT INTO memories(user_id, kind, text, importance, pinned, embedding, embedding_model, "
+                "source_session, created_at, updated_at) VALUES('u1', 'event', '旧记忆', 0.5, 0, ?, ?, 's1', ?, ?)",
+                (vector, EMBEDDER.id, now, now))
+    old.commit()
+    old.close()
+
+    store = MemoryStore(path, EMBEDDER)
+    try:
+        columns = {row["name"] for row in store._db.execute("PRAGMA table_info(memories)")}
+        assert "event_date" in columns
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store.list_memories("u1")[0].text == "旧记忆"
+
+        store.begin_session(make_session("s2", "u1"))
+        store.add_memories(make_session("s2", "u1"), MemoryReport(summary="明天面试。", items=[
+            MemoryItem(kind="event", text="用户要参加面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 16))]))
+        event = next(m for m in store.list_memories("u1") if m.text == "用户要参加面试")
+        assert event.event_date == date(2026, 12, 16)
+    finally:
+        store.close()
+
+
+def test_supersedes_replaces_old_memory_before_dedupe(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), MemoryReport(summary="一", items=[
+            MemoryItem(kind="event", text="用户最近在准备面试", importance=0.8, pinned=False)]))
+        old = next(m for m in store.list_memories("u1") if m.kind == "event")
+        store.add_memories(make_session(), MemoryReport(summary="用户改到明天面试。", supersedes=[old.id], items=[
+            MemoryItem(kind="event", text="用户最近在准备面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 16))]))
+        events = [m for m in store.list_memories("u1") if m.kind == "event"]
+        assert len(events) == 1 and events[0].id != old.id
+        assert events[0].text == "用户最近在准备面试" and events[0].event_date == date(2026, 12, 16)
+    finally:
+        store.close()
+
+
+def test_supersedes_cannot_delete_another_users_memory(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.create_user("u2", "xiaoman")
+        store.begin_session(make_session("s1", "u1"))
+        store.begin_session(make_session("s2", "u2"))
+        store.add_memories(make_session("s2", "u2"), MemoryReport(summary="u2", items=[
+            MemoryItem(kind="fact", text="用户叫阿杰", importance=0.9, pinned=True)]))
+        other = next(m for m in store.list_memories("u2") if m.kind == "fact")
+        store.add_memories(make_session("s1", "u1"), MemoryReport(
+            summary="u1", supersedes=[other.id], items=[
+                MemoryItem(kind="fact", text="用户叫小林", importance=0.9, pinned=True)]))
+        assert any(m.id == other.id for m in store.list_memories("u2"))
+        assert all(m.text != "用户叫阿杰" for m in store.list_memories("u1"))
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------- 提示词
 
 
@@ -278,6 +365,22 @@ def test_prompt_respects_the_memory_budget_and_keeps_pinned_first():
     assert [m.id for m in built.used] == [1]
 
 
+def test_prompt_shows_event_date_with_relative_day():
+    assert relative_day(date(2026, 12, 15), date(2026, 12, 15)) == "今天"
+    assert relative_day(date(2026, 12, 16), date(2026, 12, 15)) == "明天"
+    assert relative_day(date(2026, 12, 14), date(2026, 12, 15)) == "昨天"
+    assert relative_day(date(2026, 12, 20), date(2026, 12, 15)) == "5 天后"
+    assert relative_day(date(2026, 12, 12), date(2026, 12, 15)) == "3 天前"
+
+    now = datetime(2026, 12, 15, 12, 0, 0)
+    user = UserRecord("u1", "xiaoman", 2, now)
+    relevant = [(Memory(3, "event", "小林要参加面试", 0.8, False, now, date(2026, 12, 16)), 0.9)]
+    built = build_prompt(persona(), user, [], None, relevant, max_chars=600, max_pinned=8,
+                         today=date(2026, 12, 15))
+    assert "小林要参加面试" in built.system
+    assert "事件日期 2026-12-16" in built.system and "明天" in built.system
+
+
 # ---------------------------------------------------------------- 抽取
 
 
@@ -302,11 +405,20 @@ def test_extractor_validates_the_remember_tool():
     report = make_report()
     llm = ToolLLM([ToolCallStarted(), ToolCall("remember", report.model_dump())])
     extracted = asyncio.run(MemoryExtractor(llm).extract(
-        "用户：我叫小林。", date(2026, 12, 14), ["用户最近在准备面试"]))
+        "用户：我叫小林。", date(2026, 12, 14),
+        [ExistingMemory(7, "event", "用户最近在准备面试", date(2026, 12, 16))]))
     assert extracted == report
     content = llm.seen[0][0]["content"]
     assert "2026-12-14" in content and "已有记忆" in content and "用户最近在准备面试" in content
-    assert "remember" in llm.systems[0]
+    assert "[7]" in content and "2026-12-16" in content
+    system = llm.systems[0]
+    assert "remember" in system and "event_date" in system and "supersedes" in system
+
+
+def test_memory_item_rejects_event_date_on_a_fact():
+    with pytest.raises(ValueError):
+        MemoryItem(kind="fact", text="用户叫小林", importance=0.9, pinned=True,
+                   event_date=date(2026, 12, 16))
 
 
 def test_extractor_rejects_a_missing_or_malformed_call():
@@ -540,8 +652,88 @@ def test_companion_opener_uses_recent_events_and_instructs_greeting(tmp_path):
         opener = asyncio.run(backend.open("u1").opener([]))
         assert opener.trace["opener"] is True
         assert "新会话开始" in opener.system and "主动关心" in opener.system
+        assert "第一次见面" in opener.system and "好久不见" in opener.system
         assert "用户最近在准备面试" in opener.system
         assert any(item["kind"] == "event" for item in opener.trace["used"])
+    finally:
+        store.close()
+
+
+def test_companion_opener_prefers_upcoming_dated_event(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), MemoryReport(summary="用户在做准备。", items=[
+            MemoryItem(kind="event", text="小林要参加面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 16)),
+            MemoryItem(kind="event", text="小林最近在学吉他", importance=0.5, pinned=False),
+        ]))
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        opener = asyncio.run(backend.open("u1").opener([], today=date(2026, 12, 15)))
+        assert "小林要参加面试" in opener.system and "明天" in opener.system
+        assert "小林最近在学吉他" not in opener.system
+        used = opener.trace["used"]
+        event = next(item for item in used if item["kind"] == "event")
+        assert event["event_date"] == "2026-12-16"
+    finally:
+        store.close()
+
+
+def test_companion_opener_uses_recent_past_event_and_skips_stale_dates(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), MemoryReport(summary="用户刚面试完。", items=[
+            MemoryItem(kind="event", text="小林参加了面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 14)),
+            MemoryItem(kind="event", text="小林最近在学吉他", importance=0.5, pinned=False),
+        ]))
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        opener = asyncio.run(backend.open("u1").opener([], today=date(2026, 12, 15)))
+        assert "小林参加了面试" in opener.system and "昨天" in opener.system
+        assert "小林最近在学吉他" not in opener.system
+    finally:
+        store.close()
+
+    store = MemoryStore(tmp_path / "stale.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session())
+        store.add_memories(make_session(), MemoryReport(summary="用户近况。", items=[
+            MemoryItem(kind="event", text="小林参加了旧面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 1)),
+            MemoryItem(kind="event", text="小林最近在学吉他", importance=0.5, pinned=False),
+        ]))
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, FakeExtractor())
+        opener = asyncio.run(backend.open("u1").opener([], today=date(2026, 12, 15)))
+        assert "小林参加了旧面试" not in opener.system
+        assert "小林最近在学吉他" in opener.system
+    finally:
+        store.close()
+
+
+def test_finish_passes_existing_memory_ids_and_dates_to_extractor(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", EMBEDDER)
+    try:
+        store.create_user("u1", "xiaoman")
+        store.begin_session(make_session("s1"))
+        store.add_memories(make_session("s1"), MemoryReport(summary="一", items=[
+            MemoryItem(kind="event", text="小林要参加面试", importance=0.8, pinned=False,
+                       event_date=date(2026, 12, 16))]))
+        event = next(m for m in store.list_memories("u1") if m.kind == "event")
+        extractor = FakeExtractor()
+        backend = CompanionBackend(settings(tmp_path), PersonaCatalog(persona_dir(tmp_path)),
+                                   store, EMBEDDER, extractor)
+        conversation = Conversation()
+        conversation.record("我明天面试。", "加油。")
+        asyncio.run(backend.open("u1").finish(conversation, make_session("s2")))
+        assert extractor.existing[-1] == (ExistingMemory(event.id, "event", "小林要参加面试",
+                                                          date(2026, 12, 16)),)
     finally:
         store.close()
 

@@ -4,7 +4,7 @@
 """
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -69,8 +69,23 @@ async def run_scenario(backend: CompanionBackend, agent: Agent, scenario: dict[s
         reply, _ = await _answer(agent, companion, str(probe["question"]), [])
         replies.append(reply)
         missing = [want for want in probe.get("expect", []) if want not in reply]
+        forbidden = [word for word in probe.get("forbid", []) if word in reply]
+        date_ok = True
+        date_days = None
+        date_spec = probe.get("event_date")
+        if date_spec:
+            candidates = [memory for memory in companion.snapshot.memories
+                          if memory.kind == date_spec.get("kind", "event")
+                          and str(date_spec.get("contains", "")) in memory.text]
+            event_date = candidates[-1].event_date if candidates else None
+            date_days = (event_date - date.today()).days if event_date is not None else None
+            expected_days = date_spec.get("days_from_now")
+            date_ok = event_date is not None and (expected_days is None or date_days == expected_days)
         probes.append({"id": probe.get("id"), "question": probe["question"], "reply": reply,
-                       "expect": probe.get("expect", []), "missing": missing, "ok": not missing})
+                       "expect": probe.get("expect", []), "missing": missing,
+                       "forbid": probe.get("forbid", []), "forbidden": forbidden,
+                       "event_date_days": date_days, "event_date_ok": date_ok,
+                       "ok": not missing and not forbidden and date_ok})
 
     isolation = []
     for probe in scenario.get("isolation", []):

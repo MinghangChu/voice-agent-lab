@@ -2,6 +2,7 @@
 
 from .extract import ExtractionError, Extractor, MemoryExtractor
 from .models import (
+    ExistingMemory,
     FinishReport,
     Memory,
     MemoryItem,
@@ -20,6 +21,7 @@ __all__ = [
     "Companion",
     "CompanionBackend",
     "CompanionError",
+    "ExistingMemory",
     "Extractor",
     "ExtractionError",
     "FinishReport",

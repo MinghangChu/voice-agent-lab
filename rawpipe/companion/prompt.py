@@ -5,6 +5,7 @@
 """
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Sequence
 
 from ..services.emotion import LABEL_NAMES, EmotionResult
@@ -16,10 +17,37 @@ MEMORY_NOTE = (
 )
 
 OPENER_INSTRUCTION = (
-    "这是新会话开始，用户还没有开口。如果记忆里有最近值得跟进的事（事件、承诺、上次会话），"
-    "用一句自然的话主动关心或追问；没有就按人设简单打个招呼。"
-    "不要提「记忆」「记录」「上次你说过」，不超过 30 个字。"
+    "这是新会话开始，用户还没有开口。如果记忆里有临近的事件或承诺（带「事件日期」的优先看最近要发生或刚过去的），"
+    "用一句自然的话主动关心或追问，直接说「今天」「明天」「昨天」这类相对时间；"
+    "今天或未来的事问准备得怎么样或紧不紧张，已经过去的事问结果怎么样或还顺利吗；"
+    "没有就按人设简单打个招呼。"
+    "不要提「记忆」「记录」「上次你说过」，不要照念日期，不超过 30 个字。"
+    "如果这是你们第一次见面，不要用「好久不见」「想你了」这类熟人口吻。"
 )
+
+
+def relative_day(event_date: date, today: date) -> str:
+    delta = (event_date - today).days
+    if delta == 0:
+        return "今天"
+    if delta == 1:
+        return "明天"
+    if delta == 2:
+        return "后天"
+    if delta > 0:
+        return f"{delta} 天后"
+    if delta == -1:
+        return "昨天"
+    if delta == -2:
+        return "前天"
+    return f"{-delta} 天前"
+
+
+def _memory_line(memory: Memory, today: date) -> str:
+    line = f"- {memory.created_at.date().isoformat()}：{memory.text}"
+    if memory.event_date is not None:
+        line += f"（事件日期 {memory.event_date.isoformat()}，{relative_day(memory.event_date, today)}）"
+    return line
 
 
 @dataclass(frozen=True)
@@ -32,7 +60,9 @@ class BuiltPrompt:
 def build_prompt(persona: Persona, user: UserRecord, pinned: Sequence[Memory],
                  summary: Memory | None, relevant: Sequence[tuple[Memory, float]], *,
                  max_chars: int, max_pinned: int,
-                 emotion: EmotionResult | None = None, emotion_guidance: str = "") -> BuiltPrompt:
+                 emotion: EmotionResult | None = None, emotion_guidance: str = "",
+                 today: date | None = None) -> BuiltPrompt:
+    today = today or date.today()
     lines: list[str] = []
     used: list[Memory] = []
     total = 0
@@ -47,11 +77,11 @@ def build_prompt(persona: Persona, user: UserRecord, pinned: Sequence[Memory],
         return True
 
     for memory in pinned[:max_pinned]:
-        add(memory, f"- {memory.created_at.date().isoformat()}：{memory.text}")
+        add(memory, _memory_line(memory, today))
     if summary is not None:
         add(summary, f"- 上次会话（{summary.created_at.date().isoformat()}）：{summary.text}")
     for memory, _ in relevant:
-        if not add(memory, f"- {memory.created_at.date().isoformat()}：{memory.text}"):
+        if not add(memory, _memory_line(memory, today)):
             continue
 
     identity = [

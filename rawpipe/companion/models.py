@@ -1,11 +1,11 @@
 """陪伴场景的数据类型：人设、记忆、用户快照和会话结果。"""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MemoryKind = Literal["fact", "preference", "event", "commitment", "summary"]
 MemoryItemKind = Literal["fact", "preference", "event", "commitment"]
@@ -39,12 +39,21 @@ class MemoryItem(_Model):
     text: str = Field(min_length=1, max_length=200)
     importance: float = Field(ge=0.0, le=1.0)
     pinned: bool
+    event_date: date | None = Field(default=None, description="event/commitment 的事情日期 YYYY-MM-DD")
+
+    @model_validator(mode="after")
+    def _event_date_only_for_events(self) -> "MemoryItem":
+        if self.event_date is not None and self.kind not in ("event", "commitment"):
+            raise ValueError("只有 event / commitment 可以有 event_date")
+        return self
 
 
 class MemoryReport(_Model):
     """一次会话的抽取结果；这也是 remember 工具的参数 schema。"""
     summary: str = Field(min_length=1, max_length=300)
     items: list[MemoryItem] = Field(default_factory=list, max_length=8)
+    supersedes: list[int] = Field(default_factory=list, max_length=8,
+                                  description="被用户更正/替换的已有记忆 id")
 
 
 @dataclass(frozen=True)
@@ -56,6 +65,15 @@ class UserRecord:
 
 
 @dataclass(frozen=True)
+class ExistingMemory:
+    """抽取时给模型的已有记忆引用：带 id，模型可以用它标记要更正/替换的旧记忆。"""
+    id: int
+    kind: MemoryKind
+    text: str
+    event_date: date | None = None
+
+
+@dataclass(frozen=True)
 class Memory:
     id: int
     kind: MemoryKind
@@ -63,6 +81,7 @@ class Memory:
     importance: float
     pinned: bool
     created_at: datetime
+    event_date: date | None = None
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,49 @@
+# 路线 2：单工端到端 + 外部端点（MiniCPM-o 4.5 + llama-omni-server）。
+# 用法：python -m rawpipe --config configs/e2e-simplex.zh.yaml session <wav>
+#       python -m rawpipe --config configs/e2e-simplex.zh.yaml serve
+# 外部端点（VAD / VoxTurn）与路线 1 共用同一套参数；模型显存配置见 rawpipe/core/config.py 的 E2ESettings。
+# 字段含义和取值范围见 configs/README.md 与 rawpipe/core/config.py。
+
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+  fake: false
+  profile: chat
+  route: e2e-simplex
+
+e2e:
+  # 降显存档：ctx 2048 + LLM 最后 2 层放 CPU，给同卡的 VoxTurn 留显存；
+  # TTS / token2wav 留在 GPU（实测放 CPU 后不可实时）。
+  ctx_size: 2048
+  n_gpu_layers: 34
+  tts_gpu_layers: 100
+  token2wav_device: gpu:0
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.0
+  max_utterance: 30.0
+  preroll: 1.0
+  entity_silence: 3.0
+  # 端到端路线没有 ASR partial，实体保护不会触发
+  entity_hold: false
+
+eot:
+  model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.25
+  threshold: 0.8
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf
+
+guard:
+  min_speech: 0.2
+  threshold: 0.5
+  db: -35.0
+  tail: 0.3

@@ -10,6 +10,10 @@
 - **二次识别（2-pass，可选）**：流式识别边说边出 partial；判说完后用离线模型把整句话再认一遍，用它去回复。
   默认关闭（`--asr-2pass none`）。英语真人录音（CANDOR 216 条）词错误率 39.3% → 14.0%，
   中文真人朗读（FLEURS 400 条）字错误率 11.5% → 7.2%；代价是判说完后多约 100–150ms。
+- **路线 2（单工端到端 + 外部端点，可选）**：`--route e2e-simplex` 把回合内识别、生成、合成换成
+  MiniCPM-o 4.5 单工端到端模型（`llama-omni-server`），外部 VAD/VoxTurn 端点和打断复用同一套会话框架。
+  首期只支持 `--profile chat`、中文，配置见 [`configs/e2e-simplex.zh.yaml`](configs/e2e-simplex.zh.yaml)，
+  说明见 [docs/路线2-单工端到端接入.md](docs/路线2-单工端到端接入.md)。
 
 三个模型（另有可选的端点模型、二次识别模型和知识库检索模型）全部跑在本机（RTX 2080 Ti + CPU），不需要云 API、不需要 key。
 
@@ -53,6 +57,9 @@ voice-agent-lab/
 │   │   ├── stt.py           STT 接口 + 假实现 + sherpa 流式识别 + 离线二次识别
 │   │   ├── llm.py           LLM 接口 + 假实现 + 本地 Qwen；工具调用的流式解析
 │   │   ├── vllm_client.py   vLLM 管道后端
+│   │   ├── omni_client.py   llama-omni-server HTTP/SSE 客户端（W7 与路线 2 共用）
+│   │   ├── omni_server.py   llama-omni-server 子进程与健康检查（W7 与路线 2 共用）
+│   │   ├── omni_engine.py   路线 2：单工端到端引擎（prefill/decode/TTS 取帧/打断）
 │   │   └── tts.py           TTS 接口 + 假实现 + sherpa / torch 两种 kokoro + 调用工具时的话术
 │   ├── companion/           陪伴助手：人设、长期记忆
 │   │   ├── models.py        人设、记忆、会话结果类型
@@ -63,7 +70,9 @@ voice-agent-lab/
 │   │   ├── empathy.py       情绪→共情策略、最小危机守卫
 │   │   └── service.py       打开用户、每轮检索/情绪、会话结束整理
 │   ├── dialog/              会话与回复编排
-│   │   ├── session.py       W2：连续会话、状态机、打断
+│   │   ├── session.py       W2：连续会话、状态机、打断；路线 1/2 共用
+│   │   ├── engine.py        回合引擎接口（路线差异收在引擎里）
+│   │   ├── cascade.py       路线 1：级联链路引擎（STT + Agent + TTS）
 │   │   ├── conversation.py  按轮保存的对话历史
 │   │   ├── prompt.py        每轮系统提示词来源（PromptSource）
 │   │   ├── prompts.py       静态系统提示词
@@ -434,6 +443,19 @@ python -m rawpipe eval-emotion --set data/emotion
 - 换了记忆库的向量模型以后先运行 `memory reindex`；字段、流程和已知限制见
   [docs/陪伴助手-身份与记忆.md](docs/陪伴助手-身份与记忆.md)。
 
+### 路线 2：单工端到端（可选）
+
+`--route e2e-simplex` 使用外部 VAD / VoxTurn 端点，回合内由 MiniCPM-o 4.5 单工端到端模型直接生成语音；
+`session` / `replay` / `serve` 都可用，首期只支持 `--profile chat`、中文。降显存配置（`ctx 2048` +
+LLM 2 层放 CPU）可在 11GB 卡上与 VoxTurn 同卡运行。接入说明、显存实测和限制见
+[docs/路线2-单工端到端接入.md](docs/路线2-单工端到端接入.md)。
+
+```bash
+python -m rawpipe --route e2e-simplex session data/endpoint/e01.wav --fake --vad energy --min-silence 0.6
+python -m rawpipe --config configs/e2e-simplex.zh.yaml session data/endpoint/e01.wav --echo-db off
+python -m rawpipe --config configs/e2e-simplex.zh.yaml serve
+```
+
 ### 浏览器实时对话
 
 服务器没有声卡，但可以在自己的电脑上用浏览器说话：麦克风和扬声器在本地，三个模型在服务器上跑。
@@ -457,6 +479,7 @@ W12 起每次会话还会写 `session.json`；网页在会话开始时做 5 次�
 - [docs/W11-语义端点接入.md](docs/W11-语义端点接入.md)：接入 VoxTurn 的方式、本机实测、离线评估与阈值、许可与已知问题
 - [docs/2-pass二次识别.md](docs/2-pass二次识别.md)：二次识别的接入方式、模型对比、实测数据、许可与已知问题
 - [docs/服务启动与配置.md](docs/服务启动与配置.md)：浏览器对话服务的启动步骤、参数与 YAML 配置、运行约定、输出和常见问题
+- [docs/路线2-单工端到端接入.md](docs/路线2-单工端到端接入.md)：路线 2 的引擎结构、配置、显存实测与限制
 - [docs/代码结构优化.md](docs/代码结构优化.md)：结构重构的问题清单、设计决定、实施步骤与验证记录
 - [docs/W3-实施步骤.md](docs/W3-实施步骤.md)：W3 的计划和 Pipecat 源码笔记（已跳过，功能在 `rawpipe/` 上继续扩展）
 - [docs/W4-实施步骤.md](docs/W4-实施步骤.md)：W4 的实施步骤、决定、验收记录

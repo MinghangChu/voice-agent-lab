@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Callable
 
 from .audio import tts_wav_files
-from .client import OmniClient
+from rawpipe.services.omni_client import OmniClient
 from .demo import TurnInput, TurnResult, run_dialogue, write_dialogue
 from .duplex import DuplexChunk, DuplexChunkResult, classify_events
 from .metrics import ResourceSampler, ResourceSummary
 from .report import write_duplex_result, write_results
-from .server import OmniServer, ServerConfig, free_port
+from rawpipe.services.omni_server import OmniServer, OmniServerConfig, free_port
 
 
 @dataclass(frozen=True)
@@ -103,7 +103,7 @@ def _prepare_dirs(config: SessionConfig) -> tuple[Path, Path, Path]:
 
 def _make_server(config: SessionConfig, port: int, log_path: Path) -> OmniServer:
     return OmniServer(
-        ServerConfig(
+        OmniServerConfig(
             binary=Path(config.binary).resolve(),
             model_path=config.model_path.resolve(),
             port=port,

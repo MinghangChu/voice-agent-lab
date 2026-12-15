@@ -1,4 +1,4 @@
-"""llama-omni-server 子进程、健康检查与日志采集。"""
+"""llama-omni-server 子进程、健康检查与日志采集（W7 与 rawpipe 路线 2 共用）。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ class ServerError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ServerConfig:
+class OmniServerConfig:
     binary: Path
     model_path: Path
     host: str = "127.0.0.1"
@@ -79,7 +79,7 @@ def wait_for_health(
 
 @dataclass
 class OmniServer:
-    config: ServerConfig
+    config: OmniServerConfig
     log_path: Path
     _process: subprocess.Popen | None = field(default=None, init=False, repr=False)
     _log: TextIO | None = field(default=None, init=False, repr=False)

@@ -240,12 +240,12 @@ def _build(args: argparse.Namespace) -> int:
 
 
 def _server_config(args: argparse.Namespace):
-    from w7lab.server import ServerConfig
+    from rawpipe.services.omni_server import OmniServerConfig
 
     model_path = args.model_dir / "MiniCPM-o-4_5-Q4_K_M.gguf"
     if not model_path.is_file():
         raise SystemExit(f"missing model: {model_path}")
-    return ServerConfig(
+    return OmniServerConfig(
         binary=args.build_dir / "bin" / "llama-omni-server",
         model_path=model_path,
         port=args.port or 9060,
@@ -258,7 +258,7 @@ def _server_config(args: argparse.Namespace):
 
 
 def _serve(args: argparse.Namespace) -> int:
-    from w7lab.server import OmniServer
+    from rawpipe.services.omni_server import OmniServer
 
     config = _server_config(args)
     log_path = args.audio_dir / "server.log"

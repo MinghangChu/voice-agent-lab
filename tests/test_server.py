@@ -21,11 +21,13 @@ from rawpipe.companion.models import FinishReport
 from rawpipe.core.config import BargeGuard, SessionConfig
 from rawpipe.core.tracing import load_traces
 from rawpipe.dialog.agent import Agent
+from rawpipe.dialog.cascade import CascadeEngine
 from rawpipe.dialog.prompt import StaticPrompt, TurnPrompt
 from rawpipe.endpointing.vad import FakeVAD
 from rawpipe.server import websocket as server
 from rawpipe.services.factory import Services
 from rawpipe.services.llm import FakeLLM
+from rawpipe.services.omni_engine import FakeOmniSimplexEngine
 from rawpipe.services.stt import FakeSTT
 from rawpipe.services.tts import FakeTTS
 
@@ -72,9 +74,10 @@ class FakeCompanionBackend:
 
 def open_server(services, tmp_path, two_pass=None, companion=None):
     stt, llm, tts, vad = services
-    services = Services(stt, llm, tts, vad, agent=Agent(llm), two_pass=two_pass,
-                        prompt_source=None if companion is not None else StaticPrompt("你是语音助手。"),
-                        companion=companion)
+    engine = CascadeEngine(stt=stt, llm=llm, tts=tts, agent=Agent(llm), two_pass=two_pass,
+                           prompt_source=None if companion is not None else StaticPrompt("你是语音助手。"),
+                           companion=companion)
+    services = Services(vad=vad, engine=engine)
     config = SessionConfig(
         min_silence_sec=0.7,      # 这条测试测传输和打断，不测端点阈值
         guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
@@ -370,3 +373,29 @@ def test_the_page_is_told_which_tools_were_called():
         messages.append(json.loads(outbox.get_nowait()[1]))
     assert {"type": "tools", "items": [{"name": "get_order", "arguments": {"order_id": "20261209001"},
                                        "rejected": False}]} in messages
+
+def test_route2_websocket_session_sends_audio_without_asr_message(tmp_path):
+    """路线 2：网页通道不依赖 ASR；判说完后直接播端到端模型的回复音频，不发送 asr 消息。"""
+    async def main():
+        chat = Services(vad=FakeVAD([(1, 3)]), engine=FakeOmniSimplexEngine(reply="你好。"))
+        config = SessionConfig(
+            min_silence_sec=0.7,
+            guard=BargeGuard(min_speech_sec=0.2, vad_threshold=None, min_dbfs=None, tail_sec=0.0))
+        async with server.start("127.0.0.1", 0, chat, config, out=tmp_path,
+                                config_snapshot={"session": config.model_dump(mode="json")}) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, QUIET, 32)
+                await send_frames(ws, LOUD, 62)
+                await send_frames(ws, QUIET, 22)
+                got = await read_until(ws, lambda m: m == "audio")
+                assert not any(isinstance(m, dict) and m.get("type") == "asr" for m in got)
+                await ws.send(json.dumps({"type": "end"}))
+                got = await read_until(ws, lambda m: m == {"type": "done"})
+                assert {"type": "reply", "text": "你好。", "interrupted": False} in got
+    asyncio.run(main())
+
+    (out,) = (tmp_path / "live").iterdir()
+    trace = load_traces(out / "trace.jsonl")[0]
+    assert trace["reply_raw"] == "你好。" and "asr_text" not in trace

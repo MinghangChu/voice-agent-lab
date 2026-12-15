@@ -1,4 +1,4 @@
-"""llama-omni-server 的 HTTP/SSE 客户端。"""
+"""llama-omni-server 的 HTTP/SSE 客户端（W7 与 rawpipe 路线 2 共用）。"""
 
 from __future__ import annotations
 
@@ -73,6 +73,10 @@ class OmniClient:
         if max_slice_nums >= 0:
             payload["max_slice_nums"] = max_slice_nums
         return self._post_json("/v1/stream/prefill", payload, self.prefill_timeout)
+
+    def interrupt(self) -> dict:
+        """让服务端正在进行的单工生成停下（break_event）。"""
+        return self._post_json("/v1/stream/interrupt", {}, 30.0)
 
     def decode(
         self,

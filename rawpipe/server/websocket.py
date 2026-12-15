@@ -11,7 +11,7 @@
           二进制                                     麦克风 PCM，16bit 小端、单声道
           文本    {"type": "end"}                     关麦。手头的回复播完后会话结束
     下行  文本    {"type": "state", ...}              每一次状态迁移
-          文本    {"type": "asr", "text": ...}        判说完时的识别结果
+          文本    {"type": "asr", "text": ...}        判说完时的识别结果（端到端路线没有这一步）
           文本    {"type": "reply", "text": ..., "interrupted": ...}
           二进制                                     回复的 PCM
           文本    {"type": "stop"}                    打断了：让浏览器清掉没播的音频
@@ -142,8 +142,8 @@ def page_events(outbox: asyncio.Queue):
             return
         _, old, _, new = log[-1]
         send({"type": "state", "event": kind, "from": old, "to": new})
-        if kind == EventKind.UTTERANCE_END:
-            send({"type": "asr", "text": trace.text.get("asr_text", "")})
+        if kind == EventKind.UTTERANCE_END and "asr_text" in trace.text:
+            send({"type": "asr", "text": trace.text["asr_text"]})
         if kind in (EventKind.PLAY_DONE, EventKind.BARGE_IN) and trace.text.get("reply_raw"):
             send({"type": "reply", "text": trace.text["reply_raw"],
                   "interrupted": kind == EventKind.BARGE_IN})
@@ -229,12 +229,16 @@ async def _one_session(ws, services: Services, config: SessionConfig, out: Path,
             raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
         user_id = str(first.get("user_id") or default_user)
         persona_id = str(first["persona"]) if first.get("persona") else None
-        prompt_source, companion = open_prompt_source(services, user_id, persona_id)
+        if services.cascade is not None:
+            prompt_source, companion = open_prompt_source(services, user_id, persona_id)
+        else:
+            prompt_source, companion = None, None
         if companion is not None and not speaker_locked and companion.persona.voice.speaker:
-            services.tts.set_speaker(companion.persona.voice.speaker)
+            assert services.cascade is not None
+            services.cascade.tts.set_speaker(companion.persona.voice.speaker)
         outbox: asyncio.Queue = asyncio.Queue()
         mic = MicSource()
-        sink = NetSink(outbox, services.tts.sample_rate, out / "reply.wav")
+        sink = NetSink(outbox, services.engine.sample_rate, out / "reply.wav")
         sender = asyncio.create_task(_send_loop(ws, outbox))
         to_page = page_events(outbox)
 
@@ -363,7 +367,10 @@ def start(host: str, port: int, services: Services, config: SessionConfig, *, ou
                 return
             print(f"\n会话结束：{session_dir}")
             for r in records:
-                line = f"第 {r.turn_id} 轮：识别 {r.text.get('asr_text', '')!r}"
+                if "asr_text" in r.text:
+                    line = f"第 {r.turn_id} 轮：识别 {r.text['asr_text']!r}"
+                else:
+                    line = f"第 {r.turn_id} 轮：语音输入"
                 if r.text.get("interrupted"):
                     line += "  【被打断】"
                 print(line)

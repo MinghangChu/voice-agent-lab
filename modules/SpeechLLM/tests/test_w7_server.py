@@ -7,9 +7,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from w7lab.server import (
+from rawpipe.services.omni_server import (
     OmniServer,
-    ServerConfig,
+    OmniServerConfig,
     ServerError,
     free_port,
     wait_for_health,
@@ -48,7 +48,7 @@ def test_wait_for_health_times_out():
 
 
 def test_server_config_command_includes_model_and_port(tmp_path):
-    config = ServerConfig(
+    config = OmniServerConfig(
         binary=tmp_path / "llama-omni-server",
         model_path=tmp_path / "models" / "MiniCPM-o-4_5-Q4_K_M.gguf",
         port=9123,
@@ -91,7 +91,7 @@ ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
     )
     script.chmod(0o755)
     port = free_port()
-    config = ServerConfig(
+    config = OmniServerConfig(
         binary=script,
         model_path=tmp_path / "model.gguf",
         port=port,

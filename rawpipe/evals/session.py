@@ -211,7 +211,7 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
     clips = [read_wav_16k_mono(set_dir / u["file"]) for u in ds["utterances"]]
     lead = 0.5
     mic = SimMic(silence(lead) + clips[0], total_sec=900, echo_db=echo_db)
-    sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
 
     state = {"next": 1, "armed": False, "scheduled_at": None, "utterances": [], "speech": []}
 
@@ -240,7 +240,7 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
             else:
                 mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
                                 on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
@@ -302,7 +302,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
     interrupt = read_wav_16k_mono(set_dir / case["interrupt_file"])
     lead = lead_silence(interrupt)             # 合成的插话音频开头有一段静音，用户不是从第一个采样点开始说话的
     mic = SimMic(silence(0.5) + question, total_sec=90, echo_db=echo_db)
-    sink = FileSink(out / f"reply_{case['id']}.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / f"reply_{case['id']}.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
     counts: dict[str, int] = defaultdict(int)
     said_at = [None]                           # 插话的语音真正进入麦克风的时刻
 
@@ -315,7 +315,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
             # 发生过打断：这是新回复播完；没发生过：旧回复播完。两种情况本例都可以结束了
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
                                 on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
@@ -351,9 +351,9 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
         after = [t for t in ends if t >= t_barge]
         return round((min(after) - t_barge) * 1000) if pending and after else None
 
-    res["llm_stop_ms"] = stop_ms(services.llm.generate_ends, info["llm_pending"])
+    res["llm_stop_ms"] = stop_ms(services.cascade.llm.generate_ends, info["llm_pending"])
     res["tts_pending"] = info.get("tts_pending", TraceEvent.TTS_STOP in old.events)
-    res["tts_stop_ms"] = stop_ms(services.tts.generate_ends, res["tts_pending"])
+    res["tts_stop_ms"] = stop_ms(services.cascade.tts.generate_ends, res["tts_pending"])
 
     if new is None:
         res["fail"].append("插话之后没有新的回复")
@@ -386,7 +386,7 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
     """只放回声、用户不插话。出现 barge_in 就是一次自打断。"""
     out.mkdir(parents=True, exist_ok=True)
     mic = SimMic(silence(0.5) + question_pcm, total_sec=90, echo_db=echo_db)
-    sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
     counts: dict[str, int] = defaultdict(int)
 
     def on_event(kind: str, trace) -> None:
@@ -394,7 +394,7 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
         if kind == "play_done":
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
                                 on_event=on_event)
     return {
         "echo_db": echo_db,

@@ -14,7 +14,7 @@ from .audio import (
     tts_wav_files,
     write_audio,
 )
-from .client import OmniClient
+from rawpipe.services.omni_client import OmniClient
 from .metrics import TurnTiming, parse_tts_events, summarize_turn
 
 

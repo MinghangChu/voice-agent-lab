@@ -152,7 +152,7 @@ def cmd_session(args: argparse.Namespace) -> None:
     out = out_dir(args.out, "session")
     echo_db = parse_db(args.echo_db)
     mic = SimMic(read_wav_16k_mono(args.wav), echo_db=echo_db)
-    sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+    sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
     started_dt = datetime.now()
     started_at = started_dt.isoformat(timespec="seconds")
@@ -160,9 +160,13 @@ def cmd_session(args: argparse.Namespace) -> None:
     print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={echo}  "
           f"{model_labels(setup, services, config.eot_policy)}  输出：{out}", flush=True)
 
-    prompt_source, companion = open_prompt_source(services, args.user)
+    if services.cascade is not None:
+        prompt_source, companion = open_prompt_source(services, args.user)
+    else:
+        prompt_source, companion = None, None
     if companion is not None and setup.speaker is None and companion.persona.voice.speaker:
-        services.tts.set_speaker(companion.persona.voice.speaker)
+        assert services.cascade is not None
+        services.cascade.tts.set_speaker(companion.persona.voice.speaker)
     conversation = Conversation()
 
     async def main():
@@ -201,8 +205,10 @@ def cmd_session(args: argparse.Namespace) -> None:
     for r in records:
         if r.text.get("proactive"):
             line = f"第 {r.turn_id} 轮：主动开场"
+        elif "asr_text" in r.text:
+            line = f"第 {r.turn_id} 轮：识别 {r.text['asr_text']!r}"
         else:
-            line = f"第 {r.turn_id} 轮：识别 {r.text.get('asr_text', '')!r}"
+            line = f"第 {r.turn_id} 轮：语音输入"
         if r.text.get("interrupted"):
             info = r.text["interrupt"]
             line += f"  【被打断】播出去 {info['reply_spoken']!r}，清掉 {info['dropped_sec']}s"
@@ -221,9 +227,10 @@ def cmd_replay(args: argparse.Namespace) -> None:
     输入是助手麦克风收到的声音，不放回声；和 `session` 一样按实时速度播放，延迟指标才有意义。
     """
     setup, services, config = session_setup(args)
-    if services.companion is not None:
+    cascade = services.cascade
+    if cascade is not None and cascade.companion is not None:
         sys.exit("replay 不写记忆；陪伴场景请用 session 或 serve")
-    prompt_source = services.require_prompt_source()
+    prompt_source = cascade.require_prompt_source() if cascade is not None else None
     echo_db = parse_db(args.echo_db)
     echo = "不放回声" if echo_db is None else f"{echo_db:g}dB"
     root = Path(args.out)
@@ -254,7 +261,7 @@ def cmd_replay(args: argparse.Namespace) -> None:
         out.mkdir(parents=True, exist_ok=True)
         (out / "trace.jsonl").unlink(missing_ok=True)
         mic = SimMic(read_wav_16k_mono(wav), echo_db=echo_db)
-        sink = FileSink(out / "reply.wav", services.tts.sample_rate, realtime=True, on_play=mic.heard)
+        sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
         t0 = time.perf_counter()
         started_at = datetime.now().isoformat(timespec="seconds")
         records = asyncio.run(run_session(mic, sink, services, config, prompt_source=prompt_source))
@@ -551,12 +558,15 @@ def session_setup(args: argparse.Namespace) -> tuple[ServicesConfig, Services, S
 
 
 def model_labels(setup: ServicesConfig, services: Services, policy: EOTPolicy) -> str:
-    """日志里写当前实际用上的可选模型。假服务模式下它们都没有加载。"""
+    """日志里写当前实际用上的路线和可选模型。假服务模式下它们都没有加载。"""
     eot = setup.eot_model if services.eot is not None else "none"
-    two_pass = setup.asr_two_pass if services.two_pass is not None else "none"
     if eot != "none":
         eot += f"（静音 {policy.pause_sec}s 后开始判断，阈值 {policy.threshold}）"
-    return f"端点模型={eot}  二次识别={two_pass}"
+    if setup.route == "e2e-simplex":
+        return f"路线=e2e-simplex  端点模型={eot}"
+    cascade = services.cascade
+    two_pass = setup.asr_two_pass if cascade is not None and cascade.two_pass is not None else "none"
+    return f"路线=cascade  端点模型={eot}  二次识别={two_pass}"
 
 
 

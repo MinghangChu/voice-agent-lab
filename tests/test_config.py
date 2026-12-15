@@ -373,3 +373,25 @@ def test_serve_extended_sections_and_cli_override(tmp_path):
     config = session_of(overridden, cfg)
     assert config.guard == BargeGuard(min_speech_sec=0.3, vad_threshold=0.7, min_dbfs=-30.0)
     assert (config.splitter.first_max, config.splitter.soft_min) == (12, 1)
+
+
+def test_e2e_route_and_settings(tmp_path):
+    cfg = load_config(write_config(tmp_path, {
+        "general": {"route": "e2e-simplex", "lang": "zh", "profile": "chat"},
+        "e2e": {"ctx_size": 2048, "n_gpu_layers": 34, "token2wav_device": "gpu:0"},
+    }))
+    assert cfg.general.route == "e2e-simplex"
+    assert cfg.e2e.ctx_size == 2048 and cfg.e2e.n_gpu_layers == 34
+    assert cfg.e2e.token2wav_device == "gpu:0"
+    defaults = ServicesConfig(models_root=tmp_path, route="e2e-simplex")
+    assert defaults.e2e.token2wav_device == "gpu:0"
+    assert defaults.e2e.tts_gpu_layers == 100
+
+
+def test_e2e_route_rejects_unsupported_profiles_and_languages(tmp_path):
+    with pytest.raises(ValueError, match="只支持 --profile chat"):
+        ServicesConfig(models_root=tmp_path, route="e2e-simplex", profile="support")
+    with pytest.raises(ValueError, match="只支持中文"):
+        ServicesConfig(models_root=tmp_path, route="e2e-simplex", lang="en")
+    with pytest.raises(ValueError, match="只支持 --profile chat"):
+        load_config(write_config(tmp_path, {"general": {"route": "e2e-simplex", "profile": "companion"}}))

@@ -2,10 +2,13 @@
 
 import pytest
 
+from rawpipe.dialog.cascade import CascadeEngine
 from rawpipe.dialog.conversation import Conversation
+from rawpipe.dialog.engine import EngineSession, TurnEngine
 from rawpipe.endpointing.eot import EOTModel
 from rawpipe.endpointing.vad import VAD, EnergyVAD, FakeVAD
 from rawpipe.services.llm import LLM, FakeLLM, ToolRecord
+from rawpipe.services.omni_engine import FakeOmniSimplexEngine
 from rawpipe.services.stt import STT, FakeSTT, OfflineSTT
 from rawpipe.services.tts import TTS, FakeTTS
 
@@ -65,3 +68,18 @@ def test_recent_history_does_not_split_a_turn_with_tool_calls():
     conv.record("谢谢", "不客气")
     assert [m["role"] for m in conv.recent(1)] == ["user", "assistant"]
     assert [m["role"] for m in conv.recent(2)] == ["user", "assistant", "tool", "assistant", "user", "assistant"]
+
+def test_fake_engines_satisfy_the_engine_protocols():
+    from rawpipe.core.config import SessionConfig
+    from rawpipe.dialog.agent import Agent
+    from rawpipe.dialog.prompt import StaticPrompt
+    fake_omni = FakeOmniSimplexEngine()
+    assert isinstance(fake_omni, TurnEngine)
+    assert isinstance(fake_omni.open_session(prompt_source=None, config=SessionConfig()), EngineSession)
+    from rawpipe.services.llm import FakeLLM
+    from rawpipe.services.stt import FakeSTT
+    from rawpipe.services.tts import FakeTTS
+    cascade = CascadeEngine(stt=FakeSTT(), llm=FakeLLM(), tts=FakeTTS(), agent=Agent(FakeLLM()),
+                             prompt_source=StaticPrompt("你是语音助手。"))
+    assert isinstance(cascade, TurnEngine)
+    assert isinstance(cascade.open_session(prompt_source=None, config=SessionConfig()), EngineSession)

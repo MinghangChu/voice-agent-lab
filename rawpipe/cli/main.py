@@ -53,6 +53,8 @@ def build_parser(cfg: RawpipeConfig | None) -> argparse.ArgumentParser:
     ap.add_argument("--profile", choices=["chat", "support", "companion"],
                     help="场景（默认 chat）：chat 是通用聊天助手；support 是售后助手，带查订单、建工单、转人工"
                          "三个工具和知识库；companion 是陪伴助手，带人设和跨会话长期记忆")
+    ap.add_argument("--route", choices=["cascade", "e2e-simplex"],
+                    help="技术路线（默认 cascade）：cascade 级联链路；e2e-simplex 单工端到端 + 外部端点（仅 chat/中文）")
     ap.add_argument("--persona", help="陪伴场景的默认人设 id（默认取 configs/personas 下的 xiaoman）")
     ap.add_argument("--memory-db", help="陪伴场景的 SQLite 记忆库路径（默认 data/companion/memory.db）")
     ap.add_argument("--emotion-model", choices=["none", "emotion-zh-bert", "emotion-zh-deberta"],

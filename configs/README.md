@@ -30,6 +30,19 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `general.lang` | `--lang` | `zh` |
 | `general.fake` | `--fake` / `--no-fake` | `false` |
 | `general.profile` | `--profile` | `chat`（`support` 是带工具和知识库的售后助手；`companion` 是带人设和长期记忆的陪伴助手） |
+| `general.route` | `--route` | `cascade`（路线 1 级联）；`e2e-simplex` 是路线 2 单工端到端 + 外部端点（仅 chat/中文） |
+| `e2e.binary` | — | `null`（默认 `<models.root>/w7/build/bin/llama-omni-server`） |
+| `e2e.source_dir` | — | `null`（默认 `<models.root>/w7/src/llama.cpp-omni`） |
+| `e2e.model_dir` | — | `null`（默认 `<models.root>/w7/models`） |
+| `e2e.model_file` | — | `MiniCPM-o-4_5-Q4_K_M.gguf` |
+| `e2e.ref_audio` | — | `null`（默认源码目录里的 `default_ref_audio.wav`） |
+| `e2e.ctx_size` | — | `2048`（降显存档） |
+| `e2e.n_gpu_layers` | — | `34`（LLM 最后 2 层在 CPU，给 VoxTurn 留显存；不开端点模型时可调高） |
+| `e2e.tts_gpu_layers` | — | `100` |
+| `e2e.token2wav_device` | — | `gpu:0`（`cpu` 实测 RTF > 5，不在主路径用） |
+| `e2e.host` / `e2e.port` | — | `127.0.0.1` / `0`（自动挑空闲端口） |
+| `e2e.startup_timeout` / `e2e.tts_timeout` | — | `180` / `120` 秒 |
+| `e2e.extra_args` | — | `[]`（传给 llama-omni-server 的额外参数） |
 | `llm.backend` | `--llm-backend` | `local`（`vllm` 走独立环境的管道，需要 `llm.python` 或 `RAWPIPE_VLLM_PYTHON`） |
 | `llm.model_dir` | `--llm-model-dir` | `null`（默认 `llm-qwen3-4b-instruct-2507`；量化模型只能配合 vllm） |
 | `llm.python` | —（环境变量 `RAWPIPE_VLLM_PYTHON`） | `null` |
@@ -109,3 +122,4 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `support.vllm.awq.yaml` | vLLM + 4-bit AWQ + 语义端点模型：vLLM、EOT、GPU 合成同时开（约 8.7GB 显存）；写出全部可配置项，可当完整模板 |
 | `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、情绪模型 |
 | `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 |
+| `e2e-simplex.zh.yaml` | 路线 2：单工端到端 + VoxTurn（降显存配置，11GB 卡与端点模型同卡） |

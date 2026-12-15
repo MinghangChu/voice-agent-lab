@@ -11,6 +11,7 @@ W5、W6、W7 都不接入 `rawpipe/` 的会话链路，所有新代码都在本�
   - 选型对比：[docs/W6-模型选型对比.md](../../docs/W6-模型选型对比.md)
   - 结果目录：[results/w6-20261214-1736/comparison.md](results/w6-20261214-1736/comparison.md)
 - **W7**：部署 MiniCPM-o 4.5 + llama.cpp-omni，跑通本地端到端语音对话并记录资源。
+  运行时客户端/服务生命周期已抽到 `rawpipe/services/omni_client.py`、`omni_server.py`，路线 2 复用。
   - 实施计划：[docs/W7-实施步骤.md](../../docs/W7-实施步骤.md)
   - 实测记录：[docs/W7-端到端模型实测记录.md](../../docs/W7-端到端模型实测记录.md)
   - 结果目录：[results/w7-20261214-192015/summary.md](results/w7-20261214-192015/summary.md)、
@@ -21,7 +22,7 @@ W5、W6、W7 都不接入 `rawpipe/` 的会话链路，所有新代码都在本�
 模型固定为 `openbmb/MiniCPM-o-4_5-gguf` Q4_K_M，推理栈固定 `tc-mb/llama.cpp-omni`
 commit `76819dd4`；权重、源码、构建产物在 `/root/autodl-tmp/voice-agent-models/w7/`，
 不进仓库。`build.py` 在编译前应用 `w7lab/patches/` 中针对该 commit 的最小源码补丁
-（编译错误、SSE 结束、SSE lambda 悬空捕获）。详细结论和边界见
+（编译错误、SSE 结束、SSE lambda 悬空捕获、路线 2 打断接口与 WAV 原子发布）。详细结论和边界见
 [W7 实测记录](../../docs/W7-端到端模型实测记录.md)。
 
 ```bash
@@ -131,8 +132,6 @@ modules/SpeechLLM/
 ├── w7lab/download.py           ModelScope/hf-mirror 续传下载与锁文件
 ├── w7lab/source.py             源码包安全解包与版本锁
 ├── w7lab/build.py              cmake CUDA 构建、源码补丁、构建锁
-├── w7lab/server.py             llama-omni-server 生命周期、健康检查、日志采集
-├── w7lab/client.py             omni_init / prefill / decode SSE 客户端
 ├── w7lab/audio.py              16k 切片、TTS WAV 合并、重采样
 ├── w7lab/metrics.py            T2W 日志解析、延迟汇总、GPU/进程树采样
 ├── w7lab/demo.py               单工多轮对话编排与 dialogue 产物
@@ -140,6 +139,7 @@ modules/SpeechLLM/
 ├── w7lab/inputs.py             本地 TTS 生成 5 轮演示用户语音与脚本
 ├── w7lab/session.py            单工/双工会话、资源采样、结果写盘
 ├── w7lab/patches/              固定 commit 的最小源码补丁
+│   （客户端与服务生命周期在 rawpipe/services/omni_client.py、omni_server.py）
 ├── w7lab/report.py             延迟/资源报表、离线重生成
 ├── run_w5.py                   W5：prepare / run / report
 ├── run_w6.py                   W6：collect / report / all

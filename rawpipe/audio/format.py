@@ -149,6 +149,24 @@ def read_wav_16k_mono(path: str | Path) -> bytes:
     return x.astype(np.int16, copy=False).tobytes()
 
 
+def read_wav_mono16(path: str | Path) -> tuple[bytes, int]:
+    """读 WAV 并转成单声道 16bit PCM，保留原采样率。返回 (pcm, 采样率)。
+
+    支持 16bit 整数和 32bit 浮点；多声道取平均。端到端模型的 TTS 输出用它读帧。
+    """
+    tag, rate, channels, width, raw = _read_wav(path)
+    if tag == 1 and width == 2:
+        x = np.frombuffer(raw, np.int16).copy()
+    elif tag == 3 and width == 4:
+        x = (np.clip(np.frombuffer(raw, "<f4"), -1.0, 1.0) * 32767).round().astype(np.int16)
+    else:
+        kind = "浮点" if tag == 3 else "整数"
+        raise ValueError(f"{path}: 只支持 16bit 整数或 32bit 浮点，实际是 {width * 8}bit {kind}")
+    if channels > 1:
+        x = x.reshape(-1, channels).mean(axis=1).round().astype(np.int16)
+    return x.astype(np.int16, copy=False).tobytes(), rate
+
+
 class WaveWriter:
     """流式写 16bit 单声道 WAV。"""
 

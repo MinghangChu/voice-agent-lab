@@ -10,8 +10,9 @@ import importlib.util
 import os
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from ..companion.extract import MemoryExtractor
 from ..companion.persona import PersonaCatalog, PersonaError
@@ -20,6 +21,8 @@ from ..companion.store import MemoryStore, MemoryStoreError
 from ..core import model_dirs
 from ..core.config import ServicesConfig
 from ..dialog.agent import Agent
+from ..dialog.cascade import CascadeEngine
+from ..dialog.engine import TurnEngine
 from ..dialog.prompt import PromptSource, StaticPrompt
 from ..dialog.prompts import system_prompt
 from ..endpointing.eot import EOTModel
@@ -27,8 +30,7 @@ from ..endpointing.vad import VAD
 from .embeddings import TextEmbedder, fake_text_embedder
 from .emotion import EMOTION_MODELS, EmotionModel, FakeEmotionModel, HuggingFaceEmotionModel
 from .llm import LLM
-from .stt import STT, OfflineSTT
-from .tts import TTS, Backchannel, Filler
+from .tts import Backchannel, Filler
 
 DEFAULT_MODELS_DIR = "/root/autodl-tmp/voice-agent-models"
 
@@ -39,24 +41,16 @@ class ServiceSetupError(Exception):
 
 @dataclass
 class Services:
-    stt: STT                       # 流式识别
-    llm: LLM                       # 流式生成
-    tts: TTS                       # 语音合成
-    vad: VAD                       # 语音活动检测
-    two_pass: OfflineSTT | None = None     # 可选的离线识别
-    eot: EOTModel | None = None            # 可选的语义端点模型
-    agent: Agent = field(kw_only=True)     # 回复的编排：生成、执行工具调用
-    filler: Filler | None = None           # 调用工具期间播的一句话
-    prompt_source: PromptSource | None = field(default=None, kw_only=True)  # 静态提示词；陪伴场景由 Companion 提供
-    companion: CompanionBackend | None = field(default=None, kw_only=True)  # 陪伴场景的记忆库和人设
-    emotion: EmotionModel | None = field(default=None, kw_only=True)       # 陪伴场景的情绪分类器
-    backchannel: Backchannel | None = field(default=None, kw_only=True)    # 陪伴场景用户说话时的短附和
+    """一次会话用到的共享服务：端点检测和回合引擎。级联路线从 engine 访问具体组件。"""
 
-    def require_prompt_source(self) -> PromptSource:
-        """取静态提示词。陪伴场景没有它（由 Companion 按用户生成），不能走这里。"""
-        if self.prompt_source is None:
-            raise RuntimeError("这个 Services 没有静态提示词；陪伴场景要用 Companion 生成")
-        return self.prompt_source
+    vad: VAD
+    engine: TurnEngine
+    eot: EOTModel | None = None
+    backchannel: Backchannel | None = None        # 陪伴场景用户说话时的短附和（仅级联）
+
+    @property
+    def cascade(self) -> CascadeEngine | None:
+        return self.engine if isinstance(self.engine, CascadeEngine) else None
 
 
 def require_models(root: Path, *dirs: str) -> None:
@@ -284,14 +278,30 @@ def build_companion(config: ServicesConfig, llm: LLM, embedder: TextEmbedder,
 def open_prompt_source(services: Services, user_id: str,
                        persona_id: str | None = None) -> tuple[PromptSource, Companion | None]:
     """按场景打开一次会话的提示词来源；陪伴场景同时返回 Companion，用于会话结束整理记忆。"""
-    if services.companion is not None:
-        companion = services.companion.open(user_id, persona_id)
-        return companion, companion
-    return services.require_prompt_source(), None
+    cascade = services.cascade
+    if cascade is None:
+        raise ServiceSetupError("单工端到端路线没有提示词来源（只支持 chat 场景）")
+    if cascade.companion is not None:
+        companion = cascade.companion.open(user_id, persona_id)
+        return cast(PromptSource, companion), companion
+    return cascade.require_prompt_source(), None
 
 
 def build_services(config: ServicesConfig) -> Services:
     """建齐一次会话要用的服务。模型只加载一次，所有会话共用。"""
+    if config.route == "e2e-simplex":
+        if config.fake:
+            from .omni_engine import FakeOmniSimplexEngine
+            engine: TurnEngine = FakeOmniSimplexEngine()
+        else:
+            from .omni_engine import OmniError, OmniSimplexEngine
+            omni = OmniSimplexEngine(config.e2e, config.models_root)
+            try:
+                omni.start()
+            except OmniError as exc:
+                raise ServiceSetupError(str(exc)) from exc
+            engine = omni
+        return Services(vad=build_vad(config), engine=engine, eot=build_eot(config))
     llm = build_llm(config)
     tts = build_tts(config)
     companion: CompanionBackend | None = None
@@ -313,6 +323,8 @@ def build_services(config: ServicesConfig) -> Services:
         agent = Agent(llm)
         prompt_source = StaticPrompt(system_prompt(config.lang, config.long_replies, config.profile))
         filler = None
-    return Services(build_stt(config), llm, tts, build_vad(config), build_two_pass(config), build_eot(config),
-                    agent=agent, filler=filler, prompt_source=prompt_source, companion=companion,
-                    emotion=emotion, backchannel=backchannel)
+    engine = CascadeEngine(stt=build_stt(config), llm=llm, tts=tts, agent=agent,
+                           two_pass=build_two_pass(config), filler=filler, prompt_source=prompt_source,
+                           companion=companion, emotion=emotion,
+                           backchannel=backchannel)
+    return Services(vad=build_vad(config), engine=engine, eot=build_eot(config), backchannel=backchannel)

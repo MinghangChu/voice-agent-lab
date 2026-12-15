@@ -28,6 +28,7 @@ from rawpipe.services.factory import (
     resolve_tts_backend,
 )
 from rawpipe.services.llm import FakeLLM
+from rawpipe.services.omni_engine import FakeOmniSimplexEngine
 from rawpipe.services.stt import FakeSTT
 from rawpipe.services.tts import KOKORO_TORCH_MODEL, FakeTTS
 
@@ -48,22 +49,26 @@ def kokoro_module(monkeypatch):
 
 def test_fake_services_load_no_model(tmp_path):
     services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy"))
-    assert isinstance(services.stt, FakeSTT) and isinstance(services.llm, FakeLLM) and isinstance(services.tts, FakeTTS)
+    cascade = services.cascade
+    assert cascade is not None
+    assert isinstance(cascade.stt, FakeSTT) and isinstance(cascade.llm, FakeLLM) and isinstance(cascade.tts, FakeTTS)
     assert isinstance(services.vad, EnergyVAD)
-    assert services.two_pass is None and services.eot is None
-    assert isinstance(services.require_prompt_source(), StaticPrompt)
+    assert cascade.two_pass is None and services.eot is None
+    assert isinstance(cascade.require_prompt_source(), StaticPrompt)
 
 
 def test_fake_companion_services_use_an_in_memory_store(tmp_path):
     services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy", profile="companion"))
-    assert services.companion is not None and services.prompt_source is None
-    assert isinstance(services.emotion, FakeEmotionModel)
+    cascade = services.cascade
+    assert cascade is not None
+    assert cascade.companion is not None and cascade.prompt_source is None
+    assert isinstance(cascade.emotion, FakeEmotionModel)
     assert services.backchannel is not None
     prompt_source, companion = open_prompt_source(services, "u1")
     assert companion is not None and prompt_source is companion
     assert companion.persona.name == "小满"
     with pytest.raises(RuntimeError, match="Companion"):
-        services.require_prompt_source()
+        cascade.require_prompt_source()
 
 
 def test_emotion_model_can_be_disabled_or_reports_a_missing_directory(tmp_path):
@@ -174,3 +179,15 @@ def test_model_directories_match_the_download_script():
     spec.loader.exec_module(script)
     downloaded = {subdir for subdir, _ in script.GROUPS.values()}
     assert downloaded == set(model_dirs.all_directories())
+
+def test_e2e_route_fake_builds_fake_omni_engine(tmp_path):
+    services = build_services(ServicesConfig(models_root=tmp_path, fake=True, vad="energy", route="e2e-simplex"))
+    assert isinstance(services.engine, FakeOmniSimplexEngine)
+    assert services.cascade is None and services.engine.sample_rate == 24000
+    with pytest.raises(ServiceSetupError, match="没有提示词来源"):
+        open_prompt_source(services, "u1")
+
+
+def test_e2e_route_missing_server_files_is_reported(tmp_path):
+    with pytest.raises(ServiceSetupError, match="路线 2 缺文件"):
+        build_services(ServicesConfig(models_root=tmp_path, route="e2e-simplex"))

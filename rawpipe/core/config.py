@@ -156,6 +156,38 @@ class CompanionSettings(_Model):
         return os.path.expandvars(os.path.expanduser(value))
 
 
+class E2ESettings(_Model):
+    """路线 2（单工端到端）的 llama-omni-server 配置。
+
+    binary / source_dir / model_dir 不写时按 models_root 下的 w7 部署目录取。
+    默认配置是降显存档：ctx 2048 + LLM 最后 2 层（n_gpu_layers=34）放 CPU，TTS 和 token2wav
+    留在 GPU（实测 token2wav 放 CPU 时 RTF > 5、不可实时；TTS 层放 CPU 会拖慢首音和播放）。
+    实测与 VoxTurn（1.46GB）同卡无 OOM，首音约 1.5 秒；不开 VoxTurn 时可调高 n_gpu_layers。
+    """
+
+    binary: str | None = None
+    source_dir: str | None = None
+    model_dir: str | None = None
+    model_file: str = "MiniCPM-o-4_5-Q4_K_M.gguf"
+    ref_audio: str | None = None
+    ctx_size: int = Field(default=2048, ge=512)
+    n_gpu_layers: int = Field(default=34, ge=0)
+    tts_gpu_layers: int = Field(default=100, ge=0)
+    token2wav_device: Literal["gpu:0", "cpu"] = "gpu:0"
+    host: str = "127.0.0.1"
+    port: int = Field(default=0, ge=0, le=65535)
+    startup_timeout: float = Field(default=180.0, gt=0.0)
+    tts_timeout: float = Field(default=120.0, gt=0.0)
+    extra_args: list[str] = Field(default_factory=list)
+
+    @field_validator("binary", "source_dir", "model_dir", "ref_audio")
+    @classmethod
+    def _expand(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return os.path.expandvars(os.path.expanduser(value))
+
+
 class ServicesConfig(_Model):
     """构造一次会话的各项服务要用到的参数。
 
@@ -190,6 +222,8 @@ class ServicesConfig(_Model):
     eot_device       语义端点模型的推理设备
     eot_model_dir    VoxTurn 权重目录，相对模型根目录，也可以写绝对路径
     eot_backbone_dir VoxTurn 的骨干模型目录，相对模型根目录
+    route            路线：cascade 是级联链路（路线 1）；e2e-simplex 是单工端到端 + 外部端点（路线 2）
+    e2e              路线 2 的 llama-omni-server 配置
     """
 
     models_root: Path
@@ -219,11 +253,22 @@ class ServicesConfig(_Model):
     eot_device: Literal["cuda", "cpu"] = "cuda"
     eot_model_dir: str = "voxturn"
     eot_backbone_dir: str = "qwen3-asr-0.6b-hf"
+    route: Literal["cascade", "e2e-simplex"] = "cascade"
+    e2e: E2ESettings = Field(default_factory=E2ESettings)
 
     @field_validator("eot_model_dir", "eot_backbone_dir")
     @classmethod
     def _expand(cls, value: str) -> str:
         return os.path.expandvars(os.path.expanduser(value))
+
+    @model_validator(mode="after")
+    def _route_constraints(self) -> "ServicesConfig":
+        if self.route == "e2e-simplex":
+            if self.profile != "chat":
+                raise ValueError("路线 2（e2e-simplex）只支持 --profile chat")
+            if self.lang != "zh":
+                raise ValueError("路线 2（e2e-simplex）目前只支持中文")
+        return self
 
 
 # ---------------------------------------------------------------- YAML 配置文件
@@ -247,10 +292,29 @@ class ModelsConfig(_Section):
 class GeneralConfig(_Section):
     lang: Literal["zh", "en"] | None = Field(default=None, description="等价于 --lang")
     fake: bool | None = Field(default=None, description="等价于 --fake：用假服务，不加载模型")
+    route: Literal["cascade", "e2e-simplex"] | None = Field(
+        default=None, description="等价于 --route：cascade 级联链路，e2e-simplex 单工端到端 + 外部端点")
     profile: Literal["chat", "support", "companion"] | None = Field(
         default=None,
         description="等价于 --profile：chat 是通用聊天助手，support 是带工具和知识库的售后助手，"
                     "companion 是带人设和长期记忆的陪伴助手")
+
+
+class E2EConfig(_Section):
+    binary: str | None = Field(default=None, description="llama-omni-server 路径")
+    source_dir: str | None = Field(default=None, description="llama.cpp-omni 源码目录（服务工作目录）")
+    model_dir: str | None = Field(default=None, description="MiniCPM-o GGUF 目录")
+    model_file: str | None = Field(default=None, description="GGUF 主模型文件名")
+    ref_audio: str | None = Field(default=None, description="参考音色 WAV")
+    ctx_size: int | None = Field(default=None, ge=512, description="上下文长度（降显存档默认 2048）")
+    n_gpu_layers: int | None = Field(default=None, description="LLM GPU 层数")
+    tts_gpu_layers: int | None = Field(default=None, ge=0, description="TTS GPU 层数")
+    token2wav_device: Literal["gpu:0", "cpu"] | None = Field(default=None, description="token2wav 推理设备")
+    host: str | None = Field(default=None, description="服务监听地址")
+    port: int | None = Field(default=None, ge=0, le=65535, description="服务端口；0 表示自动挑空闲端口")
+    startup_timeout: float | None = Field(default=None, gt=0.0, description="启动健康检查超时（秒）")
+    tts_timeout: float | None = Field(default=None, gt=0.0, description="等待一段 TTS 音频的超时（秒）")
+    extra_args: list[str] | None = Field(default=None, description="额外传给 llama-omni-server 的参数")
 
 
 class ServerConfig(_Section):
@@ -382,6 +446,7 @@ class LLMConfig(_Section):
 class RawpipeConfig(_Section):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    e2e: E2EConfig = Field(default_factory=E2EConfig)
     general: GeneralConfig = Field(default_factory=GeneralConfig)
     endpoint: EndpointConfig = Field(default_factory=EndpointConfig)
     eot: EOTConfig = Field(default_factory=EOTConfig)
@@ -420,8 +485,10 @@ class RawpipeConfig(_Section):
         overrides.update(_renamed(self.endpoint, {"vad": "vad", "vad_threshold": "vad_threshold"}))
         if companion := self.companion.model_dump(exclude_unset=True):
             overrides["companion"] = companion
+        if e2e := self.e2e.model_dump(exclude_unset=True):
+            overrides["e2e"] = e2e
         for section, names in (
-            (self.general, {"lang": "lang", "fake": "fake", "profile": "profile"}),
+            (self.general, {"lang": "lang", "fake": "fake", "profile": "profile", "route": "route"}),
             (self.llm, {"backend": "llm_backend", "model_dir": "llm_model_dir", "python": "vllm_python",
                         "worker": "vllm_worker",
                         "max_model_len": "vllm_max_model_len",

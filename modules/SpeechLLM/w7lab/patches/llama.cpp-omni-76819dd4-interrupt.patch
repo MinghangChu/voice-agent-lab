@@ -1,0 +1,267 @@
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -288,6 +288,10 @@
+     // break_event: 打断当前生成，但保持会话活跃（用于双工模式的用户打断）
+     //              打断后可继续调用 prefill/decode
+     std::atomic<bool> break_event{false};
++
++    // 单工打断握手：打断请求后 TTS / T2W 线程各确认一次（break_ack 达到 2），
++    // 下一次 stream_decode 开始时清掉 break_event 并唤醒它们。
++    std::atomic<int> break_ack{0};
+     
+     // session_stop_event: 终止整个会话（预留，目前未使用）
+     //                     用于彻底关闭当前会话，需要重新 omni_init
+@@ -519,6 +523,9 @@
+ // 停止所有线程（在 join 之前调用）
+ void omni_stop_threads(struct omni_context * ctx_omni);
+ 
++// 请求打断当前单工生成：置 break_event 并唤醒 LLM / TTS / T2W 线程
++void omni_request_interrupt(struct omni_context * ctx_omni);
++
+ bool stream_prefill(struct omni_context * ctx_omni,
+                             std::string aud_fname,
+                             std::string img_fname = "",
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -4693,6 +4693,25 @@
+     print_with_timestamp("omni_stop_threads: stop signals sent\n");
+ }
+ 
++void omni_request_interrupt(struct omni_context * ctx_omni) {
++    if (ctx_omni == nullptr) {
++        return;
++    }
++    ctx_omni->break_ack.store(0);
++    ctx_omni->break_event.store(true);
++    if (ctx_omni->llm_thread_info) {
++        ctx_omni->llm_thread_info->cv.notify_all();
++    }
++    if (ctx_omni->tts_thread_info) {
++        ctx_omni->tts_thread_info->cv.notify_all();
++    }
++    if (ctx_omni->t2w_thread_info) {
++        ctx_omni->t2w_thread_info->cv.notify_all();
++    }
++    speek_cv.notify_all();
++    print_with_timestamp("omni_request_interrupt: break_event set\n");
++}
++
+ // Reset a context between backend-protocol sessions: end any duplex session,
+ // stop+join the LLM/TTS/token2wav worker threads and drain their queues, while
+ // keeping the loaded model alive so the next session can reuse this context.
+@@ -7010,12 +7029,23 @@
+             // 🔧 [多轮对话修复] 清理 TTS 累积状态，避免混淆
+             ctx_omni->tts_n_past_accumulated = 0;
+             ctx_omni->tts_all_generated_tokens.clear();
++            ctx_omni->tts_token_buffer.clear();
+             ctx_omni->tts_condition_saved = false;
++            // 单工打断：确认并等下一次 stream_decode 清掉 break_event（双工保持原行为）
++            if (!ctx_omni->duplex_mode) {
++                ctx_omni->break_ack.fetch_add(1);
++                if (ctx_omni->tts_thread_info) {
++                    std::unique_lock<std::mutex> lk(ctx_omni->tts_thread_info->mtx);
++                    ctx_omni->tts_thread_info->cv.wait(lk, [&] {
++                        return !tts_thread_running || !ctx_omni->break_event.load();
++                    });
++                }
++            }
+             // 不清除 break_event，让 T2W 线程也能检测到
+             continue;
+         }
+         
+-        // 🔧 [单工模式] break_event 被 T2W 线程清除后，重置标志位
++        // 🔧 [单工模式] break_event 被下一次 decode 清除后，重置标志位
+         if (break_round_incremented && !ctx_omni->break_event.load()) {
+             break_round_incremented = false;
+         }
+@@ -8669,13 +8699,15 @@
+     while (t2w_thread_running) {
+         // 检测打断事件
+         if (ctx_omni->break_event.load()) {
+-            std::lock_guard<std::mutex> lock(mtx);
++            std::unique_lock<std::mutex> lock(mtx);
+             while (!queue.empty()) {
+                 T2WOut *t2w_out = queue.front();
+                 queue.pop();
+                 delete t2w_out;
+             }
+-            ctx_omni->break_event = false;
++            if (ctx_omni->duplex_mode) {
++                ctx_omni->break_event = false;
++            }
+             token_buffer = {4218, 4218, 4218};
+             wav_idx = 0;
+             
+@@ -8691,11 +8723,15 @@
+             
+             // 重置 Python 缓存
+             reset_python_t2w_cache(ctx_omni);
++            if (!ctx_omni->duplex_mode) {
++                ctx_omni->break_ack.fetch_add(1);
++                cv.wait(lock, [&] { return !t2w_thread_running || !ctx_omni->break_event.load(); });
++            }
+             continue;
+         }
+         
+         std::unique_lock<std::mutex> lock(mtx);
+-        cv.wait(lock, [&] { return !queue.empty() || !t2w_thread_running; });
++        cv.wait(lock, [&] { return !queue.empty() || !t2w_thread_running || ctx_omni->break_event.load(); });
+         
+         if (!t2w_thread_running && queue.empty()) {
+             break;
+@@ -8957,14 +8993,16 @@
+     while (t2w_thread_running) {
+         // 🔧 [P0-打断检测] 检测 break_event 并清空队列
+         if (ctx_omni->break_event.load()) {
+-            std::lock_guard<std::mutex> lock(mtx);
++            std::unique_lock<std::mutex> lock(mtx);
+             while (!queue.empty()) {
+                 T2WOut *t2w_out = queue.front();
+                 queue.pop();
+                 delete t2w_out;
+             }
+-            // 重置 break_event 后继续等待新任务
+-            ctx_omni->break_event = false;
++            if (ctx_omni->duplex_mode) {
++                // 双工保持原行为：自己清掉 break_event
++                ctx_omni->break_event = false;
++            }
+             token_buffer = {4218, 4218, 4218};  // 重置 buffer
+             wav_idx = 0;  // 重置 wav index
+             
+@@ -8980,6 +9018,11 @@
+                 tts_wav_output_dir = get_wav_output_dir();
+                 print_with_timestamp("T2W线程: 打断后更新输出目录为 %s\n", tts_wav_output_dir.c_str());
+             }
++            if (!ctx_omni->duplex_mode) {
++                // 单工：确认并等下一次 stream_decode 清掉 break_event 再继续
++                ctx_omni->break_ack.fetch_add(1);
++                cv.wait(lock, [&] { return !t2w_thread_running || !ctx_omni->break_event.load(); });
++            }
+             continue;
+         }
+         
+@@ -9125,8 +9168,9 @@
+                                                   sample_rate, is_last_window);
+                     }
+ 
+-                    // Write WAV file
++                    // Write WAV file（先写临时文件再改名，客户端可以边生成边安全读取完整文件）
+                     std::string wav_path = tts_wav_output_dir + "/wav_" + std::to_string(ctx_omni->wav_turn_base + wav_idx) + ".wav";
++                    std::string wav_tmp_path = wav_path + ".tmp";
+                     
+                     const int16_t num_channels = 1;
+                     const int16_t bits_per_sample = 16;
+@@ -9144,7 +9188,7 @@
+                     uint32_t data_bytes = (uint32_t)(pcm.size() * sizeof(int16_t));
+                     uint32_t riff_size = 36u + data_bytes;
+                     
+-                    FILE* f_wav = fopen(wav_path.c_str(), "wb");
++                    FILE* f_wav = fopen(wav_tmp_path.c_str(), "wb");
+                     if (f_wav) {
+                         fwrite("RIFF", 1, 4, f_wav);
+                         fwrite(&riff_size, 4, 1, f_wav);
+@@ -9163,6 +9207,7 @@
+                         fwrite(&data_bytes, 4, 1, f_wav);
+                         fwrite(pcm.data(), 1, data_bytes, f_wav);
+                         fclose(f_wav);
++                        std::rename(wav_tmp_path.c_str(), wav_path.c_str());
+                         
+                         float audio_duration = chunk_wav.size() / (float)sample_rate;
+                         float rtf = (float)(t2w_ms / 1000.0) / audio_duration;
+@@ -10748,6 +10793,21 @@
+         ctx_omni->break_event.store(false);
+         print_with_timestamp("📍 stream_decode: reset break_event from true to false\n");
+     }
++    if (!ctx_omni->duplex_mode && ctx_omni->break_event.load()) {
++        // 单工打断：等 TTS / T2W 确认后清掉标志并唤醒它们
++        const int expected_ack = (ctx_omni->tts_thread_info ? 1 : 0) + (ctx_omni->t2w_thread_info ? 1 : 0);
++        for (int waited = 0; waited < 2000 && ctx_omni->break_ack.load() < expected_ack; waited += 10) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        if (ctx_omni->break_ack.load() < expected_ack) {
++            print_with_timestamp("stream_decode: 打断确认超时 (ack=%d/%d)\n",
++                                 ctx_omni->break_ack.load(), expected_ack);
++        }
++        ctx_omni->break_event.store(false);
++        if (ctx_omni->tts_thread_info) ctx_omni->tts_thread_info->cv.notify_all();
++        if (ctx_omni->t2w_thread_info) ctx_omni->t2w_thread_info->cv.notify_all();
++        print_with_timestamp("📍 stream_decode: reset break_event after simplex interrupt\n");
++    }
+     
+     // 🔧 [修复多轮对话] 清空上一轮的文本队列，重置状态标志
+     {
+@@ -11232,7 +11292,17 @@
+                 fflush(stdout);
+                 std::unique_lock<std::mutex> lock(ctx_omni->tts_thread_info->mtx);
+                 fflush(stdout);
+-                ctx_omni->tts_thread_info->cv.wait(lock, [&] { return ctx_omni->tts_thread_info->queue.size() < ctx_omni->tts_thread_info->MAX_QUEUE_SIZE; });
++                ctx_omni->tts_thread_info->cv.wait(lock, [&] {
++                    return ctx_omni->tts_thread_info->queue.size() < ctx_omni->tts_thread_info->MAX_QUEUE_SIZE
++                        || ctx_omni->break_event.load();
++                });
++                if (ctx_omni->break_event.load()) {
++                    // 打断时 TTS 线程会停住等下一轮 reset；这里不能卡在队列满的等待上
++                    delete llm_out;
++                    llm_out = nullptr;
++                    llm_finish = true;
++                    break;
++                }
+                 fflush(stdout);
+                 fflush(stdout);
+                 // 🔧 [关键修复 - 与 Python 对齐] 在双工模式下，LLM 始终推送数据到 TTS 队列
+--- a/tools/server/server-omni.cpp
++++ b/tools/server/server-omni.cpp
+@@ -86,6 +86,8 @@
+     omni_context * octx = nullptr;    // WS backend uses this as shared_octx
+     std::mutex octx_mutex;            // protects omni_context lifecycle + prefill/decode entry
+     SessionManager session_mgr;       // WS backend session management
++    // legacy HTTP 单会话的上下文指针：打断接口不能拿 octx_mutex（decode 期间一直被 worker 持有）
++    std::atomic<omni_context *> legacy_octx{nullptr};
+ };
+ 
+ int main(int argc, char ** argv) {
+@@ -206,6 +208,7 @@
+             if (state.octx) {
+                 omni_free(state.octx);
+                 state.octx = nullptr;
++                state.legacy_octx.store(nullptr);
+             }
+         }
+ 
+@@ -224,6 +227,7 @@
+         {
+             std::lock_guard<std::mutex> lock(state.octx_mutex);
+             state.octx = octx;
++            state.legacy_octx.store(octx);
+         }
+ 
+         res_ok(res, {{"success", true}});
+@@ -386,6 +390,19 @@
+         res_ok(res, {{"success", true}});
+     });
+ 
++    // POST /v1/stream/interrupt
++    // 让正在进行的单工生成停下（break_event）。不取 octx_mutex：SSE decode 的 worker 在整个
++    // stream_decode 期间都持有它，取锁会等生成结束，打断就失效了。
++    svr.Post("/v1/stream/interrupt", [&](const httplib::Request &, httplib::Response & res) {
++        omni_context * octx = state.legacy_octx.load();
++        if (octx == nullptr) {
++            res_error(res, format_error_response("omni context not initialized"));
++            return;
++        }
++        omni_request_interrupt(octx);
++        res_ok(res, {{"success", true}});
++    });
++
+     //
+     // Backend Protocol (WebSocket + HTTP unary)
+     //
+@@ -446,6 +463,7 @@
+         if (state.octx) {
+             omni_free(state.octx);
+             state.octx = nullptr;
++            state.legacy_octx.store(nullptr);
+         }
+     }
+     llama_backend_free();

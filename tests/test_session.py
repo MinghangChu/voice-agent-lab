@@ -15,9 +15,10 @@ from pydantic import BaseModel
 from rawpipe.audio.format import FRAME_BYTES, PLAY_FRAME_SEC, SAMPLE_RATE
 from rawpipe.core.config import BargeGuard, EOTPolicy, ProactiveSettings, SessionConfig
 from rawpipe.dialog.agent import Agent
+from rawpipe.dialog.cascade import PROACTIVE_PROMPT, CascadeEngine
 from rawpipe.dialog.conversation import Conversation
 from rawpipe.dialog.prompt import SpeechStyle, StaticPrompt, TurnPrompt
-from rawpipe.dialog.session import PROACTIVE_PROMPT, run_session
+from rawpipe.dialog.session import run_session
 from rawpipe.dialog.tools import Tool
 from rawpipe.endpointing.vad import FakeVAD
 from rawpipe.services.factory import Services
@@ -152,8 +153,9 @@ def go(source, segments, stt, llm, tts, sink, hook, guard=None, two_pass=None, e
         source = Src(source)
 
     async def main():
-        services = Services(stt, llm, tts, FakeVAD(segments), agent=Agent(llm, tools), two_pass=two_pass, eot=eot,
-                            filler=filler, backchannel=backchannel)
+        engine = CascadeEngine(stt=stt, llm=llm, tts=tts, agent=Agent(llm, tools), two_pass=two_pass,
+                               filler=filler, backchannel=backchannel)
+        services = Services(vad=FakeVAD(segments), engine=engine, eot=eot, backchannel=backchannel)
         config = SessionConfig(**{"min_silence_sec": 0.6, **config_kw})
         if guard is not None:
             config.guard = guard
@@ -483,8 +485,10 @@ def test_interrupt_stops_the_generation_thread():
     stt, tts = ScriptedSTT([TEXT1, TEXT2]), TaggedTTS()
     llm = ThreadLLM()
     async def main():
+        engine = CascadeEngine(stt=stt, llm=llm, tts=tts, agent=Agent(llm))
         records = await asyncio.wait_for(
-            run_session(Src(frames()), sink, Services(stt, llm, tts, FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]), agent=Agent(llm)),
+            run_session(Src(frames()), sink,
+                        Services(vad=FakeVAD([(0.0, 0.96), (start2, start2 + 0.64)]), engine=engine),
                         SessionConfig(min_silence_sec=0.6),
                         prompt_source=StaticPrompt("你是语音助手。"), on_event=hook), 5)
         return [r.events for r in records]
@@ -940,8 +944,8 @@ def test_eval_entry_points_pass_the_endpoint_model_and_language(tmp_path):
     eot = FakeEOT(0.9)
     stt, llm, tts = services([TEXT1], reply="好。")
     question = silence(0.5) + frame(3000) * nf(0.5) + frame(0) * nf(2.5)
-    services_ = Services(stt, llm, tts, FakeVAD([(0.5, 1.0)]), agent=Agent(llm), eot=eot,
-                         prompt_source=StaticPrompt("你是语音助手。"))
+    engine = CascadeEngine(stt=stt, llm=llm, tts=tts, agent=Agent(llm), prompt_source=StaticPrompt("你是语音助手。"))
+    services_ = Services(vad=FakeVAD([(0.5, 1.0)]), engine=engine, eot=eot)
     config = SessionConfig(lang="en", min_silence_sec=2.0, eot_policy=EOTPolicy(threshold=0.5))
 
     result = asyncio.run(evals.run_echo_control(services_, config, question, tmp_path, echo_db=None))

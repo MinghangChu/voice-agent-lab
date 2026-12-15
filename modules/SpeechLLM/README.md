@@ -1,6 +1,6 @@
-# SpeechLLM 实验：W5 audio tokenizer / W6 S2S 与全双工选型
+# SpeechLLM 实验：W5 audio tokenizer / W6 选型 / W7 端到端推理
 
-W5、W6 都不接入 `rawpipe/` 的会话链路，所有新代码都在本目录。
+W5、W6、W7 都不接入 `rawpipe/` 的会话链路，所有新代码都在本目录。
 
 - **W5**：离线对比四个开源 audio tokenizer 的重建质量、语义保留、码本使用和速度。
   - 实施计划：[docs/W5-实施步骤.md](../../docs/W5-实施步骤.md)
@@ -10,6 +10,50 @@ W5、W6 都不接入 `rawpipe/` 的会话链路，所有新代码都在本目录
   - 实施计划：[docs/W6-实施步骤.md](../../docs/W6-实施步骤.md)
   - 选型对比：[docs/W6-模型选型对比.md](../../docs/W6-模型选型对比.md)
   - 结果目录：[results/w6-20261214-1736/comparison.md](results/w6-20261214-1736/comparison.md)
+- **W7**：部署 MiniCPM-o 4.5 + llama.cpp-omni，跑通本地端到端语音对话并记录资源。
+  - 实施计划：[docs/W7-实施步骤.md](../../docs/W7-实施步骤.md)
+  - 实测记录：[docs/W7-端到端模型实测记录.md](../../docs/W7-端到端模型实测记录.md)
+  - 结果目录：[results/w7-20261214-192015/summary.md](results/w7-20261214-192015/summary.md)、
+    [results/w7-duplex-omni-20261214/summary.md](results/w7-duplex-omni-20261214/summary.md)
+
+## W7 端到端模型推理
+
+模型固定为 `openbmb/MiniCPM-o-4_5-gguf` Q4_K_M，推理栈固定 `tc-mb/llama.cpp-omni`
+commit `76819dd4`；权重、源码、构建产物在 `/root/autodl-tmp/voice-agent-models/w7/`，
+不进仓库。`build.py` 在编译前应用 `w7lab/patches/` 中针对该 commit 的最小源码补丁
+（编译错误、SSE 结束、SSE lambda 悬空捕获）。详细结论和边界见
+[W7 实测记录](../../docs/W7-端到端模型实测记录.md)。
+
+```bash
+source .venv/bin/activate
+export HF_ENDPOINT=https://hf-mirror.com
+python -m pytest modules/SpeechLLM/tests/test_w7_*.py -q
+
+python modules/SpeechLLM/run_w7.py doctor --strict
+python modules/SpeechLLM/run_w7.py fetch          # GGUF 走 ModelScope；源码走 GitHub
+python modules/SpeechLLM/run_w7.py build
+
+# 生成 5 轮演示用户语音（本地 Kokoro，输出到 out/w7/）并跑端到端对话
+python modules/SpeechLLM/run_w7.py make-inputs
+python modules/SpeechLLM/run_w7.py demo \
+  --script modules/SpeechLLM/out/w7/dialogue_zh.json \
+  --server-arg=--seed --server-arg=42
+
+# 全双工探测：audio-only（D0）与 full omni + 图像帧（D1）
+python modules/SpeechLLM/run_w7.py duplex-probe --mode audio \
+  --audio modules/SpeechLLM/out/w7/inputs/user_01.wav --silence 8
+python modules/SpeechLLM/run_w7.py duplex-probe --mode omni \
+  --case-prefix /root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni/tools/omni/assets/test_case/duplex_omni_test_case/duplex_omni_test_case_ \
+  --limit 36
+
+python modules/SpeechLLM/run_w7.py report --run-dir modules/SpeechLLM/results/w7-20261214-192015
+```
+
+- 单工结果：`results/w7-20261214-192015/`（5 轮客服对话）与
+  `results/w7-20261214-192041/`（FLEURS 真人语句 smoke）。
+- 双工探测：`results/w7-duplex-audio-20261214/`（audio-only，全 listen）与
+  `results/w7-duplex-omni-20261214/`（omni+视频帧，可说话）。
+- 测试音、`dialogue.wav`、`server.log` 在 `out/w7/`，不进仓库。
 
 ## W6 模型选型
 
@@ -83,10 +127,25 @@ modules/SpeechLLM/
 ├── w6lab/resources.py          权重显存下限与 A/B/C 本地分档
 ├── w6lab/score.py              硬门槛、加权评分、权重敏感性
 ├── w6lab/report.py             comparison.csv/md、candidates.jsonl、meta.json
+├── w7lab/manifest.py           模型/源码固定版本、文件 sha256、默认路径
+├── w7lab/download.py           ModelScope/hf-mirror 续传下载与锁文件
+├── w7lab/source.py             源码包安全解包与版本锁
+├── w7lab/build.py              cmake CUDA 构建、源码补丁、构建锁
+├── w7lab/server.py             llama-omni-server 生命周期、健康检查、日志采集
+├── w7lab/client.py             omni_init / prefill / decode SSE 客户端
+├── w7lab/audio.py              16k 切片、TTS WAV 合并、重采样
+├── w7lab/metrics.py            T2W 日志解析、延迟汇总、GPU/进程树采样
+├── w7lab/demo.py               单工多轮对话编排与 dialogue 产物
+├── w7lab/duplex.py             双工探测输入切片与 speak/listen 分类
+├── w7lab/inputs.py             本地 TTS 生成 5 轮演示用户语音与脚本
+├── w7lab/session.py            单工/双工会话、资源采样、结果写盘
+├── w7lab/patches/              固定 commit 的最小源码补丁
+├── w7lab/report.py             延迟/资源报表、离线重生成
 ├── run_w5.py                   W5：prepare / run / report
 ├── run_w6.py                   W6：collect / report / all
+├── run_w7.py                   W7：doctor/fetch/build/serve/smoke/demo/duplex-probe/report/all
 ├── download_models.py          W5 权重与 WavTokenizer 官方代码
-├── tests/                      单元测试（模型无关、W6 不联网）
+├── tests/                      单元测试（模型无关、W7 不联网/不加载模型）
 ├── results/                    最终运行产物（提交，不含音频/权重）
 └── out/                        中间产物（gitignore）
 ```

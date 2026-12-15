@@ -1,0 +1,175 @@
+{
+  "command": [
+    "modules/SpeechLLM/run_w7.py",
+    "demo",
+    "--script",
+    "modules/SpeechLLM/out/w7/dialogue_zh.json",
+    "--server-arg=--seed",
+    "--server-arg=42",
+    "--startup-timeout",
+    "300",
+    "--tts-timeout",
+    "180"
+  ],
+  "git_commit": "245e83b",
+  "environment": {
+    "python": "3.10.8",
+    "platform": "Linux-5.4.0-182-generic-x86_64-with-glibc2.35",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 2080 Ti",
+      "memory_total_mib": 11264,
+      "memory_used_mib": 1
+    },
+    "cmake": "cmake version 3.22.1",
+    "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver",
+    "g++": "g++ (Ubuntu 11.3.0-1ubuntu1~22.04) 11.3.0"
+  },
+  "models_lock": {
+    "artifact": "minicpm-o-4.5-gguf",
+    "repo_id": "openbmb/MiniCPM-o-4_5-gguf",
+    "revision": "47eeee5b877167846601d816a192f9a2ee62fc25",
+    "source": "modelscope",
+    "downloaded_at": "2026-12-14T10:54:59Z",
+    "files": [
+      {
+        "path": "MiniCPM-o-4_5-Q4_K_M.gguf",
+        "size": 5026714400,
+        "sha256": "1237a97ee081b8abebc47aa7dad565701e8f5f904cdc92f6723ac4281bbc0932"
+      },
+      {
+        "path": "audio/MiniCPM-o-4_5-audio-F16.gguf",
+        "size": 660167904,
+        "sha256": "d5b188ac7feaf98e17175c3f9bd14bf269301bfd187439fdaa3e3a494fc32ef7"
+      },
+      {
+        "path": "token2wav-gguf/encoder.gguf",
+        "size": 151339008,
+        "sha256": "7f8d265da594eaf5e1de2db8f5f1867dbcb0bb75ef5878fadf2952347116f4d0"
+      },
+      {
+        "path": "token2wav-gguf/flow_extra.gguf",
+        "size": 13663328,
+        "sha256": "c67611aa7d02500fe395a7798bf0bfdfb55c74d37ba93934ca74d82b4e63f78d"
+      },
+      {
+        "path": "token2wav-gguf/flow_matching.gguf",
+        "size": 458250240,
+        "sha256": "eda6069f3edeb5dd3a87fbf2aedb2ddd1b46f3273926c4fcf09b24476a39cab8"
+      },
+      {
+        "path": "token2wav-gguf/hifigan2.gguf",
+        "size": 83242816,
+        "sha256": "1b8b3bf5d8d3066aeee4324fdcdd41aefce170d0ee907645858de408d82835c2"
+      },
+      {
+        "path": "token2wav-gguf/prompt_cache.gguf",
+        "size": 211613152,
+        "sha256": "81fe6f541ebe0b67db06a1e395df928da47991dc9637c2cf47d6c59d5b979f2c"
+      },
+      {
+        "path": "tts/MiniCPM-o-4_5-projector-F16.gguf",
+        "size": 14948640,
+        "sha256": "4b1b5b377358a5e594a304ff6ea5d52df606a9ba7d886c4299d232f0c67dd1fd"
+      },
+      {
+        "path": "tts/MiniCPM-o-4_5-tts-F16.gguf",
+        "size": 1157244416,
+        "sha256": "c7be3748a863dd6966ae7eed42600b7f41ca67affb03729ff245247f0e5ea088"
+      },
+      {
+        "path": "vision/MiniCPM-o-4_5-vision-F16.gguf",
+        "size": 1095113184,
+        "sha256": "1453678cc4e4fe18de241952962e234f265cb8dda780773526103ab8ba82f421"
+      }
+    ]
+  },
+  "build_lock": {
+    "built_at": "2026-12-14T11:10:20Z",
+    "source_dir": "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni",
+    "source_commit": "76819dd4b11132bc73cb0a5c0855571a6ea3999f",
+    "build_dir": "/root/autodl-tmp/voice-agent-models/w7/build",
+    "cuda": true,
+    "cuda_architectures": "75",
+    "jobs": 96,
+    "configure": [
+      "cmake",
+      "-S",
+      "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni",
+      "-B",
+      "/root/autodl-tmp/voice-agent-models/w7/build",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DGGML_CUDA=ON",
+      "-DCMAKE_CUDA_ARCHITECTURES=75"
+    ],
+    "build": [
+      "cmake",
+      "--build",
+      "/root/autodl-tmp/voice-agent-models/w7/build",
+      "--config",
+      "Release",
+      "--target",
+      "llama-omni-server",
+      "llama-omni-cli",
+      "-j",
+      "96"
+    ],
+    "patches": [
+      "llama.cpp-omni-76819dd4-sse-capture.patch",
+      "llama.cpp-omni-76819dd4-sse.patch",
+      "llama.cpp-omni-76819dd4.patch"
+    ],
+    "toolchain": {
+      "cmake": "cmake version 3.22.1",
+      "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver",
+      "g++": "g++ (Ubuntu 11.3.0-1ubuntu1~22.04) 11.3.0"
+    }
+  },
+  "model": "MiniCPM-o 4.5 Q4_K_M",
+  "model_revision": "47eeee5b877167846601d816a192f9a2ee62fc25",
+  "source_commit": "76819dd4b11132bc73cb0a5c0855571a6ea3999f",
+  "started_at": "2026-12-14T11:20:15Z",
+  "finished_at": "2026-12-14T11:20:29Z",
+  "model_load_sec": 5.11009243875742,
+  "audio_dir": "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-20261214-192015",
+  "run_dir": "/root/projects/voice-agent-lab/modules/SpeechLLM/results/w7-20261214-192015",
+  "reference_audio": "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni/tools/omni/assets/default_ref_audio/default_ref_audio.wav",
+  "server": {
+    "command": [
+      "/root/autodl-tmp/voice-agent-models/w7/build/bin/llama-omni-server",
+      "--model",
+      "/root/autodl-tmp/voice-agent-models/w7/models/MiniCPM-o-4_5-Q4_K_M.gguf",
+      "-ngl",
+      "99",
+      "--ctx-size",
+      "4096",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "57929",
+      "--seed",
+      "42"
+    ],
+    "log": "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-20261214-192015/server.log",
+    "port": 57929
+  },
+  "session": {
+    "media_type": 1,
+    "duplex_mode": false,
+    "use_tts": true,
+    "ctx_size": 4096,
+    "n_gpu_layers": 99,
+    "tts_gpu_layers": 100,
+    "token2wav_device": "gpu:0"
+  },
+  "generated_at": "2026-12-14T11:20:29Z",
+  "summary": {
+    "turn_count": 5,
+    "first_audio_ms_min": 557.0002235174179,
+    "first_audio_ms_mean": 613.200211596489,
+    "first_audio_ms_max": 724.0001266598701,
+    "last_audio_ms_mean": 1668.200211596489,
+    "tts_rtf_mean": 0.103112459555781,
+    "gpu_mem_peak_mib": 9739,
+    "process_cpu_peak_pct": 188.44788339433293
+  }
+}

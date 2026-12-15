@@ -1,0 +1,450 @@
+{
+  "meta": {
+    "command": [
+      "modules/SpeechLLM/run_w7.py",
+      "duplex-probe",
+      "--mode",
+      "omni",
+      "--case-prefix",
+      "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni/tools/omni/assets/test_case/duplex_omni_test_case/duplex_omni_test_case_",
+      "--limit",
+      "36",
+      "--run-dir",
+      "modules/SpeechLLM/results/w7-duplex-omni-20261214",
+      "--audio-dir",
+      "modules/SpeechLLM/out/w7/w7-duplex-omni-20261214"
+    ],
+    "git_commit": "245e83b",
+    "environment": {
+      "python": "3.10.8",
+      "platform": "Linux-5.4.0-182-generic-x86_64-with-glibc2.35",
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 2080 Ti",
+        "memory_total_mib": 11264,
+        "memory_used_mib": 1
+      },
+      "cmake": "cmake version 3.22.1",
+      "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver",
+      "g++": "g++ (Ubuntu 11.3.0-1ubuntu1~22.04) 11.3.0"
+    },
+    "models_lock": {
+      "artifact": "minicpm-o-4.5-gguf",
+      "repo_id": "openbmb/MiniCPM-o-4_5-gguf",
+      "revision": "47eeee5b877167846601d816a192f9a2ee62fc25",
+      "source": "modelscope",
+      "downloaded_at": "2026-12-14T10:54:59Z",
+      "files": [
+        {
+          "path": "MiniCPM-o-4_5-Q4_K_M.gguf",
+          "size": 5026714400,
+          "sha256": "1237a97ee081b8abebc47aa7dad565701e8f5f904cdc92f6723ac4281bbc0932"
+        },
+        {
+          "path": "audio/MiniCPM-o-4_5-audio-F16.gguf",
+          "size": 660167904,
+          "sha256": "d5b188ac7feaf98e17175c3f9bd14bf269301bfd187439fdaa3e3a494fc32ef7"
+        },
+        {
+          "path": "token2wav-gguf/encoder.gguf",
+          "size": 151339008,
+          "sha256": "7f8d265da594eaf5e1de2db8f5f1867dbcb0bb75ef5878fadf2952347116f4d0"
+        },
+        {
+          "path": "token2wav-gguf/flow_extra.gguf",
+          "size": 13663328,
+          "sha256": "c67611aa7d02500fe395a7798bf0bfdfb55c74d37ba93934ca74d82b4e63f78d"
+        },
+        {
+          "path": "token2wav-gguf/flow_matching.gguf",
+          "size": 458250240,
+          "sha256": "eda6069f3edeb5dd3a87fbf2aedb2ddd1b46f3273926c4fcf09b24476a39cab8"
+        },
+        {
+          "path": "token2wav-gguf/hifigan2.gguf",
+          "size": 83242816,
+          "sha256": "1b8b3bf5d8d3066aeee4324fdcdd41aefce170d0ee907645858de408d82835c2"
+        },
+        {
+          "path": "token2wav-gguf/prompt_cache.gguf",
+          "size": 211613152,
+          "sha256": "81fe6f541ebe0b67db06a1e395df928da47991dc9637c2cf47d6c59d5b979f2c"
+        },
+        {
+          "path": "tts/MiniCPM-o-4_5-projector-F16.gguf",
+          "size": 14948640,
+          "sha256": "4b1b5b377358a5e594a304ff6ea5d52df606a9ba7d886c4299d232f0c67dd1fd"
+        },
+        {
+          "path": "tts/MiniCPM-o-4_5-tts-F16.gguf",
+          "size": 1157244416,
+          "sha256": "c7be3748a863dd6966ae7eed42600b7f41ca67affb03729ff245247f0e5ea088"
+        },
+        {
+          "path": "vision/MiniCPM-o-4_5-vision-F16.gguf",
+          "size": 1095113184,
+          "sha256": "1453678cc4e4fe18de241952962e234f265cb8dda780773526103ab8ba82f421"
+        }
+      ]
+    },
+    "build_lock": {
+      "built_at": "2026-12-14T11:10:20Z",
+      "source_dir": "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni",
+      "source_commit": "76819dd4b11132bc73cb0a5c0855571a6ea3999f",
+      "build_dir": "/root/autodl-tmp/voice-agent-models/w7/build",
+      "cuda": true,
+      "cuda_architectures": "75",
+      "jobs": 96,
+      "configure": [
+        "cmake",
+        "-S",
+        "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni",
+        "-B",
+        "/root/autodl-tmp/voice-agent-models/w7/build",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_CUDA=ON",
+        "-DCMAKE_CUDA_ARCHITECTURES=75"
+      ],
+      "build": [
+        "cmake",
+        "--build",
+        "/root/autodl-tmp/voice-agent-models/w7/build",
+        "--config",
+        "Release",
+        "--target",
+        "llama-omni-server",
+        "llama-omni-cli",
+        "-j",
+        "96"
+      ],
+      "patches": [
+        "llama.cpp-omni-76819dd4-sse-capture.patch",
+        "llama.cpp-omni-76819dd4-sse.patch",
+        "llama.cpp-omni-76819dd4.patch"
+      ],
+      "toolchain": {
+        "cmake": "cmake version 3.22.1",
+        "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver",
+        "g++": "g++ (Ubuntu 11.3.0-1ubuntu1~22.04) 11.3.0"
+      }
+    },
+    "model": "MiniCPM-o 4.5 Q4_K_M",
+    "model_revision": "47eeee5b877167846601d816a192f9a2ee62fc25",
+    "source_commit": "76819dd4b11132bc73cb0a5c0855571a6ea3999f",
+    "started_at": "2026-12-14T11:18:50Z",
+    "finished_at": "2026-12-14T11:19:10Z",
+    "model_load_sec": 9.582430824637413,
+    "audio_dir": "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214",
+    "run_dir": "/root/projects/voice-agent-lab/modules/SpeechLLM/results/w7-duplex-omni-20261214",
+    "reference_audio": "/root/autodl-tmp/voice-agent-models/w7/src/llama.cpp-omni/tools/omni/assets/default_ref_audio/default_ref_audio.wav",
+    "server": {
+      "command": [
+        "/root/autodl-tmp/voice-agent-models/w7/build/bin/llama-omni-server",
+        "--model",
+        "/root/autodl-tmp/voice-agent-models/w7/models/MiniCPM-o-4_5-Q4_K_M.gguf",
+        "-ngl",
+        "99",
+        "--ctx-size",
+        "4096",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "46057"
+      ],
+      "log": "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server.log",
+      "port": 46057
+    },
+    "session": {
+      "media_type": 2,
+      "duplex_mode": true,
+      "use_tts": true,
+      "ctx_size": 4096,
+      "n_gpu_layers": 99,
+      "tts_gpu_layers": 100,
+      "token2wav_device": "gpu:0"
+    },
+    "duplex": {
+      "chunks": 36,
+      "speak_chunks": 8,
+      "listen_chunks": 28,
+      "tts_wav_count": 11
+    },
+    "generated_at": "2026-12-14T11:19:10Z"
+  },
+  "resources": {
+    "sample_count": 162,
+    "gpu_mem_peak_mib": 10461,
+    "gpu_mem_mean_mib": 9098.839506172839,
+    "gpu_util_peak_pct": 91,
+    "gpu_util_mean_pct": 40.30246913580247,
+    "process_cpu_peak_pct": 325.09009310408976,
+    "process_cpu_mean_pct": 119.14123280940889,
+    "process_rss_peak_mib": 7247.4453125
+  },
+  "chunks": [
+    {
+      "index": 1,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.28732091188430786
+    },
+    {
+      "index": 2,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.19738733023405075
+    },
+    {
+      "index": 3,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.17381500452756882
+    },
+    {
+      "index": 4,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.17604392766952515
+    },
+    {
+      "index": 5,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.17717404663562775
+    },
+    {
+      "index": 6,
+      "speak": true,
+      "listen": false,
+      "text": "没问题。",
+      "decode_sec": 0.20961861312389374
+    },
+    {
+      "index": 7,
+      "speak": true,
+      "listen": false,
+      "text": "现在电梯",
+      "decode_sec": 0.23584360629320145
+    },
+    {
+      "index": 8,
+      "speak": true,
+      "listen": false,
+      "text": "上到24楼",
+      "decode_sec": 0.2889581173658371
+    },
+    {
+      "index": 9,
+      "speak": true,
+      "listen": false,
+      "text": "了。",
+      "decode_sec": 0.32593482732772827
+    },
+    {
+      "index": 10,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.35120101273059845
+    },
+    {
+      "index": 11,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.3489926978945732
+    },
+    {
+      "index": 12,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.21658703684806824
+    },
+    {
+      "index": 13,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.22020024806261063
+    },
+    {
+      "index": 14,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.20156806707382202
+    },
+    {
+      "index": 15,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18509328365325928
+    },
+    {
+      "index": 16,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18434693664312363
+    },
+    {
+      "index": 17,
+      "speak": true,
+      "listen": false,
+      "text": "24楼到",
+      "decode_sec": 0.24410083144903183
+    },
+    {
+      "index": 18,
+      "speak": true,
+      "listen": false,
+      "text": "了。",
+      "decode_sec": 0.2544519454240799
+    },
+    {
+      "index": 19,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.1982131525874138
+    },
+    {
+      "index": 20,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.3447457402944565
+    },
+    {
+      "index": 21,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.2158789336681366
+    },
+    {
+      "index": 22,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.20976871997117996
+    },
+    {
+      "index": 23,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.1856176108121872
+    },
+    {
+      "index": 24,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18596570938825607
+    },
+    {
+      "index": 25,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18737903237342834
+    },
+    {
+      "index": 26,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18745724111795425
+    },
+    {
+      "index": 27,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18874309957027435
+    },
+    {
+      "index": 28,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.19200902432203293
+    },
+    {
+      "index": 29,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18935899436473846
+    },
+    {
+      "index": 30,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.19082752615213394
+    },
+    {
+      "index": 31,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.18980007618665695
+    },
+    {
+      "index": 32,
+      "speak": true,
+      "listen": false,
+      "text": "刚才电梯门是",
+      "decode_sec": 0.2526131644845009
+    },
+    {
+      "index": 33,
+      "speak": true,
+      "listen": false,
+      "text": "开着的。",
+      "decode_sec": 0.2751457840204239
+    },
+    {
+      "index": 34,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.21718869358301163
+    },
+    {
+      "index": 35,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.2956702411174774
+    },
+    {
+      "index": 36,
+      "speak": false,
+      "listen": true,
+      "text": "",
+      "decode_sec": 0.220994733273983
+    }
+  ],
+  "tts_wavs": [
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_0.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_1.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_2.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_3.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_4.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_5.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_6.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_7.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_8.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_9.wav",
+    "/root/projects/voice-agent-lab/modules/SpeechLLM/out/w7/w7-duplex-omni-20261214/server_output/tts_wav/wav_10.wav"
+  ]
+}

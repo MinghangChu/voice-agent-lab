@@ -1,0 +1,2 @@
+sample_count,gpu_mem_peak_mib,gpu_mem_mean_mib,gpu_util_peak_pct,gpu_util_mean_pct,process_cpu_peak_pct,process_cpu_mean_pct,process_rss_peak_mib
+162,10461,9098.839506172839,91,40.30246913580247,325.09009310408976,119.14123280940889,7247.4453125

@@ -1,0 +1,11 @@
+--- a/tools/server/server-omni.cpp
++++ b/tools/server/server-omni.cpp
+@@ -312,7 +312,7 @@
+ 
+         // SSE streaming
+         res.set_chunked_content_provider("text/event-stream",
+-            [&](size_t, httplib::DataSink & sink) -> bool {
++            [&, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
+                 // reset state
+                 {
+                     std::lock_guard<std::mutex> lock(state.octx->text_mtx);

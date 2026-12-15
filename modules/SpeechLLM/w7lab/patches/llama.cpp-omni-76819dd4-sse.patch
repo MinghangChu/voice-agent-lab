@@ -1,0 +1,13 @@
+--- a/tools/server/server-omni.cpp
++++ b/tools/server/server-omni.cpp
+@@ -360,9 +360,10 @@
+                 if (worker.joinable()) worker.join();
+ 
+                 // send done
+                 static const std::string ev_done = "data: [DONE]\n\n";
+                 sink.write(ev_done.data(), ev_done.size());
++                sink.done();
+                 return true;
+             });
+     });
+ 

@@ -2,3 +2,5 @@
 pystoi==0.4.1
 torchaudio==2.7.1
 einops==0.8.2
+# W7 额外依赖：采样 llama-omni-server 进程树 CPU/RSS。
+psutil==7.2.2

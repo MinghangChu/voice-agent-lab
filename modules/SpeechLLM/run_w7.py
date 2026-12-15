@@ -4,7 +4,9 @@
     python modules/SpeechLLM/run_w7.py doctor
     python modules/SpeechLLM/run_w7.py fetch
     python modules/SpeechLLM/run_w7.py build
-    python modules/SpeechLLM/run_w7.py demo --script modules/SpeechLLM/w7lab/fixtures/dialogue_zh.json
+    python modules/SpeechLLM/run_w7.py make-inputs
+    python modules/SpeechLLM/run_w7.py demo --script modules/SpeechLLM/out/w7/dialogue_zh.json
+    python modules/SpeechLLM/run_w7.py duplex-probe --mode audio --audio <wav>
     python modules/SpeechLLM/run_w7.py report --run-dir modules/SpeechLLM/results/w7-<时间戳>
 
 脚本格式（`--script`）：

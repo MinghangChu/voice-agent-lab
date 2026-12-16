@@ -8,16 +8,17 @@
 
 **暂不接入情感 TTS，保留 Kokoro v1.1-zh。**
 
-本次实测的 `CosyVoice-300M-Instruct` 显存峰值约 2.7GB（reserved 3.06GB，GPU 内存分配口径），
-替换 Kokoro（约 0.6GB）后演示链路会超出 11GB 预算；同时流式首包 2.7–3.7 秒、RTF 约 1.0，
-即使考虑本次测量时同机 W9 对比任务占用了一部分 GPU 的影响，也达不到首包 <500ms、RTF <0.5 的门槛。
-无竞争条件下的同系列 CosyVoice3-0.5B 实测也是 RTF 0.72–0.99、首包 1.8–3.6 秒
-（见 [CosyVoice3-0.5B-本地试跑](CosyVoice3-0.5B-本地试跑.md)），验证了这类 LLM 自回归 TTS 在 2080 Ti 上
+本次在 2080 Ti 上实测的 `CosyVoice-300M-Instruct` 显存峰值约 2.69GB allocated / 2.98GB reserved
+（GPU 内存分配口径），替换 Kokoro（约 0.6GB）后演示链路会超出 11GB 预算；流式首包 2.46–3.45 秒、
+RTF 1.00–1.32，也远达不到首包 <500ms、RTF <0.5 的门槛。
+同系列 CosyVoice3-0.5B 的实测也是 RTF 0.72–0.99、首包 1.8–3.6 秒
+（见 [CosyVoice3-0.5B-本地试跑](CosyVoice3-0.5B-本地试跑.md)），说明这类 LLM 自回归 TTS 在 2080 Ti 上
 不具备实时替换 Kokoro 的条件。
 
-情绪指令方面，`CosyVoice-300M-Instruct` 对语速指令有效（同一 15 字句子：慢速 7.35s，快速 3.47s），
-但情绪指令用同一套 `emotion2vec` 检查时不稳定：中性/伤心/生气指令大多被判为 `angry`，
-开心指令被判为 `neutral`；内容合成也有慢速重复尾句（CER 53.8%）等不稳定情况。
+情绪指令方面，`CosyVoice-300M-Instruct` 对情绪和语速指令都不稳定：两次实测中语速指令的时长关系
+不一致（一次慢 7.35s / 快 3.47s，另一次慢 3.19s / 快 6.95s 且快速样本重复）；情绪指令用同一套
+`emotion2vec` 检查时，中性/生气指令被判为 `angry`，开心/伤心指令被判为 `neutral`；
+内容合成也出现重复和指令前缀泄漏（见下）。
 
 => 当前硬件预算下不进入正式链路。等换卡（显存 >=16GB 或更强 GPU）或找到更轻的流式情感 TTS 再重新评估。
 
@@ -38,23 +39,23 @@ pipeline 复用 `/root/autodl-tmp/cosyvoice-src` 和 `/root/cosy-env`。
 试听与完整数据：`modules/tts/out/expressive_tts/cosyvoice300m-instruct/`（`index.html`、`manifest.json`、18 个 WAV）。
 探针脚本：`modules/tts/expressive_tts_probe.py`、`modules/tts/expressive_tts_eval.py`。
 
-> 测量说明：本次运行期间同机另一个 W9 对比任务占用了约 8.8GiB GPU，时序结果受 GPU 争用影响，
-> 是偏保守的值；显存（PyTorch 分配）和音频内容/情绪评估不受该争用影响的结论仍成立。
+> 测量说明：2026-12-16 在空闲 2080 Ti 上重跑（此前有一次运行与 W9 对比任务共用 GPU，本次结果以空闲 GPU 为准）。
 
 ### 资源与延迟
 
 | 项 | 结果 |
 |---|---|
-| 加载耗时 | 10.3–10.6s |
+| 加载耗时 | 10.8s |
 | 采样率 | 22050Hz（与现有链路的 24kHz 不同，接入需重采样） |
 | 加载后 PyTorch 显存 | 1.75GB（预热后 1.87GB） |
-| 峰值显存 | allocated 2.69GB / reserved 3.06GB |
-| 非流式（整句）总计 | 2.39–6.19s / 句；RTF 0.84–1.19 |
-| 流式首块 | 2.71–3.68s / 句；RTF 1.06–1.37 |
+| 峰值显存 | allocated 2.685GB / reserved 2.976GB |
+| 非流式（整句）总计 | 2.60–5.98s / 句；RTF 0.84–1.29 |
+| 流式首块 | 2.46–3.45s / 句；RTF 1.00–1.32 |
 | Kokoro v1.1-zh 对照 | 整句 110–125ms / 句；RTF 0.022–0.033；显存约 0.6GB（`modules/tts/out/kokoro-v11/manifest.json`） |
 
-流式模式下还有内容不稳定：18 条里 3 条 CER > 10%（开心流式 CER 292% 出现重复、快速流式 CER 162%、
-方案句流式 CER 71%），非流式内容 3 句 CER 为 0%、5%、0%。
+内容稳定性：非流式 9 条里有 3 条 CER 超过 5%（生气 7.7%、快速 231%、方案句 78.6%），
+方案句开头漏出了英文指令「you are hope assistant…」；流式也有重复（慢速 CER 277%）。
+18 条里 CER > 10% 的共 5 条。
 
 ### 情绪/语速指令效果
 
@@ -64,17 +65,17 @@ pipeline 复用 `/root/autodl-tmp/cosyvoice-src` 和 `/root/cosy-env`。
 | 指令 | 音频时长 | SenseVoice CER | emotion2vec 结果 |
 |---|---:|---:|---|
 | 平静 | 2.55s | 0% | angry 1.00 |
-| 非常开心 | 3.03s | 0% | neutral 0.67 / happy 0.33 |
-| 非常伤心 | 4.44s | 15.4%（句首多出语气词） | angry 1.00 |
-| 非常生气 | 2.14s | 0% | angry 1.00 |
+| 非常开心 | 3.33s | 0% | neutral 1.00 |
+| 非常伤心 | 2.53s | 0% | neutral 0.99 |
+| 非常生气 | 4.25s | 7.7% | angry 1.00 |
 
-同一句 15 字「别担心，慢慢来，我会一直陪着你。」：慢速指令 7.35s、快速指令 3.47s、快速 CER 0%，
-但慢速合成重复了尾句「我会一直陪着你。」（CER 53.8%）。语速可控，情绪音色控制不稳定。
+同一句 15 字「别担心，慢慢来，我会一直陪着你。」：慢速指令 3.19s（CER 0%）、
+快速指令 6.95s（CER 231%，输出重复）。语速和情绪音色控制都不稳定，不能直接绑定情绪策略。
 
 ### 共驻与工程代价
 
 - 11GB 卡实际可用约 10.75GiB。当前 demo 配置约 9.3GB（含 Kokoro 约 0.6GB）；
-  把 Kokoro 换成该模型净增约 2.1–2.5GB，合计超过 11GB；即使把 vLLM 的
+  把 Kokoro 换成该模型净增约 2.1–2.4GB，合计超过 11GB；即使把 vLLM 的
   `gpu_memory_utilization` 从 0.6 下调，也会压缩 LLM KV 缓存且余量很小。
 - 输出 22050Hz，和现有 24kHz 下行/浏览器 `AudioContext({sampleRate: 24000})` 不一致，需要重采样
   或改网页采样率；项目现有 `rawpipe/audio/format.py` 的多相 FIR 重采样不适合 22050↔24000

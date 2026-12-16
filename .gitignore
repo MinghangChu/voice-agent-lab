@@ -11,3 +11,6 @@ data/bargein/
 data/companion/*.db
 data/companion/*.db-*
 modules/SpeechLLM/out/
+
+modules/tts/out/
+/voice-agent-evals

@@ -2,8 +2,8 @@
 
 状态：**已完成**（2026-12-15）。对应计划表 W9（02/01–02/07，约 8 小时）。
 执行计划：[W9 实施步骤](W9-实施步骤.md) · 方案与指标定义：
-[voice-agent-evals/docs/W9-对比方案.md](/root/autodl-tmp/voice-agent-evals/docs/W9-对比方案.md) ·
-原始结果：[runs/e2e/w9/w9-20261215](/root/autodl-tmp/voice-agent-evals/runs/e2e/w9/w9-20261215/report.md)
+`voice-agent-evals/docs/W9-对比方案.md` ·
+原始结果：`voice-agent-evals/runs/e2e/w9/w9-20261215/report.md`
 
 ## 0. 结论
 
@@ -35,7 +35,7 @@
 - 固定测试集：`voice-agent-evals/data/e2e/w9_compare/`（manifest `w9-compare-zh`，118 条）：
   `endpoint` 30、`content` 30、`emotion` 48、`bargein` 10；每条音频独立会话，避免跨题上下文污染。
 - 延迟全部为 `voice-agent-evals/scripts/e2e/w9/score.py` 从 `trace.jsonl` 计算；分位数/均值见
-  [运行报告](/root/autodl-tmp/voice-agent-evals/runs/e2e/w9/w9-20261215/report.md)。
+  `voice-agent-evals/runs/e2e/w9/w9-20261215/report.md`。
 
 ## 2. 延迟
 
@@ -136,4 +136,4 @@ P95 达 31.4s（级联提示词限两句话，约 6–10s）；这也体现在�
 - 路线 2 的原生系统提示词与路线 1 的 chat 提示词不同（路线 2 没有可配置文本系统提示词），
   对比包含提示词差异；打断集仅对路线 1 使用长回答提示词，路线 2 被动按原生风格回答。
 - 原始结果：`voice-agent-evals/runs/e2e/w9/w9-20261215/`（每路线 `result.json`、会话目录、`report.md`、`run_meta.json`）；
-  复算命令见 [W9 对比方案](/root/autodl-tmp/voice-agent-evals/docs/W9-对比方案.md) 第 4 节。
+  复算命令见 `voice-agent-evals/docs/W9-对比方案.md` 第 4 节。

@@ -304,6 +304,7 @@ All documents are in Chinese.
 - [W6-实施步骤](docs/W6-实施步骤.md), [W6-模型选型对比](docs/W6-模型选型对比.md): comparison of end-to-end speech models.
 - [W7-实施步骤](docs/W7-实施步骤.md), [W7-端到端模型实测记录](docs/W7-端到端模型实测记录.md), [modules/SpeechLLM](modules/SpeechLLM/README.md): running the end-to-end models locally.
 - [路线2-单工端到端接入](docs/路线2-单工端到端接入.md): route 2 in the session layer.
+- [W9-实施步骤](docs/W9-实施步骤.md), [W9-级联vs端到端对比](docs/W9-级联vs端到端对比.md): the plan and the report of a comparison between route 1 and route 2 on the same test set.
 
 **Project and code**
 

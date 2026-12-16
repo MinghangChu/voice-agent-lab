@@ -289,12 +289,14 @@ All documents are in Chinese.
 - [W10-端点阈值与实体保护](docs/W10-端点阈值与实体保护.md): the endpoint timeout and the protection of numbers, e-mail addresses and similar items at the end of a sentence.
 - [W11-语义端点接入](docs/W11-语义端点接入.md), [2-pass二次识别](docs/2-pass二次识别.md): the optional endpoint model and second-pass recognition.
 - [GPU-TTS实测与接入](docs/GPU-TTS实测与接入.md), [CosyVoice3-0.5B-本地试跑](docs/CosyVoice3-0.5B-本地试跑.md): GPU speech synthesis.
+- [情感TTS选型](docs/情感TTS选型.md): expressive TTS model selection; not adopted on the 2080 Ti.
 
 **Assistants**
 
 - [W4-实施步骤](docs/W4-实施步骤.md), [工具调用与知识库](docs/工具调用与知识库.md): the customer-support agent.
 - [vLLM可行性验证](docs/vLLM可行性验证.md): the vLLM backend.
 - [陪伴助手-身份与记忆](docs/陪伴助手-身份与记忆.md), [陪伴助手-情绪与共情](docs/陪伴助手-情绪与共情.md): the companion's persona, memory and emotion handling.
+- [陪伴助手-开发归档](docs/陪伴助手-开发归档.md): chronological record of the companion slices, decisions, problems and verification.
 - [演示脚本](docs/演示脚本.md): a walkthrough of the companion demo.
 - [真机抽测记录](docs/真机抽测记录.md): results from tests with a real microphone and speakers.
 

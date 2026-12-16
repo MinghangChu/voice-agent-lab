@@ -139,6 +139,11 @@ def load_endpoint_set(set_dir: Path) -> dict:
     return json.loads((set_dir / "endpoint_set.json").read_text(encoding="utf-8"))
 
 
+def prompt_source_for(services: Services):
+    """级联路线取静态提示词；单工端到端路线没有文本提示词。"""
+    return services.cascade.require_prompt_source() if services.cascade is not None else None
+
+
 def simulate_endpoint(pcm: bytes, vad, min_speech_sec: float, min_silence_sec: float) -> tuple[list, list]:
     """离线过一遍 VAD + 端点检测（不跑识别和回复，也没有回声）。
 
@@ -240,7 +245,7 @@ async def eval_endpoint(services: Services, config: SessionConfig, set_dir: Path
             else:
                 mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=prompt_source_for(services),
                                 on_event=on_event)
 
     writer = TraceWriter(out / "trace.jsonl")
@@ -315,7 +320,7 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
             # 发生过打断：这是新回复播完；没发生过：旧回复播完。两种情况本例都可以结束了
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=prompt_source_for(services),
                                 on_event=on_event)
     writer = TraceWriter(out / f"trace_{case['id']}.jsonl")
     for r in records:
@@ -351,25 +356,29 @@ async def run_bargein_case(services: Services, config: SessionConfig, case: dict
         after = [t for t in ends if t >= t_barge]
         return round((min(after) - t_barge) * 1000) if pending and after else None
 
-    res["llm_stop_ms"] = stop_ms(services.cascade.llm.generate_ends, info["llm_pending"])
+    cascade = services.cascade
+    res["llm_stop_ms"] = (stop_ms(cascade.llm.generate_ends, info["llm_pending"])
+                          if cascade is not None else None)
     res["tts_pending"] = info.get("tts_pending", TraceEvent.TTS_STOP in old.events)
-    res["tts_stop_ms"] = stop_ms(services.cascade.tts.generate_ends, res["tts_pending"])
+    res["tts_stop_ms"] = (stop_ms(cascade.tts.generate_ends, res["tts_pending"])
+                          if cascade is not None else None)
 
     if new is None:
         res["fail"].append("插话之后没有新的回复")
         return res
-    res["asr_text"] = new.text.get("asr_text", "")
-    res["cer"] = round(cer(case["interrupt"], res["asr_text"]), 3)
+    res["asr_text"] = new.text.get("asr_text")
+    res["cer"] = round(cer(case["interrupt"], res["asr_text"]), 3) if res["asr_text"] is not None else None
     res["completed"] = TraceEvent.PLAY_LAST in new.events
-    # 新问题的首个 partial；判说完到新回复出声
-    res["new_partial_ms"] = round((new.events[TraceEvent.ASR_PARTIAL_FIRST]
-                                   - new.events[TraceEvent.SPEECH_START]) * 1000)
+    # 新问题的首个 partial；判说完到新回复出声。路线 2 没有 partial。
+    res["new_partial_ms"] = (round((new.events[TraceEvent.ASR_PARTIAL_FIRST]
+                                    - new.events[TraceEvent.SPEECH_START]) * 1000)
+                             if TraceEvent.ASR_PARTIAL_FIRST in new.events else None)
     res["new_e2e_ms"] = (round((new.events[TraceEvent.PLAY_FIRST] - new.events[TraceEvent.ENDPOINT]) * 1000)
-                         if TraceEvent.PLAY_FIRST in new.events else None)
+                         if TraceEvent.PLAY_FIRST in new.events and TraceEvent.ENDPOINT in new.events else None)
     played, produced = new.text.get("frames_played", 0), new.text.get("frames_produced", -1)
     res["clean"] = played == produced
     res["played_sec"] = round(played * PLAY_FRAME_SEC, 2)
-    if res["cer"] > 0.2:
+    if res["cer"] is not None and res["cer"] > 0.2:
         res["fail"].append(f"听不清 字错误率 {res['cer']:.0%}")
     if not res["clean"]:
         res["fail"].append(f"停得不干净 播出 {played} 帧 / 产出 {produced} 帧")
@@ -394,7 +403,7 @@ async def run_echo_control(services: Services, config: SessionConfig, question_p
         if kind == "play_done":
             mic.stopped = True
 
-    records = await run_session(mic, sink, services, config, prompt_source=services.cascade.require_prompt_source(),
+    records = await run_session(mic, sink, services, config, prompt_source=prompt_source_for(services),
                                 on_event=on_event)
     return {
         "echo_db": echo_db,

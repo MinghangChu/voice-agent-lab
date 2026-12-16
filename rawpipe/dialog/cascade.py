@@ -120,6 +120,7 @@ class CascadeSession:
         trace.text["asr_text"] = text
         trace.text["n_user_chars"] = len(text)
         trace.mark(TraceEvent.ASR_FINAL)
+        trace.mark(TraceEvent.UTTERANCE_READY)
         return Utterance(pcm=utterance.pcm, text=text, audio_emotion=audio_emotion)
 
     async def cancel(self) -> None:

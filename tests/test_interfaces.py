@@ -83,3 +83,12 @@ def test_fake_engines_satisfy_the_engine_protocols():
                              prompt_source=StaticPrompt("你是语音助手。"))
     assert isinstance(cascade, TurnEngine)
     assert isinstance(cascade.open_session(prompt_source=None, config=SessionConfig()), EngineSession)
+
+
+def test_eval_prompt_source_is_none_for_route2():
+    from rawpipe.endpointing.vad import FakeVAD
+    from rawpipe.evals.session import prompt_source_for
+    from rawpipe.services.factory import Services
+
+    services = Services(vad=FakeVAD([]), engine=FakeOmniSimplexEngine())
+    assert prompt_source_for(services) is None

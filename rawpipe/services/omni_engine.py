@@ -305,13 +305,13 @@ class OmniSimplexSession:
 
     async def prepare_utterance(self, utterance: Utterance, *, trace: TurnTrace) -> Utterance:
         turn = self._turns.get(id(utterance))
-        if turn is None:
-            return utterance
-        if turn.task is not None:
-            await turn.task
-        if turn.error is not None:
-            self._turns.pop(id(utterance), None)
-            raise turn.error
+        if turn is not None:
+            if turn.task is not None:
+                await turn.task
+            if turn.error is not None:
+                self._turns.pop(id(utterance), None)
+                raise turn.error
+        trace.mark(TraceEvent.UTTERANCE_READY)
         return utterance
 
     async def reply_proactive(self, turn_prompt: TurnPrompt, *, trace: TurnTrace, config: SessionConfig,
@@ -501,6 +501,7 @@ class FakeOmniSession:
         return Utterance(pcm=pcm, text=None)
 
     async def prepare_utterance(self, utterance: Utterance, *, trace: TurnTrace) -> Utterance:
+        trace.mark(TraceEvent.UTTERANCE_READY)
         return utterance
 
     async def reply_proactive(self, turn_prompt: TurnPrompt, *, trace: TurnTrace, config: SessionConfig,

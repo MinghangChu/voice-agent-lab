@@ -128,3 +128,5 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、文本/语音情绪模型 |
 | `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 + 语音情绪 |
 | `e2e-simplex.zh.yaml` | 路线 2：单工端到端 + VoxTurn（降显存配置，11GB 卡与端点模型同卡） |
+| `compare-cascade.w9.yaml` | W9 对比：路线 1 级联（chat、vLLM AWQ、GPU TTS、VoxTurn、二次识别） |
+| `compare-e2e.w9.yaml` | W9 对比：路线 2 端到端；与上一份共用端点/guard/EOT，`entity_hold` 两侧关闭 |

@@ -1,0 +1,44 @@
+# W9 对比评测：路线 2 单工端到端 + 外部端点。
+# 与 configs/compare-cascade.w9.yaml 共用端点/guard/EOT 参数；entity_hold 两侧都关闭。
+# 用法：python -m rawpipe --config configs/compare-e2e.w9.yaml replay <wav 或目录> --out <目录>
+
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+  fake: false
+  profile: chat
+  route: e2e-simplex
+
+e2e:
+  ctx_size: 2048
+  n_gpu_layers: 34
+  tts_gpu_layers: 100
+  token2wav_device: gpu:0
+
+guard:
+  min_speech: 0.2
+  threshold: 0.5
+  db: -35.0
+  tail: 0.3
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.0
+  max_utterance: 30.0
+  preroll: 1.0
+  entity_silence: 3.0
+  entity_hold: false
+
+eot:
+  model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.25
+  threshold: 0.8
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf

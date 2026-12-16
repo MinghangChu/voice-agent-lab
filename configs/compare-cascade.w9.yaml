@@ -1,0 +1,61 @@
+# W9 对比评测：路线 1 级联基线。
+# 与 configs/compare-e2e.w9.yaml 共用端点/guard/EOT 参数；entity_hold 两侧都关闭（路线 2 没有 ASR partial）。
+# 用法：python -m rawpipe --config configs/compare-cascade.w9.yaml replay <wav 或目录> --out <目录>
+
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+  fake: false
+  profile: chat
+  route: cascade
+
+tts:
+  speaker: null
+  backend: auto
+  device: cuda
+
+guard:
+  min_speech: 0.2
+  threshold: 0.5
+  db: -35.0
+  tail: 0.3
+
+splitter:
+  first_max: 24
+  soft_min: 2
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+  min_speech: 0.12
+  min_silence: 2.0
+  max_utterance: 30.0
+  preroll: 1.0
+  entity_silence: 3.0
+  entity_hold: false
+
+eot:
+  model: voxturn
+  pause_sec: 0.2
+  recheck_sec: 0.25
+  threshold: 0.8
+  fast: true
+  device: cuda
+  model_dir: voxturn
+  backbone_dir: qwen3-asr-0.6b-hf
+
+asr:
+  two_pass: sensevoice
+  threads: 4
+  itn: null
+
+llm:
+  backend: vllm
+  model_dir: llm-qwen3-4b-instruct-2507-awq
+  python: /root/autodl-tmp/venv-vllm/bin/python
+  worker: scripts/vllm_worker.py
+  max_model_len: 4096
+  gpu_memory_utilization: 0.6
+  max_num_batched_tokens: 4096

@@ -202,7 +202,8 @@ def test_two_utterances_with_silence_between():
         # 一轮里事件的先后：开口 → 第一个 partial → 最后一帧语音 → 判说完 → ASR 收尾 → 出声 → 播完
         names = list(r["events_ms"])
         order = ["speech_start", "asr_partial_first", "speech_stop", "endpoint", "asr_final",
-                 "llm_first_token", "sentence_first", "tts_first_audio", "play_first", "play_last", "turn_end"]
+                 "utterance_ready", "llm_first_token", "sentence_first", "tts_first_audio",
+                 "play_first", "play_last", "turn_end"]
         assert [names.index(a) < names.index(b) for a, b in zip(order, order[1:])]
     first = records[0]["state_log"]
     assert [(row[1], row[2], row[3]) for row in first] == [

@@ -12,8 +12,9 @@ def opt(x, fmt="{:.0f}"):
 def case_line(r: dict) -> str:
     if not r["success"]:
         return "失败：" + "；".join(r["fail"])
-    return (f"停播 {r['stop_ms']}ms，清掉 {r['dropped_sec']}s，"
-            f"识别 {r['asr_text']!r}（字错误率 {r['cer']:.0%}），新回复 {r['played_sec']}s 播完")
+    heard = (f"识别 {r['asr_text']!r}（字错误率 {r['cer']:.0%}）"
+             if r.get("cer") is not None else "无 ASR 文本")
+    return f"停播 {r['stop_ms']}ms，清掉 {r['dropped_sec']}s，{heard}，新回复 {r['played_sec']}s 播完"
 
 
 def case_row(r: dict) -> tuple:

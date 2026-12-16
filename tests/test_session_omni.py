@@ -103,6 +103,7 @@ def test_single_turn_audio_goes_to_the_engine_and_reply_is_played():
     assert len(records) == 1
     r = records[0]
     assert "asr_text" not in r and "endpoint" in r["events_ms"]
+    assert "utterance_ready" in r["events_ms"] and "asr_final" not in r["events_ms"]
     assert r["reply_raw"] == REPLY
     assert "tts_first_audio" in r["events_ms"] and "answer_first" in r["events_ms"]
     assert r["frames_played"] > 0 and r["frames_produced"] == r["frames_played"]

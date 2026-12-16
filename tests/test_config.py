@@ -401,3 +401,15 @@ def test_e2e_route_rejects_unsupported_profiles_and_languages(tmp_path):
         ServicesConfig(models_root=tmp_path, route="e2e-simplex", lang="en")
     with pytest.raises(ValueError, match="只支持 --profile chat"):
         load_config(write_config(tmp_path, {"general": {"route": "e2e-simplex", "profile": "companion"}}))
+
+
+def test_w9_compare_configs_share_endpoint_and_disable_entity_hold():
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    cascade = load_config(configs / "compare-cascade.w9.yaml")
+    e2e = load_config(configs / "compare-e2e.w9.yaml")
+    assert cascade.general.route == "cascade" and e2e.general.route == "e2e-simplex"
+    assert cascade.general.profile == e2e.general.profile == "chat"
+    assert cascade.endpoint.model_dump() == e2e.endpoint.model_dump()
+    assert cascade.endpoint.entity_hold is False
+    assert cascade.guard.model_dump() == e2e.guard.model_dump()
+    assert cascade.eot.model_dump() == e2e.eot.model_dump()

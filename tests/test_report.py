@@ -44,3 +44,11 @@ def test_case_line_and_row():
     bad = {"success": False, "fail": ["停得慢 800ms"], "id": 2, "offset": 1.2}
     assert case_line(bad) == "失败：停得慢 800ms"
     assert case_row(bad)[-1] == "停得慢 800ms" and case_row(bad)[2] == "-"
+
+
+def test_case_line_and_row_without_asr_text():
+    route2 = {"success": True, "stop_ms": 180, "dropped_sec": 0.6, "asr_text": None, "cer": None,
+              "played_sec": 2.0, "id": 3, "offset": 0.3, "detect_ms": None, "llm_stop_ms": None,
+              "tts_stop_ms": None, "fail": []}
+    assert "无 ASR 文本" in case_line(route2)
+    assert case_row(route2)[-2] == "是" and case_row(route2)[5] == "-"

@@ -288,8 +288,7 @@ All documents are in Chinese.
 - [W2-实施步骤](docs/W2-实施步骤.md), [W2-打断状态机说明](docs/W2-打断状态机说明.md), [W2-问题与解决方案](docs/W2-问题与解决方案.md): continuous sessions, the state machine and barge-in.
 - [W10-端点阈值与实体保护](docs/W10-端点阈值与实体保护.md): the endpoint timeout and the protection of numbers, e-mail addresses and similar items at the end of a sentence.
 - [W11-语义端点接入](docs/W11-语义端点接入.md), [2-pass二次识别](docs/2-pass二次识别.md): the optional endpoint model and second-pass recognition.
-- [GPU-TTS实测与接入](docs/GPU-TTS实测与接入.md), [CosyVoice3-0.5B-本地试跑](docs/CosyVoice3-0.5B-本地试跑.md), [情感TTS选型](docs/情感TTS选型.md): GPU speech synthesis, and the search for a more expressive TTS.
-- [情感TTS选型](docs/情感TTS选型.md): expressive TTS model selection; not adopted on the 2080 Ti.
+- [GPU-TTS实测与接入](docs/GPU-TTS实测与接入.md), [CosyVoice3-0.5B-本地试跑](docs/CosyVoice3-0.5B-本地试跑.md): GPU speech synthesis.
 
 **Assistants**
 
@@ -305,7 +304,6 @@ All documents are in Chinese.
 - [W6-实施步骤](docs/W6-实施步骤.md), [W6-模型选型对比](docs/W6-模型选型对比.md): comparison of end-to-end speech models.
 - [W7-实施步骤](docs/W7-实施步骤.md), [W7-端到端模型实测记录](docs/W7-端到端模型实测记录.md), [modules/SpeechLLM](modules/SpeechLLM/README.md): running the end-to-end models locally.
 - [路线2-单工端到端接入](docs/路线2-单工端到端接入.md): route 2 in the session layer.
-- [W9-实施步骤](docs/W9-实施步骤.md), [W9-级联vs端到端对比](docs/W9-级联vs端到端对比.md): the plan and the report of a comparison between route 1 and route 2 on the same test set.
 
 **Project and code**
 

@@ -1,0 +1,191 @@
+{
+  "wav": "/root/projects/voice-agent-lab/data/questions/q2.wav",
+  "input_sec": 6.333125,
+  "input_end_t": 6.333,
+  "input_rate": 24000,
+  "output_rate": 24000,
+  "t_audio_end": 16.514,
+  "first_audio_t": 6.929,
+  "first_audio_after_input_end_ms": 595.5,
+  "audio_bytes": 456960,
+  "audio_sec": 9.52,
+  "response_status": "completed",
+  "transcript": "端到端语音模型最大的区别在于它直接处理原始音频，不需要先转成文字再处理，这样能更准确地捕捉语音的细微特征。",
+  "text": "端到端语音模型最大的区别在于它直接处理原始音频，不需要先转成文字再处理，这样能更准确地捕捉语音的细微特征。",
+  "events": [
+    {
+      "t": 6.929,
+      "type": "response.output_audio.delta",
+      "first_audio_after_audio_end": null,
+      "bytes": 3840
+    },
+    {
+      "t": 6.936,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 6.943,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 6.95,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 6.971,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 7.089,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.097,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.103,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.11,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.131,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 8.268,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.276,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.286,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.294,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.303,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.312,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.321,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.383,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.405,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 11.318,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.325,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.333,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.34,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.347,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.354,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.361,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.368,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.39,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 13.709,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.766,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.774,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.781,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.788,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.795,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.802,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 13.824,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 16.514,
+      "type": "response.output_audio.done"
+    },
+    {
+      "t": 16.514,
+      "type": "response.output_audio_transcript.done",
+      "transcript": "端到端语音模型最大的区别在于它直接处理原始音频，不需要先转成文字再处理，这样能更准确地捕捉语音的细微特征。"
+    },
+    {
+      "t": 16.514,
+      "type": "response.output_item.done"
+    },
+    {
+      "t": 16.514,
+      "type": "response.done",
+      "detail": {
+        "type": "response.done",
+        "event_id": "event_3cb7e335e40a424da887908f2f9c9fa9",
+        "turn": 1
+      }
+    }
+  ],
+  "out": "/tmp/edgein_smoke/q2_reply.wav"
+}

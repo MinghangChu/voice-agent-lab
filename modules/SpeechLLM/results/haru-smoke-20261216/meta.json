@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-16",
+  "model": {
+    "repo": "sakasegawa/Haru-4B-GGUF (ModelScope mirror of HF)",
+    "file": "Haru-4B-Q8_0.gguf",
+    "bytes": 6623102720,
+    "sha256": "c372a527e63ca4251429a48863535b8bca03ebd6f414bbf31f28a9d175349934"
+  },
+  "runtime": {
+    "name": "speech.cpp 0.18.1",
+    "archive": "speech-0.18.1-linux-x64-vulkan.zip",
+    "archive_sha256": "2116abbd2a85f762a8003906d60fe28d4f1acaa27dec7d563399063e7bf6c5f8",
+    "device": "cpu",
+    "threads": 12,
+    "max_seconds": 120,
+    "voice_ref": "docs/tts-voices/v1_1_zh/voice_zf_001.wav"
+  },
+  "runs": {
+    "q1": {
+      "input": "data/questions/q1.wav + 12s silence",
+      "loaded_s": 9.66,
+      "audio_s": 15.07,
+      "frames": 113,
+      "compute_s": 24.007,
+      "rtfx": 0.63,
+      "text": "大家好，我是小助手。 我是 AI语音助手，非常友好，不吵不闹的虚拟助理。"
+    },
+    "q1_seed42": {
+      "input": "data/questions/q1.wav + 12s silence",
+      "seed": 42,
+      "loaded_s": 6.75,
+      "audio_s": 15.07,
+      "frames": 113,
+      "compute_s": 23.086,
+      "rtfx": 0.65,
+      "peak_rss_gb": 6.55,
+      "elapsed_s": 30.73,
+      "text": "你好，我是 小助手，很高兴认识你。 我是一个友善和简洁的人。 很高兴 认识你， 很高兴认识。"
+    },
+    "q2": {
+      "input": "data/questions/q2.wav + 16s silence",
+      "loaded_s": 7.12,
+      "audio_s": 22.4,
+      "frames": 168,
+      "compute_s": 33.361,
+      "rtfx": 0.67,
+      "text": " 小助手你好，我是一个 语音助手，很高兴认识你。 小助手， 我是你的小助手。 你好，我是你的小助小助手， 很高兴认识你的。 小助手, 我是你的小助手， "
+    }
+  },
+  "gpu_vulkan": "NVIDIA ICD failed to initialize in this container: vk_icdGetInstanceProcAddr returned NULL for libGLX_nvidia.so.0; speech devices listed CPU only"
+}

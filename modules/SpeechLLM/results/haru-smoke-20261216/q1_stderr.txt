@@ -1,0 +1,2 @@
+Loaded haru-4b on CPU in 9.66 s
+/tmp/haru_smoke/q1_reply.wav: 15.07 s of audio in 113 frames, computed in 24.007 s, RTFx 0.63

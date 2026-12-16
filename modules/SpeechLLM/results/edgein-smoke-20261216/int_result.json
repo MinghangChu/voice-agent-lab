@@ -1,0 +1,260 @@
+{
+  "first_audio_t": 3.988,
+  "interrupt_start_t": 4.0,
+  "speech_started_ms_after_interrupt": 908.7,
+  "stop_requested_ms_after_interrupt": 908.7,
+  "responses": [
+    {
+      "t": 4.986,
+      "status": "cancelled"
+    },
+    {
+      "t": 12.975,
+      "status": "completed"
+    }
+  ],
+  "transcripts": [
+    "你好，我是边缘瞬智，一个",
+    "全双工就像两个人面对面说话，双方都能同时听到对方，就像打电话一样。"
+  ],
+  "audio_sec": [
+    1.04,
+    5.84
+  ],
+  "events": [
+    {
+      "t": 0.353,
+      "type": "input_audio_buffer.speech_started",
+      "item_id": "item_da0f387f8725499d95729fc35b7dabcb"
+    },
+    {
+      "t": 3.26,
+      "type": "input_audio_buffer.speech_stopped"
+    },
+    {
+      "t": 3.442,
+      "type": "edgeinstant.decision"
+    },
+    {
+      "t": 3.897,
+      "type": "response.created"
+    },
+    {
+      "t": 3.897,
+      "type": "response.output_item.added",
+      "item_id": "item_fa59ee1ebcf841548fe29cd68e0fff1c"
+    },
+    {
+      "t": 3.955,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 3.988,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 3.995,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.002,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.009,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.03,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 4.566,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.573,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.58,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.587,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.608,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 4.908,
+      "type": "edgeinstant.decision"
+    },
+    {
+      "t": 4.909,
+      "type": "input_audio_buffer.speech_started",
+      "item_id": "item_1fe4a55448144929ac8a015dcb8bc61a"
+    },
+    {
+      "t": 4.909,
+      "type": "edgeinstant.playback.stop_requested",
+      "turn": 1,
+      "truncate_ms": 1039
+    },
+    {
+      "t": 4.986,
+      "type": "response.output_audio.done"
+    },
+    {
+      "t": 4.986,
+      "type": "response.output_audio_transcript.done"
+    },
+    {
+      "t": 4.986,
+      "type": "response.output_item.done"
+    },
+    {
+      "t": 4.986,
+      "type": "response.done",
+      "status": "cancelled"
+    },
+    {
+      "t": 5.21,
+      "type": "input_audio_buffer.speech_started",
+      "item_id": "item_6d4296b6eb7e41c5992d913cd1b59552"
+    },
+    {
+      "t": 6.177,
+      "type": "input_audio_buffer.speech_stopped"
+    },
+    {
+      "t": 6.491,
+      "type": "edgeinstant.decision"
+    },
+    {
+      "t": 6.979,
+      "type": "response.created"
+    },
+    {
+      "t": 6.979,
+      "type": "response.output_item.added",
+      "item_id": "item_3a1170bbe51a4678b720ace01f536fe6"
+    },
+    {
+      "t": 7.037,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.07,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 7.077,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.084,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.091,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.111,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 7.211,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.218,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.225,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.232,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.253,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 8.25,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.256,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.314,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.321,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.328,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.336,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.343,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.35,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 8.372,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 11.573,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.58,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 11.601,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 12.975,
+      "type": "response.output_audio.done"
+    },
+    {
+      "t": 12.975,
+      "type": "response.output_audio_transcript.done"
+    },
+    {
+      "t": 12.975,
+      "type": "response.output_item.done"
+    }
+  ],
+  "out_0": "/tmp/edgein_smoke/int_0.wav",
+  "out_1": "/tmp/edgein_smoke/int_1.wav"
+}

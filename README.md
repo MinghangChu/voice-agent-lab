@@ -307,6 +307,7 @@ All documents are in Chinese.
 - [W7-实施步骤](docs/W7-实施步骤.md), [W7-端到端模型实测记录](docs/W7-端到端模型实测记录.md), [modules/SpeechLLM](modules/SpeechLLM/README.md): running the end-to-end models locally.
 - [路线2-单工端到端接入](docs/路线2-单工端到端接入.md): route 2 in the session layer.
 - [W9-实施步骤](docs/W9-实施步骤.md), [W9-级联vs端到端对比](docs/W9-级联vs端到端对比.md): the plan and the report of a comparison between route 1 and route 2 on the same test set.
+- [全双工端到端模型调研](docs/全双工端到端模型调研.md): full-duplex end-to-end models that can run on the current 2080 Ti 11GB for routes 3 and 4.
 
 **Project and code**
 

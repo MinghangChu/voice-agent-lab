@@ -1,0 +1,191 @@
+{
+  "wav": "/root/projects/voice-agent-lab/data/questions/q1.wav",
+  "input_sec": 2.94275,
+  "input_end_t": 2.943,
+  "input_rate": 24000,
+  "output_rate": 24000,
+  "t_audio_end": 11.898,
+  "first_audio_t": 3.977,
+  "first_audio_after_input_end_ms": 1034.0,
+  "audio_bytes": 376320,
+  "audio_sec": 7.84,
+  "response_status": "completed",
+  "transcript": "你好，我是边缘瞬智，一个能实时理解你声音的语音助手。我随时准备回答你的问题或陪你聊天。",
+  "text": "你好，我是边缘瞬智，一个能实时理解你声音的语音助手。我随时准备回答你的问题或陪你聊天。",
+  "events": [
+    {
+      "t": 3.373,
+      "type": "edgeinstant.decision"
+    },
+    {
+      "t": 3.882,
+      "type": "response.created"
+    },
+    {
+      "t": 3.882,
+      "type": "response.output_item.added"
+    },
+    {
+      "t": 3.941,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 3.977,
+      "type": "response.output_audio.delta",
+      "first_audio_after_audio_end": null,
+      "bytes": 3840
+    },
+    {
+      "t": 4.036,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.043,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.051,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.073,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 4.532,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.538,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.546,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.552,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 4.572,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 5.337,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.344,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.352,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.359,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.366,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.373,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.38,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.388,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 5.408,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 7.652,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.659,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.667,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.673,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.68,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.688,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.694,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.701,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 7.723,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 9.904,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 9.911,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 9.918,
+      "type": "response.output_audio_transcript.delta"
+    },
+    {
+      "t": 9.939,
+      "type": "response.output_audio.delta",
+      "bytes": 3840
+    },
+    {
+      "t": 11.898,
+      "type": "response.output_audio.done"
+    },
+    {
+      "t": 11.898,
+      "type": "response.output_audio_transcript.done",
+      "transcript": "你好，我是边缘瞬智，一个能实时理解你声音的语音助手。我随时准备回答你的问题或陪你聊天。"
+    },
+    {
+      "t": 11.898,
+      "type": "response.output_item.done"
+    },
+    {
+      "t": 11.898,
+      "type": "response.done",
+      "detail": {
+        "type": "response.done",
+        "event_id": "event_bcb36969f83648819c7e1693b42cf707",
+        "turn": 1
+      }
+    }
+  ],
+  "out": "/tmp/edgein_smoke/q1_reply.wav"
+}

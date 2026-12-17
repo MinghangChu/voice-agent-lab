@@ -242,6 +242,7 @@ async def _listen(ctx: _Ctx, vad: VAD, ep: Endpointer, engine: EngineSession, co
         for name, at in ep.feed(is_speech):
             if name == "speech_start":
                 onset = next(t for i, t, _ in preroll if i == at)
+                last_speech_t = item.t                   # 触发开口的当前帧就是语音；这一帧会被 fed_now 跳过
                 trace = TurnTrace(next(ctx.turn_ids), session_start_sec=onset - ctx.started)
                 trace.text["interrupted"] = False
                 trace.events[TraceEvent.TURN_START] = onset              # 一轮从用户真正开口算起

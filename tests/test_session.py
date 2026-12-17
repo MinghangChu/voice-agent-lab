@@ -264,6 +264,22 @@ def test_short_burst_is_not_speech():
     assert go(frames(), [(0.0, 0.096)], stt, llm, tts, GateSink(), Hook()) == []
 
 
+def test_speech_that_ends_right_after_opening_still_records_speech_stop():
+    """刚好达到 min_speech 就安静：确认开口的那一帧也是语音，必须写进 speech_stop。"""
+    async def frames():
+        for _ in range(4):                        # 4 帧 = 128ms，刚好达到 120ms 的开口防抖
+            yield frame(3000)
+        for _ in range(nf(1.0)):                  # 判说完的静音
+            yield frame(0)
+
+    stt, llm, tts = services([TEXT1])
+    records = go(frames(), [(0.0, 0.128)], stt, llm, tts, GateSink(), Hook())
+
+    assert len(records) == 1
+    events = records[0]["events_ms"]
+    assert 0 <= events["speech_stop"] <= events["endpoint"] < 1000
+
+
 def test_empty_transcript_does_not_reply():
     async def frames():
         for _ in range(nf(0.96)):

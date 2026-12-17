@@ -41,10 +41,18 @@ files = [
     "rawpipe/evals/kb.py",
     "rawpipe/evals/companion.py",
     "rawpipe/evals/emotion.py",
+    "rawpipe/evals/duplex.py",
     "rawpipe/services/vllm_client.py",
     "rawpipe/services/omni_client.py",
     "rawpipe/services/omni_server.py",
     "rawpipe/services/omni_engine.py",
+    "rawpipe/services/process_server.py",
+    "rawpipe/services/edgein_server.py",
+    "rawpipe/services/edgein_client.py",
+    "rawpipe/services/edgein_engine.py",
+    "rawpipe/services/edgein_launcher.py",
+    "rawpipe/dialog/duplex.py",
+    "rawpipe/dialog/duplex_session.py",
     "rawpipe/dialog/engine.py",
     "rawpipe/dialog/cascade.py",
     "rawpipe/dialog/session.py",
@@ -56,6 +64,7 @@ files = [
     "rawpipe/companion/empathy.py",
     "rawpipe/companion/emotion_fusion.py",
     "rawpipe/companion/service.py",
+    "rawpipe/endpointing/input_gate.py",
 ]
 follow_imports = "skip"
 check_untyped_defs = true
@@ -64,5 +73,5 @@ warn_unused_configs = true
 # metrics 是 voice-agent-evals 的 editable 包；mypy 不解析它的 editable finder，
 # 运行时由 lab 虚拟环境负责找到它。
 [[tool.mypy.overrides]]
-module = ["metrics.*"]
+module = ["metrics.*", "edgeinstant.*"]
 ignore_missing_imports = true

@@ -50,8 +50,9 @@ from ..core.tracing import (
     write_session_record,
 )
 from ..dialog.conversation import Conversation
+from ..dialog.duplex_session import run_duplex_session
 from ..dialog.session import EventKind, Item, run_session
-from ..services.factory import Services, open_prompt_source
+from ..services.factory import DuplexServices, Services, open_prompt_source
 
 PAGE = Path(__file__).parent / "web" / "index.html"
 START_TIMEOUT = 30.0      # 连上之后多久不发 start 就断开
@@ -386,6 +387,151 @@ async def serve_forever(host: str, port: int, services: Services, config: Sessio
     async with start(host, port, services, config, out=out,
                      config_snapshot=config_snapshot, default_user=default_user,
                      speaker_locked=speaker_locked, on_event=on_event) as server:
+        addr = server.sockets[0].getsockname()
+        print(f"\n服务已启动。在自己电脑上建隧道：ssh -L {addr[1]}:127.0.0.1:{addr[1]} -p <端口> root@<主机>\n"
+              f"然后打开 http://localhost:{addr[1]}/ ，点「开始对话」\n"
+              f"输出目录：{Path(out) / 'live'}\n", flush=True)
+        await server.serve_forever()
+
+# ---------------------------------------------------------------- 全双工路线（3/4）
+
+def duplex_page_events(outbox: asyncio.Queue):
+    """把全双工会话的回调翻译成网页消息；不伪造 turn-based 状态日志。"""
+    def send(msg: dict) -> None:
+        outbox.put_nowait(("text", json.dumps(msg, ensure_ascii=False)))
+
+    def on_event(kind: str, trace: TurnTrace | None) -> None:
+        if kind == "speech_start":
+            send({"type": "state", "event": kind, "from": "听", "to": "用户在说"})
+        elif kind == "speech_stop":
+            send({"type": "state", "event": kind, "from": "用户在说", "to": "思考中"})
+        elif kind == "play_first":
+            send({"type": "state", "event": kind, "from": "思考中", "to": "助手在说"})
+        elif kind == "barge_in":
+            send({"type": "state", "event": kind, "from": "助手在说", "to": "用户在说"})
+            send({"type": "stop"})
+            if trace is not None and trace.text.get("reply_raw"):
+                send({"type": "reply", "text": trace.text["reply_raw"], "interrupted": True})
+        elif kind == "play_done":
+            if trace is not None and trace.text.get("reply_raw"):
+                send({"type": "reply", "text": trace.text["reply_raw"], "interrupted": False})
+            send({"type": "state", "event": kind, "from": "助手在说", "to": "听"})
+        elif kind == "no_reply":
+            send({"type": "state", "event": kind, "from": "思考中", "to": "听"})
+    return on_event
+
+
+async def _one_duplex_session(ws, services: DuplexServices, config: SessionConfig, out: Path, *,
+                              config_snapshot: dict | None = None, on_event=None) -> list[TurnTrace]:
+    out.mkdir(parents=True, exist_ok=True)
+    started_at = datetime.now().isoformat(timespec="seconds")
+    started = now()
+    system = system_info()
+    mic: MicSource | None = None
+    sender: asyncio.Task | None = None
+    records: list[TurnTrace] | None = None
+    reason = EndReason.ERROR
+    error: str | None = None
+    try:
+        first = json.loads(await asyncio.wait_for(ws.recv(), START_TIMEOUT))
+        if first.get("type") != "start":
+            raise ValueError(f"第一条消息应该是 start，实际是 {first!r}")
+        outbox: asyncio.Queue = asyncio.Queue()
+        mic = MicSource()
+        sink = NetSink(outbox, services.engine.sample_rate, out / "reply.wav")
+        sender = asyncio.create_task(_send_loop(ws, outbox))
+        to_page = duplex_page_events(outbox)
+
+        def on_kind(kind: str, trace) -> None:
+            to_page(kind, trace)
+            if on_event:
+                on_event(kind, trace)
+
+        rx = asyncio.create_task(_receive(ws, mic, outbox))
+        session = asyncio.create_task(run_duplex_session(mic, sink, services, config, on_event=on_kind))
+        await asyncio.wait({rx, session}, return_when=asyncio.FIRST_COMPLETED)
+        rx.cancel()
+        session.cancel()
+        await asyncio.gather(rx, session, return_exceptions=True)
+        if session.cancelled():
+            raise BrowserGone
+        records = session.result()
+        reason = EndReason.COMPLETED
+        outbox.put_nowait(("text", json.dumps({"type": "done"})))
+        outbox.put_nowait((None, None))
+        await sender
+        await ws.close(code=1000, reason="done")
+        return records
+    except asyncio.TimeoutError:
+        reason = EndReason.START_TIMEOUT
+        raise
+    except BrowserGone:
+        reason = EndReason.BROWSER_GONE
+        raise
+    except Exception as exc:
+        if reason != EndReason.COMPLETED:
+            reason = EndReason.ERROR
+            error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        if sender is not None:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        traces = records if records is not None else []
+        (out / "trace.jsonl").unlink(missing_ok=True)
+        writer = TraceWriter(out / "trace.jsonl")
+        for turn in traces:
+            writer.write(turn)
+        writer.close()
+        if mic is not None and mic.heard:
+            write_wav(out / "mic.wav", b"".join(mic.heard))
+        write_session_record(out, SessionRecord(
+            session_id=out.name,
+            started_at=started_at,
+            ended_at=datetime.now().isoformat(timespec="seconds"),
+            duration_sec=now() - started,
+            end_reason=reason,
+            turns=len(traces),
+            config=config_snapshot or {},
+            system=system,
+            error=error,
+        ))
+
+
+def start_duplex(host: str, port: int, services: DuplexServices, config: SessionConfig, *,
+                 out: str | Path = "runs", config_snapshot: dict | None = None, on_event=None):
+    busy = asyncio.Lock()
+
+    async def handler(ws) -> None:
+        if busy.locked():
+            await ws.send(json.dumps({"type": "busy"}))
+            await ws.close(code=1013, reason="另一个浏览器正在对话")
+            return
+        async with busy:
+            session_dir = Path(out) / "live" / time.strftime("%m%d-%H%M%S")
+            try:
+                records = await _one_duplex_session(
+                    ws, services, config, session_dir,
+                    config_snapshot=config_snapshot, on_event=on_event)
+            except (BrowserGone, ConnectionClosed, asyncio.TimeoutError) as exc:
+                print(f"\n[浏览器断开] {session_dir}  {type(exc).__name__}", flush=True)
+                return
+            print(f"\n会话结束：{session_dir}")
+            for record in records:
+                line = f"第 {record.turn_id} 轮：{record.text.get('reply_raw', '')!r}"
+                if record.text.get("interrupted"):
+                    line += "  【被打断】"
+                print(line)
+            print(format_session_table([r.to_dict() for r in records]), flush=True)
+
+    return serve(handler, host, port, process_request=_page, compression=None)
+
+
+async def serve_duplex_forever(host: str, port: int, services: DuplexServices, config: SessionConfig, *,
+                               out: str | Path = "runs", config_snapshot: dict | None = None,
+                               on_event=None) -> None:
+    async with start_duplex(host, port, services, config, out=out,
+                            config_snapshot=config_snapshot, on_event=on_event) as server:
         addr = server.sockets[0].getsockname()
         print(f"\n服务已启动。在自己电脑上建隧道：ssh -L {addr[1]}:127.0.0.1:{addr[1]} -p <端口> root@<主机>\n"
               f"然后打开 http://localhost:{addr[1]}/ ，点「开始对话」\n"

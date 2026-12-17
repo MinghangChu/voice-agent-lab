@@ -413,3 +413,73 @@ def test_w9_compare_configs_share_endpoint_and_disable_entity_hold():
     assert cascade.endpoint.entity_hold is False
     assert cascade.guard.model_dump() == e2e.guard.model_dump()
     assert cascade.eot.model_dump() == e2e.eot.model_dump()
+
+
+def test_duplex_route_and_edgein_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("EDGEIN_TEST_SRC", "/srv/edgein-src")
+    monkeypatch.setenv("EDGEIN_TEST_BUNDLE", "/models/edgein")
+    cfg = load_config(write_config(tmp_path, {
+        "general": {"route": "e2e-duplex", "lang": "zh", "profile": "chat"},
+        "edgein": {
+            "source_dir": "$EDGEIN_TEST_SRC",
+            "bundle_dir": "$EDGEIN_TEST_BUNDLE",
+            "threads": 2,
+            "port": 18612,
+            "startup_timeout": 60,
+        },
+    }))
+    assert cfg.general.route == "e2e-duplex"
+    assert cfg.edgein.source_dir == "/srv/edgein-src"
+    assert cfg.edgein.bundle_dir == "/models/edgein"
+    assert cfg.edgein.threads == 2 and cfg.edgein.port == 18612
+    assert cfg.edgein.startup_timeout == 60
+    setup = services_config(serve(cfg), cfg)
+    assert setup.route == "e2e-duplex"
+    assert setup.edgein.threads == 2 and setup.edgein.source_dir == "/srv/edgein-src"
+
+    defaults = ServicesConfig(models_root=tmp_path, route="e2e-duplex-gated")
+    assert defaults.edgein.threads == 4 and defaults.edgein.port == 0
+    assert defaults.edgein.startup_timeout == 300.0
+    assert ServicesConfig(models_root=tmp_path, route="e2e-duplex").route == "e2e-duplex"
+    home = ServicesConfig(models_root=tmp_path, edgein={"bundle_dir": "~/edgein"})
+    assert home.edgein.bundle_dir == str(Path.home() / "edgein")
+
+
+@pytest.mark.parametrize("route", ["e2e-duplex", "e2e-duplex-gated"])
+def test_duplex_routes_reject_unsupported_profiles_languages_and_eot(tmp_path, route):
+    with pytest.raises(ValueError, match="只支持 --profile chat"):
+        ServicesConfig(models_root=tmp_path, route=route, profile="support")
+    with pytest.raises(ValueError, match="只支持中文"):
+        ServicesConfig(models_root=tmp_path, route=route, lang="en")
+    with pytest.raises(ValueError, match="端点模型"):
+        ServicesConfig(models_root=tmp_path, route=route, eot_model="voxturn")
+    with pytest.raises(ValueError, match="只支持 --profile chat"):
+        load_config(write_config(tmp_path, {"general": {"route": route, "profile": "companion"}}))
+
+
+def test_cli_accepts_duplex_routes():
+    for route in ("e2e-duplex", "e2e-duplex-gated"):
+        args = build_parser(None).parse_args(["--route", route, "serve"])
+        assert args.route == route
+        assert services_config(args, None).route == route
+
+
+def test_edgein_settings_out_of_range_rejected(tmp_path):
+    with pytest.raises(ValueError, match="不合法"):
+        load_config(write_config(tmp_path, {"edgein": {"threads": 0}}))
+    with pytest.raises(ValueError, match="不合法"):
+        load_config(write_config(tmp_path, {"edgein": {"port": 70000}}))
+    with pytest.raises(ValueError, match="不合法"):
+        load_config(write_config(tmp_path, {"edgein": {"startup_timeout": 0}}))
+
+
+def test_duplex_configs_share_runtime_and_differ_only_by_gate():
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    route4 = load_config(configs / "e2e-duplex.zh.yaml")
+    route3 = load_config(configs / "e2e-duplex-gated.zh.yaml")
+    assert route4.general.route == "e2e-duplex"
+    assert route3.general.route == "e2e-duplex-gated"
+    assert route4.general.profile == route3.general.profile == "chat"
+    assert route4.edgein.model_dump() == route3.edgein.model_dump()
+    assert route4.endpoint.vad is None and route3.endpoint.vad == "silero"
+    assert route3.guard.tail == 0.3

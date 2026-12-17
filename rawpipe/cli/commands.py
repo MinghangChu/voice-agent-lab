@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from ..audio.format import read_wav_16k_mono, write_wav
+from ..audio.format import SAMPLE_RATE, read_wav_16k_mono, write_wav
 from ..audio.sim import SimMic
 from ..audio.sinks import FileSink
 from ..companion.extract import MemoryExtractor
@@ -18,7 +18,7 @@ from ..companion.persona import PersonaCatalog, PersonaError
 from ..companion.service import CompanionBackend
 from ..companion.store import MemoryStore, MemoryStoreError
 from ..core import model_dirs
-from ..core.config import EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
+from ..core.config import DUPLEX_ROUTES, EOTPolicy, RawpipeConfig, ServerConfig, ServicesConfig, SessionConfig
 from ..core.tracing import (
     EndReason,
     SessionRecord,
@@ -30,10 +30,12 @@ from ..core.tracing import (
     write_session_record,
 )
 from ..dialog.conversation import Conversation
+from ..dialog.duplex_session import run_duplex_session
 from ..dialog.prompts import system_prompt
 from ..dialog.session import run_session
 from ..evals import asr as asr_evals
 from ..evals import companion as companion_evals
+from ..evals import duplex as duplex_evals
 from ..evals import emotion as emotion_evals
 from ..evals import kb as kb_evals
 from ..evals import session as session_evals
@@ -42,8 +44,10 @@ from ..evals.common import save_json
 from ..server import websocket as server
 from ..services.factory import (
     DEFAULT_MODELS_DIR,
+    DuplexServices,
     Services,
     build_agent,
+    build_duplex_services,
     build_embedder,
     build_emotion_model,
     build_llm,
@@ -125,6 +129,9 @@ def cmd_make_questions(args: argparse.Namespace) -> None:
 
 # ==================================================================== W2：端点检测与打断
 
+DUPLEX_REPLAY_TAIL_SEC = 30.0
+
+
 def parse_db(text: str) -> float | None:
     """'-30' -> -30.0；'off' / 'none' -> None（不放回声）。"""
     return None if text.lower() in ("off", "none") else float(text)
@@ -153,15 +160,54 @@ def config_snapshot(setup: ServicesConfig, config: SessionConfig) -> dict:
 
 def cmd_session(args: argparse.Namespace) -> None:
     """连续会话：输入一个长 WAV（里面有几句话，中间有静音），输出每一轮的日志和耗时表。"""
-    setup, services, config = session_setup(args)
+    setup = services_config(args, args.cfg)
+    config = session_config(args, args.cfg, setup.lang)
     out = out_dir(args.out, "session")
     echo_db = parse_db(args.echo_db)
-    mic = SimMic(read_wav_16k_mono(args.wav), echo_db=echo_db)
+    wav_pcm = read_wav_16k_mono(args.wav)
+    mic = SimMic(wav_pcm, echo_db=echo_db)
+    services = build_session_services(setup)
     sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True, on_play=mic.heard)
     t0 = time.perf_counter()
     started_dt = datetime.now()
     started_at = started_dt.isoformat(timespec="seconds")
     echo = "不放回声" if echo_db is None else f"{echo_db:g}dB"
+
+    if isinstance(services, DuplexServices):
+        print(f"路线={setup.route}  模型=EdgeIn-Omni-2B-INT8  回声={echo}  输出：{out}", flush=True)
+        try:
+            records = asyncio.run(run_duplex_session(mic, sink, services, config))
+        except Exception as exc:
+            write_session_record(out, SessionRecord(
+                session_id=out.name, started_at=started_at,
+                ended_at=datetime.now().isoformat(timespec="seconds"),
+                duration_sec=time.perf_counter() - t0, end_reason=EndReason.ERROR, turns=0,
+                config=config_snapshot(setup, config), system=system_info(),
+                error=f"{type(exc).__name__}: {exc}"))
+            raise
+        finally:
+            services.close()
+        writer = TraceWriter(out / "trace.jsonl")
+        for record in records:
+            writer.write(record)
+        writer.close()
+        write_wav(out / "mic.wav", mic.heard_pcm)
+        write_session_record(out, SessionRecord(
+            session_id=out.name, started_at=started_at,
+            ended_at=datetime.now().isoformat(timespec="seconds"),
+            duration_sec=time.perf_counter() - t0, end_reason=EndReason.CAPTURE_EOF,
+            turns=len(records), config=config_snapshot(setup, config), system=system_info()))
+        print()
+        for record in records:
+            line = f"第 {record.turn_id} 轮：回复 {record.text.get('reply_raw', '')!r}"
+            if record.text.get("interrupted"):
+                info = record.text.get("interrupt", {})
+                line += f"  【被打断】播出去 {info.get('played_sec', 0)}s，清掉 {info.get('dropped_sec', 0)}s"
+            print(line)
+        print(f"\n日志、回复音频、麦克风听到的音频：{out}\n")
+        print(format_session_table([r.to_dict() for r in records]))
+        return
+
     print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={echo}  "
           f"{model_labels(setup, services, config.eot_policy)}  输出：{out}", flush=True)
 
@@ -231,11 +277,8 @@ def cmd_replay(args: argparse.Namespace) -> None:
 
     输入是助手麦克风收到的声音，不放回声；和 `session` 一样按实时速度播放，延迟指标才有意义。
     """
-    setup, services, config = session_setup(args)
-    cascade = services.cascade
-    if cascade is not None and cascade.companion is not None:
-        sys.exit("replay 不写记忆；陪伴场景请用 session 或 serve")
-    prompt_source = cascade.require_prompt_source() if cascade is not None else None
+    setup = services_config(args, args.cfg)
+    config = session_config(args, args.cfg, setup.lang)
     echo_db = parse_db(args.echo_db)
     echo = "不放回声" if echo_db is None else f"{echo_db:g}dB"
     root = Path(args.out)
@@ -255,6 +298,67 @@ def cmd_replay(args: argparse.Namespace) -> None:
     duplicated = sorted({name for name in names if names.count(name) > 1})
     if duplicated:
         sys.exit(f"文件名重复，无法确定输出目录：{'、'.join(duplicated)}")
+    services = build_session_services(setup)
+
+    if isinstance(services, DuplexServices):
+        vad_label = "不用" if services.vad is None else str(setup.vad)
+        print(f"路线={setup.route}  模型=EdgeIn-Omni-2B-INT8  VAD={vad_label}  回声={echo}  "
+              f"输入 {len(wavs)} 个 WAV -> {root}", flush=True)
+        try:
+            for wav in wavs:
+                out = root / wav.stem
+                if not args.force and (out / "trace.jsonl").is_file():
+                    print(f"跳过 {wav.name}（已有轨迹）", flush=True)
+                    continue
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "trace.jsonl").unlink(missing_ok=True)
+                wav_pcm = read_wav_16k_mono(wav)
+                audio_sec = len(wav_pcm) / (2 * SAMPLE_RATE)
+                mic = SimMic(wav_pcm, total_sec=audio_sec + DUPLEX_REPLAY_TAIL_SEC, echo_db=echo_db)
+                sink = FileSink(out / "reply.wav", services.engine.sample_rate, realtime=True,
+                                on_play=mic.heard)
+
+                def stop_after_reply(kind, trace, _mic=mic):
+                    if kind in ("play_done", "no_reply"):
+                        _mic.stopped = True
+
+                t0 = time.perf_counter()
+                started_at = datetime.now().isoformat(timespec="seconds")
+                try:
+                    records = asyncio.run(run_duplex_session(
+                        mic, sink, services, config, on_event=stop_after_reply))
+                except Exception as exc:
+                    write_session_record(out, SessionRecord(
+                        session_id=out.name, started_at=started_at,
+                        ended_at=datetime.now().isoformat(timespec="seconds"),
+                        duration_sec=time.perf_counter() - t0, end_reason=EndReason.ERROR, turns=0,
+                        config=config_snapshot(setup, config), system=system_info(),
+                        error=f"{type(exc).__name__}: {exc}"))
+                    raise
+                writer = TraceWriter(out / "trace.jsonl")
+                for record in records:
+                    writer.write(record)
+                writer.close()
+                write_wav(out / "mic.wav", mic.heard_pcm)
+                write_session_record(out, SessionRecord(
+                    session_id=out.name,
+                    started_at=started_at,
+                    ended_at=datetime.now().isoformat(timespec="seconds"),
+                    duration_sec=time.perf_counter() - t0,
+                    end_reason=EndReason.CAPTURE_EOF,
+                    turns=len(records),
+                    config=config_snapshot(setup, config),
+                    system=system_info(),
+                ))
+                print(f"{wav.name}：{len(records)} 轮 -> {out}", flush=True)
+        finally:
+            services.close()
+        return
+
+    cascade = services.cascade
+    if cascade is not None and cascade.companion is not None:
+        sys.exit("replay 不写记忆；陪伴场景请用 session 或 serve")
+    prompt_source = cascade.require_prompt_source() if cascade is not None else None
     print(f"VAD={setup.vad}  min_silence={config.min_silence_sec}s  回声={echo}  "
           f"{model_labels(setup, services, config.eot_policy)}  输入 {len(wavs)} 个 WAV -> {root}", flush=True)
 
@@ -322,10 +426,22 @@ def cmd_memory(args: argparse.Namespace) -> None:
         store.close()
 
 
+
 def cmd_serve(args: argparse.Namespace) -> None:
     """浏览器实时对话：麦克风和扬声器在自己电脑上，模型在服务器上。"""
-    setup, services, config = session_setup(args)
+    setup = services_config(args, args.cfg)
+    config = session_config(args, args.cfg, setup.lang)
     host, port, out = serve_address(args, args.cfg)
+    services = build_session_services(setup)
+    if isinstance(services, DuplexServices):
+        try:
+            asyncio.run(server.serve_duplex_forever(host, port, services, config, out=out,
+                                                    config_snapshot=config_snapshot(setup, config)))
+        except KeyboardInterrupt:
+            print("\n已停止")
+        finally:
+            services.close()
+        return
     try:
         asyncio.run(server.serve_forever(host, port, services, config, out=out,
                                          config_snapshot=config_snapshot(setup, config),
@@ -400,7 +516,37 @@ def cmd_eval_endpoint(args: argparse.Namespace) -> None:
 
 
 def cmd_eval_bargein(args: argparse.Namespace) -> None:
-    _, services, config = session_setup(args)
+    setup = services_config(args, args.cfg)
+    config = session_config(args, args.cfg, setup.lang)
+    duplex = setup.route in DUPLEX_ROUTES
+    services = build_session_services(setup)
+    try:
+        if duplex:
+            out = out_dir(args.out, "bargein")
+            cases = session_evals.load_bargein_set(Path(args.set))
+            ids = [int(x) for x in args.cases.split(",")] if args.cases else [c["id"] for c in cases]
+            print(f"路线={setup.route}  回声={args.echo_db}dB  输出：{out}", flush=True)
+            results = []
+            for case in cases:
+                if case["id"] not in ids:
+                    continue
+                r = asyncio.run(duplex_evals.run_bargein_case(
+                    services, config, case, Path(args.set), out, echo_db=parse_db(args.echo_db)))
+                results.append(r)
+                print(f"  {r['id']:2d}  播出 {r['offset']}s 后插话：" + case_line(r), flush=True)
+            save_json(out / "bargein.json", results)
+            print()
+            row_fmt = "%-4s %-7s %-8s %-8s %-7s %-7s %-8s %-8s %-5s %s"
+            print(row_fmt % ("例", "播出s", "判开口", "停播", "清掉s", "字错率", "LLM停", "TTS停", "成功", "说明"))
+            for r in results:
+                print(row_fmt % case_row(r))
+            n_ok = sum(1 for r in results if r["success"])
+            print(f"\n主动打断成功 {n_ok}/{len(results)}")
+            print(f"结果：{out / 'bargein.json'}")
+            return
+    finally:
+        if duplex:
+            services.close()
     out = out_dir(args.out, "bargein")
     cases = session_evals.load_bargein_set(Path(args.set))
     ids = [int(x) for x in args.cases.split(",")] if args.cases else [c["id"] for c in cases]
@@ -428,7 +574,30 @@ def cmd_eval_bargein(args: argparse.Namespace) -> None:
 
 def cmd_eval_echo(args: argparse.Namespace) -> None:
     """对照组：只放回声、不插话。--layers 把关口的几层逐个关掉，看各层的作用。"""
+    setup = services_config(args, args.cfg)
+    if setup.route in DUPLEX_ROUTES:
+        config = session_config(args, args.cfg, setup.lang)
+        services = build_duplex_services(setup)
+        try:
+            asyncio.run(_duplex_echo_main(args, setup.route, services, config))
+        finally:
+            services.close()
+        return
     asyncio.run(_echo_main(args))
+
+
+def _echo_guard_runs(config: SessionConfig, db: float | None) -> list[tuple[str, float | None, SessionConfig]]:
+    """回声对照：关口都开，以及逐层关闭的四个对照组。"""
+    def without(**layers) -> SessionConfig:
+        return config.model_copy(update={"guard": config.guard.model_copy(update=layers)})
+
+    return [
+        ("关口都开", db, config),
+        ("关掉能量门槛", db, without(min_dbfs=None)),
+        ("关掉防抖", db, without(min_speech_sec=0.12)),
+        ("关掉尾音把关", db, without(tail_sec=0.0)),
+        ("全部关掉", db, without(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None, tail_sec=0.0)),
+    ]
 
 
 async def _echo_main(args: argparse.Namespace) -> None:
@@ -451,14 +620,7 @@ async def _echo_main(args: argparse.Namespace) -> None:
     results = []
     if args.layers:
         db = parse_db(args.echo_db)
-        def without(**layers) -> SessionConfig:
-            return config.model_copy(update={"guard": config.guard.model_copy(update=layers)})
-
-        runs = [("关口都开", db, config),
-                ("关掉能量门槛", db, without(min_dbfs=None)),
-                ("关掉防抖", db, without(min_speech_sec=0.12)),
-                ("关掉尾音把关", db, without(tail_sec=0.0)),
-                ("全部关掉", db, without(min_speech_sec=0.12, vad_threshold=None, min_dbfs=None, tail_sec=0.0))]
+        runs = _echo_guard_runs(config, db)
         print(f"回声 {args.echo_db}dB，逐层关闭。输出：{out}", flush=True)
         results += await run_all(runs, out)
     else:
@@ -469,6 +631,33 @@ async def _echo_main(args: argparse.Namespace) -> None:
     print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
     print(f"结果：{out / 'echo.json'}")
     save_json(out / "echo.json", results)
+
+
+async def _duplex_echo_main(args: argparse.Namespace, route: str, services: DuplexServices,
+                             config: SessionConfig) -> None:
+    set_dir = Path(args.set)
+    question = read_wav_16k_mono(set_dir / session_evals.load_bargein_set(set_dir)[0]["question_file"])
+    out = out_dir(args.out, "echo")
+    if args.layers:
+        db = parse_db(args.echo_db)
+        runs = _echo_guard_runs(config, db)
+        print(f"路线={route}  回声 {args.echo_db}dB，逐层关闭。输出：{out}", flush=True)
+    else:
+        dbs = [parse_db(x) for x in args.db.split(",")]
+        runs = [(f"回声 {db}dB", db, config) for db in dbs]
+        print(f"路线={route}  回声衰减从 {dbs[0]}dB 到 {dbs[-1]}dB。输出：{out}", flush=True)
+    results = []
+    for i, (label, db, run_config) in enumerate(runs):
+        r = await duplex_evals.run_echo_control(
+            services, run_config, question, out / f"echo_{i:02d}", echo_db=db)
+        r["label"] = label
+        results.append(r)
+        print(f"  {label:<16s} 回复 {r['reply_sec']:4.1f}s  "
+              f"自打断：{'是' if r['self_interrupted'] else '否'}", flush=True)
+    bad = [r for r in results if r["self_interrupted"]]
+    print(f"\n自打断 {len(bad)}/{len(results)} 次" + ("" if not bad else "：" + "、".join(r["label"] for r in bad)))
+    save_json(out / "echo.json", results)
+    print(f"结果：{out / 'echo.json'}")
 
 
 def cmd_eval_asr(args: argparse.Namespace) -> None:
@@ -560,6 +749,17 @@ def session_setup(args: argparse.Namespace) -> tuple[ServicesConfig, Services, S
     """会话类命令共用的准备步骤：合并两份参数，建好全部服务。"""
     setup = services_config(args, args.cfg)
     return setup, build_services(setup), session_config(args, args.cfg, setup.lang)
+
+
+def build_session_services(setup: ServicesConfig) -> Services | DuplexServices:
+    return build_duplex_services(setup) if setup.route in DUPLEX_ROUTES else build_services(setup)
+
+
+def prepare_session(args: argparse.Namespace) -> tuple[ServicesConfig, Services | DuplexServices, SessionConfig]:
+    """按 route 建服务：全双工路线走 build_duplex_services，其余和原来一样。"""
+    setup = services_config(args, args.cfg)
+    config = session_config(args, args.cfg, setup.lang)
+    return setup, build_session_services(setup), config
 
 
 def model_labels(setup: ServicesConfig, services: Services, policy: EOTPolicy) -> str:

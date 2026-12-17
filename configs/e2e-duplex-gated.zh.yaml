@@ -1,0 +1,32 @@
+# 路线 3：全双工端到端（EdgeIn-Omni-2B-INT8）+ VAD 输入门控（仅在播放/尾音保护窗口生效）。
+# 与 configs/e2e-duplex.zh.yaml 共用模型和运行时参数，仅多输入门控；门控不参与回合判定。
+# 用法：python -m rawpipe --config configs/e2e-duplex-gated.zh.yaml replay data/questions/q1.wav --out runs/smoke
+
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+  fake: false
+  profile: chat
+  route: e2e-duplex-gated
+
+edgein:
+  source_dir: /root/autodl-tmp/edgein-src
+  deps_dir: /root/autodl-tmp/edgein-deps
+  cuda_home: /root/autodl-tmp/cuda-12.6
+  kernel_dir: /root/autodl-tmp/edgein-kernels
+  host: 127.0.0.1
+  port: 0
+  threads: 4
+  startup_timeout: 300.0
+
+endpoint:
+  vad: silero
+  vad_threshold: 0.5
+
+guard:
+  min_speech: 0.2
+  threshold: 0.5
+  db: -35.0
+  tail: 0.3

@@ -203,3 +203,29 @@ def test_e2e_route_fake_builds_fake_omni_engine(tmp_path):
 def test_e2e_route_missing_server_files_is_reported(tmp_path):
     with pytest.raises(ServiceSetupError, match="路线 2 缺文件"):
         build_services(ServicesConfig(models_root=tmp_path, route="e2e-simplex"))
+
+
+def test_duplex_route_fake_builds_fake_duplex_services(tmp_path):
+    from rawpipe.services.edgein_engine import FakeDuplexEngine
+    from rawpipe.services.factory import build_duplex_services
+
+    route4 = build_duplex_services(ServicesConfig(
+        models_root=tmp_path, fake=True, route="e2e-duplex", vad="energy"))
+    assert isinstance(route4.engine, FakeDuplexEngine)
+    assert route4.vad is None
+
+    route3 = build_duplex_services(ServicesConfig(
+        models_root=tmp_path, fake=True, route="e2e-duplex-gated", vad="energy"))
+    assert isinstance(route3.engine, FakeDuplexEngine)
+    assert isinstance(route3.vad, EnergyVAD)
+
+
+def test_duplex_route_real_engine_reports_missing_runtime_files(tmp_path):
+    from rawpipe.services.factory import build_duplex_services
+
+    with pytest.raises(ServiceSetupError, match="缺文件"):
+        build_duplex_services(ServicesConfig(
+            models_root=tmp_path,
+            route="e2e-duplex",
+            edgein={"source_dir": str(tmp_path / "missing-src")},
+        ))

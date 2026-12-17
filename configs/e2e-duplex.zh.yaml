@@ -1,0 +1,24 @@
+# 路线 4：纯全双工端到端（EdgeIn-Omni-2B-INT8），决策链路不使用 VAD。
+# 用法：python -m rawpipe --config configs/e2e-duplex.zh.yaml replay data/questions/q1.wav --out runs/smoke
+#       python -m rawpipe --config configs/e2e-duplex.zh.yaml session data/endpoint/session.wav
+#       python -m rawpipe --config configs/e2e-duplex.zh.yaml serve
+# 字段含义和默认值见 configs/README.md 与 rawpipe/core/config.py 的 EdgeInSettings。
+
+models:
+  root: /root/autodl-tmp/voice-agent-models
+
+general:
+  lang: zh
+  fake: false
+  profile: chat
+  route: e2e-duplex
+
+edgein:
+  source_dir: /root/autodl-tmp/edgein-src
+  deps_dir: /root/autodl-tmp/edgein-deps
+  cuda_home: /root/autodl-tmp/cuda-12.6
+  kernel_dir: /root/autodl-tmp/edgein-kernels
+  host: 127.0.0.1
+  port: 0
+  threads: 4
+  startup_timeout: 300.0

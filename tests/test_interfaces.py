@@ -92,3 +92,16 @@ def test_eval_prompt_source_is_none_for_route2():
 
     services = Services(vad=FakeVAD([]), engine=FakeOmniSimplexEngine())
     assert prompt_source_for(services) is None
+
+
+def test_fake_duplex_engine_satisfies_the_protocols():
+    from rawpipe.core.config import SessionConfig
+    from rawpipe.dialog.duplex import DuplexEngine, DuplexSession
+    from rawpipe.services.edgein_engine import FakeDuplexEngine
+
+    engine = FakeDuplexEngine()
+    assert isinstance(engine, DuplexEngine)
+    assert engine.sample_rate == 24000 and engine.supports_proactive is False
+    session = engine.open_session(config=SessionConfig())
+    assert isinstance(session, DuplexSession)
+    engine.close()

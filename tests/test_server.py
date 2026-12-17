@@ -399,3 +399,40 @@ def test_route2_websocket_session_sends_audio_without_asr_message(tmp_path):
     (out,) = (tmp_path / "live").iterdir()
     trace = load_traces(out / "trace.jsonl")[0]
     assert trace["reply_raw"] == "你好。" and "asr_text" not in trace
+
+
+def open_duplex_server(tmp_path):
+    from rawpipe.services.edgein_engine import FakeDuplexEngine
+    from rawpipe.services.factory import DuplexServices
+    engine = FakeDuplexEngine(reply="你好。", reply_sec=0.2)
+    config = SessionConfig()
+    snapshot = {"session": config.model_dump(mode="json"), "services": {"fake": True, "route": "e2e-duplex"}}
+    return server.start_duplex("127.0.0.1", 0, DuplexServices(engine=engine, vad=None), config,
+                               out=tmp_path, config_snapshot=snapshot)
+
+
+def test_duplex_browser_session_streams_reply_and_writes_trace(tmp_path):
+    async def main():
+        async with open_duplex_server(tmp_path) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            async with connect(f"ws://127.0.0.1:{port}") as ws:
+                await ws.send(json.dumps({"type": "start", "sample_rate": 16000}))
+                await send_frames(ws, LOUD, 4)
+                await ws.send(json.dumps({"type": "end"}))
+                got = await read_until(ws, lambda m: m == {"type": "done"})
+                assert "audio" in got
+                assert any(isinstance(m, dict) and m.get("type") == "reply"
+                           and m.get("text") == "你好。" and m.get("interrupted") is False for m in got)
+                assert any(isinstance(m, dict) and m.get("type") == "state"
+                           and m.get("to") == "用户在说" for m in got)
+                await ws.wait_closed()
+                assert ws.close_code == 1000
+
+        (out,) = (tmp_path / "live").iterdir()
+        assert {p.name for p in out.iterdir()} == {"trace.jsonl", "reply.wav", "mic.wav", "session.json"}
+        traces = load_traces(out / "trace.jsonl")
+        assert len(traces) == 1 and traces[0]["reply_raw"] == "你好。"
+        session = json.loads((out / "session.json").read_text(encoding="utf-8"))
+        assert session["end_reason"] == "completed" and session["turns"] == 1
+
+    asyncio.run(main())

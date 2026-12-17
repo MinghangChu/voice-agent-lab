@@ -83,15 +83,15 @@ The four states are listening, user speaking, thinking and assistant speaking. W
 
 ### Routes
 
-| | Route 1, `--route cascade` | Route 2, `--route e2e-simplex` |
-|---|---|---|
-| Turn boundary | External: VAD, optionally the semantic endpoint model | Same as route 1 |
-| Understanding, reply and speech | Streaming ASR → LLM → TTS | MiniCPM-o 4.5 half-duplex end-to-end model, served by `llama-omni-server` |
-| Barge-in | Controlled by the session layer | Same as route 1 |
-| Profiles | `chat`, `support`, `companion` | `chat` |
-| Languages | Chinese, English | Chinese |
+| | Route 1, `--route cascade` | Route 2, `--route e2e-simplex` | Route 3, `--route e2e-duplex-gated` | Route 4, `--route e2e-duplex` |
+|---|---|---|---|---|
+| Turn boundary | External: VAD, optionally the semantic endpoint model | Same as route 1 | Full-duplex model decides; VAD only gates input during playback and its tail | Full-duplex model decides; no VAD in the decision path |
+| Understanding, reply and speech | Streaming ASR → LLM → TTS | MiniCPM-o 4.5 half-duplex end-to-end model, served by `llama-omni-server` | EdgeIn-Omni-2B-INT8 full-duplex end-to-end | Same as route 3 |
+| Barge-in | Controlled by the session layer | Same as route 1 | Model `playback.stop_requested`; input gate protects against echo/self-interrupt | Model `playback.stop_requested`; device AEC only |
+| Profiles | `chat`, `support`, `companion` | `chat` | `chat` | `chat` |
+| Languages | Chinese, English | Chinese | Chinese | Chinese |
 
-Both routes share one session layer (`rawpipe/dialog/session.py`); the differences are contained in the engines under `rawpipe/dialog/`.
+Routes 1 and 2 share `rawpipe/dialog/session.py`; routes 3 and 4 share `rawpipe/dialog/duplex_session.py`. Engine differences live under `rawpipe/dialog/` and `rawpipe/services/`.
 
 ### Profiles
 
@@ -223,6 +223,16 @@ python -m rawpipe --config configs/e2e-simplex.zh.yaml serve
 
 The first release supports the `chat` profile and Chinese only. How to obtain and start `llama-omni-server`, memory measurements and limits are in [docs/路线2-单工端到端接入.md](docs/路线2-单工端到端接入.md).
 
+### Routes 3 and 4: full-duplex end-to-end
+
+```bash
+python -m rawpipe --config configs/e2e-duplex.zh.yaml replay data/questions/q1.wav --out runs/duplex
+python -m rawpipe --config configs/e2e-duplex-gated.zh.yaml replay data/questions/q1.wav --out runs/duplex-gated
+python -m rawpipe --config configs/e2e-duplex.zh.yaml serve
+```
+
+Route 4 (`e2e-duplex`) streams continuous audio to EdgeIn-Omni-2B-INT8; route 3 (`e2e-duplex-gated`) adds playback-time VAD input gating only. First release supports `chat`, Chinese, audio-only. Runtime setup, weights and limits are in [docs/路线3-4-EdgeIn基线接入方案.md](docs/路线3-4-EdgeIn基线接入方案.md).
+
 ### Browser conversation
 
 The server listens on `127.0.0.1:8000` and serves a web page that captures the microphone and plays the reply. Reach it from another computer through an SSH tunnel. Setup, options and troubleshooting are in [docs/服务启动与配置.md](docs/服务启动与配置.md).
@@ -308,6 +318,8 @@ All documents are in Chinese.
 - [路线2-单工端到端接入](docs/路线2-单工端到端接入.md): route 2 in the session layer.
 - [W9-实施步骤](docs/W9-实施步骤.md), [W9-级联vs端到端对比](docs/W9-级联vs端到端对比.md): the plan and the report of a comparison between route 1 and route 2 on the same test set.
 - [全双工端到端模型调研](docs/全双工端到端模型调研.md): full-duplex end-to-end models that can run on the current 2080 Ti 11GB for routes 3 and 4.
+- [路线3-4-EdgeIn基线接入方案](docs/路线3-4-EdgeIn基线接入方案.md): integration design for the EdgeIn-Omni-2B-INT8 baseline of routes 3 and 4.
+- [Routes 3/4 full-duplex baseline evaluation](docs/路线3-4-全双工基线评测.md): W9 results for EdgeIn-Omni-2B-INT8 on routes 3 and 4.
 
 **Project and code**
 

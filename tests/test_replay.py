@@ -66,3 +66,52 @@ def test_companion_session_runs_with_fake_services(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "[记忆] disabled" in result.stdout
+
+
+def test_replay_duplex_route_fake_writes_session(tmp_path):
+    import numpy as np
+    wav = tmp_path / "call.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        loud = (np.full(8000, 3000, dtype=np.int16)).tobytes()
+        w.writeframes(loud)
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [sys.executable, "-m", "rawpipe", "--route", "e2e-duplex", "replay", str(wav),
+         "--out", str(out), "--fake", "--echo-db", "off"],
+        cwd=LAB, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    session = out / "call"
+    assert {p.name for p in session.iterdir()} == {"trace.jsonl", "session.json", "mic.wav", "reply.wav"}
+    trace = json.loads((session / "trace.jsonl").read_text(encoding="utf-8"))
+    assert trace["reply_raw"] == "你好。"
+    assert "endpoint" not in trace["events_ms"]
+    assert trace["frames_played"] == trace["frames_produced"] > 0
+    meta = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert meta["end_reason"] == "capture_eof" and meta["turns"] == 1
+    assert meta["config"]["services"]["route"] == "e2e-duplex"
+
+
+def test_replay_duplex_gated_route_fake_writes_session(tmp_path):
+    import numpy as np
+    wav = tmp_path / "call.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes((np.full(8000, 3000, dtype=np.int16)).tobytes())
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [sys.executable, "-m", "rawpipe", "--route", "e2e-duplex-gated", "replay", str(wav),
+         "--out", str(out), "--fake", "--vad", "energy", "--echo-db", "off"],
+        cwd=LAB, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    trace = json.loads((out / "call" / "trace.jsonl").read_text(encoding="utf-8"))
+    assert trace["reply_raw"] == "你好。"
+    meta = json.loads((out / "call" / "session.json").read_text(encoding="utf-8"))
+    assert meta["config"]["services"]["route"] == "e2e-duplex-gated"
+    assert meta["turns"] == 1

@@ -84,15 +84,15 @@ python -m mypy
 
 ### 路线
 
-| | 路线 1，`--route cascade` | 路线 2，`--route e2e-simplex` |
-|---|---|---|
-| 回合边界 | 外部判定：VAD，可选语义端点模型 | 与路线 1 相同 |
-| 理解、回复与语音 | 流式识别 → 大模型 → 合成 | MiniCPM-o 4.5 单工端到端模型，由 `llama-omni-server` 提供服务 |
-| 打断 | 由会话层控制 | 与路线 1 相同 |
-| 助手 | `chat`、`support`、`companion` | `chat` |
-| 语言 | 中文、英语 | 中文 |
+| | 路线 1，`--route cascade` | 路线 2，`--route e2e-simplex` | 路线 3，`--route e2e-duplex-gated` | 路线 4，`--route e2e-duplex` |
+|---|---|---|---|---|
+| 回合边界 | 外部判定：VAD，可选语义端点模型 | 与路线 1 相同 | 由全双工模型决定；VAD 只在播放及尾音窗口门控输入 | 由全双工模型决定；决策链路不用 VAD |
+| 理解、回复与语音 | 流式识别 → 大模型 → 合成 | MiniCPM-o 4.5 单工端到端模型，由 `llama-omni-server` 提供服务 | EdgeIn-Omni-2B-INT8 全双工端到端 | 与路线 3 相同 |
+| 打断 | 由会话层控制 | 与路线 1 相同 | 模型 `playback.stop_requested`；输入门控防回声/自打断 | 模型 `playback.stop_requested`；只靠设备侧 AEC |
+| 助手 | `chat`、`support`、`companion` | `chat` | `chat` | `chat` |
+| 语言 | 中文、英语 | 中文 | 中文 | 中文 |
 
-两条路线共用一个会话层（`rawpipe/dialog/session.py`），差异收在 `rawpipe/dialog/` 下的各个引擎里。
+路线 1、2 共用 `rawpipe/dialog/session.py`，路线 3、4 共用 `rawpipe/dialog/duplex_session.py`；差异收在 `rawpipe/dialog/` 与 `rawpipe/services/` 下的各个引擎里。
 
 ### 助手
 
@@ -231,6 +231,16 @@ python -m rawpipe --config configs/e2e-simplex.zh.yaml serve
 
 首期只支持 `chat` 和中文。`llama-omni-server` 的获取与启动、显存实测和限制见 [docs/路线2-单工端到端接入.md](docs/路线2-单工端到端接入.md)。
 
+### 路线 3、4：全双工端到端
+
+```bash
+python -m rawpipe --config configs/e2e-duplex.zh.yaml replay data/questions/q1.wav --out runs/duplex
+python -m rawpipe --config configs/e2e-duplex-gated.zh.yaml replay data/questions/q1.wav --out runs/duplex-gated
+python -m rawpipe --config configs/e2e-duplex.zh.yaml serve
+```
+
+路线 4（`e2e-duplex`）把连续音频直接送给 EdgeIn-Omni-2B-INT8；路线 3（`e2e-duplex-gated`）只在播放期间加 VAD 输入门控。首期只支持 `chat`、中文、audio-only。运行时、权重和限制见 [docs/路线3-4-EdgeIn基线接入方案.md](docs/路线3-4-EdgeIn基线接入方案.md)。
+
 ### 浏览器对话
 
 服务监听 `127.0.0.1:8000`，提供一个网页，负责采集麦克风和播放回复。在另一台电脑上通过 SSH 隧道访问。
@@ -314,6 +324,8 @@ runs/         每次运行的记录和回复音频，不纳入版本管理
 - [路线2-单工端到端接入](docs/路线2-单工端到端接入.md)：路线 2 接入会话层。
 - [W9-实施步骤](docs/W9-实施步骤.md)、[W9-级联vs端到端对比](docs/W9-级联vs端到端对比.md)：在同一测试集上对比路线 1 和路线 2 的计划和报告。
 - [全双工端到端模型调研](docs/全双工端到端模型调研.md)：当前 2080 Ti 11GB 下可接入的路线 3、4 全双工端到端模型。
+- [路线3-4-EdgeIn基线接入方案](docs/路线3-4-EdgeIn基线接入方案.md)：路线 3、4 采用 EdgeIn-Omni-2B-INT8 基线的接入设计。
+- [路线3-4-全双工基线评测](docs/路线3-4-全双工基线评测.md)：EdgeIn-Omni-2B-INT8 在路线 3、4 上的 W9 评测结果。
 
 **项目与代码**
 

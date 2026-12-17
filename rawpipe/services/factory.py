@@ -19,9 +19,10 @@ from ..companion.persona import PersonaCatalog, PersonaError
 from ..companion.service import Companion, CompanionBackend
 from ..companion.store import MemoryStore, MemoryStoreError
 from ..core import model_dirs
-from ..core.config import ServicesConfig
+from ..core.config import DUPLEX_ROUTES, ServicesConfig
 from ..dialog.agent import Agent
 from ..dialog.cascade import CascadeEngine
+from ..dialog.duplex import DuplexEngine
 from ..dialog.engine import TurnEngine
 from ..dialog.prompt import PromptSource, StaticPrompt
 from ..dialog.prompts import system_prompt
@@ -57,6 +58,17 @@ class Services:
     @property
     def cascade(self) -> CascadeEngine | None:
         return self.engine if isinstance(self.engine, CascadeEngine) else None
+
+
+@dataclass
+class DuplexServices:
+    """全双工路线（3/4）用到的共享服务：全双工引擎和可选的输入门控 VAD。"""
+
+    engine: DuplexEngine
+    vad: VAD | None = None
+
+    def close(self) -> None:
+        self.engine.close()
 
 
 def require_models(root: Path, *dirs: str) -> None:
@@ -313,8 +325,30 @@ def open_prompt_source(services: Services, user_id: str,
     return cascade.require_prompt_source(), None
 
 
+def build_duplex_services(config: ServicesConfig) -> DuplexServices:
+    """建路线 3/4 的服务：路线 4 不构造 VAD，路线 3 只构造门控用的 VAD。"""
+    if config.route not in DUPLEX_ROUTES:
+        raise ServiceSetupError(f"不是全双工路线：{config.route}")
+    vad = build_vad(config) if config.route == "e2e-duplex-gated" else None
+    if config.fake:
+        from .edgein_engine import FakeDuplexEngine
+        engine: DuplexEngine = FakeDuplexEngine()
+    else:
+        from .edgein_engine import EdgeInDuplexEngine, EdgeInError
+
+        edgein = EdgeInDuplexEngine(config.edgein, config.models_root)
+        try:
+            edgein.start()
+        except EdgeInError as exc:
+            raise ServiceSetupError(str(exc)) from exc
+        engine = edgein
+    return DuplexServices(engine=engine, vad=vad)
+
+
 def build_services(config: ServicesConfig) -> Services:
     """建齐一次会话要用的服务。模型只加载一次，所有会话共用。"""
+    if config.route in DUPLEX_ROUTES:
+        raise ServiceSetupError("全双工端到端路线请使用 build_duplex_services")
     if config.route == "e2e-simplex":
         if config.fake:
             from .omni_engine import FakeOmniSimplexEngine

@@ -30,7 +30,7 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `general.lang` | `--lang` | `zh` |
 | `general.fake` | `--fake` / `--no-fake` | `false` |
 | `general.profile` | `--profile` | `chat`（`support` 是带工具和知识库的售后助手；`companion` 是带人设和长期记忆的陪伴助手） |
-| `general.route` | `--route` | `cascade`（路线 1 级联）；`e2e-simplex` 是路线 2 单工端到端 + 外部端点（仅 chat/中文） |
+| `general.route` | `--route` | `cascade`（路线 1 级联）；`e2e-simplex` 路线 2 单工端到端 + 外部端点；`e2e-duplex` 路线 4 纯全双工；`e2e-duplex-gated` 路线 3 全双工 + VAD 门控（三条仅 chat/中文） |
 | `e2e.binary` | — | `null`（默认 `<models.root>/w7/build/bin/llama-omni-server`） |
 | `e2e.source_dir` | — | `null`（默认 `<models.root>/w7/src/llama.cpp-omni`） |
 | `e2e.model_dir` | — | `null`（默认 `<models.root>/w7/models`） |
@@ -43,6 +43,15 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `e2e.host` / `e2e.port` | — | `127.0.0.1` / `0`（自动挑空闲端口） |
 | `e2e.startup_timeout` / `e2e.tts_timeout` | — | `180` / `120` 秒 |
 | `e2e.extra_args` | — | `[]`（传给 llama-omni-server 的额外参数） |
+| `edgein.source_dir` | — | `/root/autodl-tmp/edgein-src`（EdgeIn 源码目录） |
+| `edgein.deps_dir` | — | `/root/autodl-tmp/edgein-deps`（隔离依赖目录） |
+| `edgein.bundle_dir` | — | `null`（默认 `<models.root>/edgein-omni-2b-int8-ms`） |
+| `edgein.cuda_home` | — | `/root/autodl-tmp/cuda-12.6`（nvcc/头文件工具链） |
+| `edgein.kernel_dir` | — | `/root/autodl-tmp/edgein-kernels`（自定义内核缓存） |
+| `edgein.python` | — | `null`（默认当前 rawpipe 解释器） |
+| `edgein.host` / `edgein.port` | — | `127.0.0.1` / `0`（自动挑空闲端口） |
+| `edgein.threads` | — | `4`（1–16） |
+| `edgein.startup_timeout` | — | `300` 秒 |
 | `llm.backend` | `--llm-backend` | `local`（`vllm` 走独立环境的管道，需要 `llm.python` 或 `RAWPIPE_VLLM_PYTHON`） |
 | `llm.model_dir` | `--llm-model-dir` | `null`（默认 `llm-qwen3-4b-instruct-2507`；量化模型只能配合 vllm） |
 | `llm.python` | —（环境变量 `RAWPIPE_VLLM_PYTHON`） | `null` |
@@ -128,5 +137,7 @@ python -m rawpipe --config configs/voxturn.zh.yaml eval-endpoint --eot-threshold
 | `companion.yaml` | 陪伴助手：人设、SQLite 记忆库、历史窗口、文本/语音情绪模型 |
 | `companion.demo.yaml` | 陪伴演示：vLLM AWQ + 语义端点 + 主动开场 + 附和 + 二次识别 + 语音情绪 |
 | `e2e-simplex.zh.yaml` | 路线 2：单工端到端 + VoxTurn（降显存配置，11GB 卡与端点模型同卡） |
+| `e2e-duplex.zh.yaml` | 路线 4：纯全双工端到端（EdgeIn-Omni-2B-INT8），不加载 VAD |
+| `e2e-duplex-gated.zh.yaml` | 路线 3：全双工端到端 + VAD 输入门控；仅比路线 4 多 `endpoint`/`guard` 门控配置 |
 | `compare-cascade.w9.yaml` | W9 对比：路线 1 级联（chat、vLLM AWQ、GPU TTS、VoxTurn、二次识别） |
 | `compare-e2e.w9.yaml` | W9 对比：路线 2 端到端；与上一份共用端点/guard/EOT，`entity_hold` 两侧关闭 |

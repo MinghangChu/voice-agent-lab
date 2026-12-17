@@ -100,6 +100,8 @@ class TurnText(TypedDict, total=False):
 
     aborted: bool
     asr_text: str
+    audio_end_ms: int | None
+    audio_start_ms: int | None
     backchannel: int
     browser_rtt_ms: float
     asr_1pass: str
@@ -113,6 +115,7 @@ class TurnText(TypedDict, total=False):
     interrupted: bool
     merged_prefix: str
     n_user_chars: int
+    no_reply: bool
     note: str
     partial_first: str
     partial_last: str
@@ -120,6 +123,13 @@ class TurnText(TypedDict, total=False):
     prompt: str
     prompt_context: dict[str, Any]
     reply_raw: str
+    response_reason: str | None
+    response_status: str | None
+    sample_end: int | None
+    sample_start: int | None
+    played_samples: int | None
+    emitted_samples: int | None
+    stop_reason: str | None
     sentences: list[str]
     state_log: list[list[Any]]
     retrieved: list[dict[str, Any]]
@@ -144,9 +154,9 @@ class TurnTrace:
         self._waits: dict[str, list[float]] = {}  # 队列名 -> 每个元素的排队秒数
         self._busy: dict[str, float] = {}       # 阶段名 -> 累计处理秒数
 
-    def mark(self, name: TraceEvent) -> None:
-        """记一个事件。第一次出现时记时间，之后只加次数。"""
-        t = now()
+    def mark(self, name: TraceEvent, at: float | None = None) -> None:
+        """记一个事件。第一次出现时记时间，之后只加次数；at 用于补记已经发生的时刻。"""
+        t = now() if at is None else at
         if name not in self.events:
             self.events[name] = t
         self.counts[name] = self.counts.get(name, 0) + 1

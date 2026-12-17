@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from . import model_dirs
 
+DUPLEX_ROUTES = ("e2e-duplex", "e2e-duplex-gated")
+
 
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -199,6 +201,32 @@ class E2ESettings(_Model):
         return os.path.expandvars(os.path.expanduser(value))
 
 
+class EdgeInSettings(_Model):
+    """路线 3/4（全双工端到端）的 EdgeIn-Omni-2B-INT8 运行时配置。
+
+    路径是当前隔离环境的默认位置；bundle_dir 不写时按 models_root/edgein-omni-2b-int8-ms 取。
+    python 不写时用启动 rawpipe 的解释器。
+    """
+
+    source_dir: str = "/root/autodl-tmp/edgein-src"
+    deps_dir: str = "/root/autodl-tmp/edgein-deps"
+    bundle_dir: str | None = None
+    cuda_home: str = "/root/autodl-tmp/cuda-12.6"
+    kernel_dir: str = "/root/autodl-tmp/edgein-kernels"
+    python: str | None = None
+    host: str = "127.0.0.1"
+    port: int = Field(default=0, ge=0, le=65535)
+    threads: int = Field(default=4, ge=1, le=16)
+    startup_timeout: float = Field(default=300.0, gt=0.0)
+
+    @field_validator("source_dir", "deps_dir", "bundle_dir", "cuda_home", "kernel_dir", "python")
+    @classmethod
+    def _expand(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return os.path.expandvars(os.path.expanduser(value))
+
+
 class ServicesConfig(_Model):
     """构造一次会话的各项服务要用到的参数。
 
@@ -233,8 +261,10 @@ class ServicesConfig(_Model):
     eot_device       语义端点模型的推理设备
     eot_model_dir    VoxTurn 权重目录，相对模型根目录，也可以写绝对路径
     eot_backbone_dir VoxTurn 的骨干模型目录，相对模型根目录
-    route            路线：cascade 是级联链路（路线 1）；e2e-simplex 是单工端到端 + 外部端点（路线 2）
+    route            路线：cascade 是级联链路（路线 1）；e2e-simplex 是单工端到端 + 外部端点（路线 2）；
+                     e2e-duplex 是纯全双工端到端（路线 4）；e2e-duplex-gated 是全双工端到端 + VAD 门控（路线 3）
     e2e              路线 2 的 llama-omni-server 配置
+    edgein           路线 3/4 的 EdgeIn-Omni-2B-INT8 运行时配置
     """
 
     models_root: Path
@@ -264,8 +294,9 @@ class ServicesConfig(_Model):
     eot_device: Literal["cuda", "cpu"] = "cuda"
     eot_model_dir: str = "voxturn"
     eot_backbone_dir: str = "qwen3-asr-0.6b-hf"
-    route: Literal["cascade", "e2e-simplex"] = "cascade"
+    route: Literal["cascade", "e2e-simplex", "e2e-duplex", "e2e-duplex-gated"] = "cascade"
     e2e: E2ESettings = Field(default_factory=E2ESettings)
+    edgein: EdgeInSettings = Field(default_factory=EdgeInSettings)
 
     @field_validator("eot_model_dir", "eot_backbone_dir")
     @classmethod
@@ -274,11 +305,14 @@ class ServicesConfig(_Model):
 
     @model_validator(mode="after")
     def _route_constraints(self) -> "ServicesConfig":
-        if self.route == "e2e-simplex":
+        if self.route in ("e2e-simplex", "e2e-duplex", "e2e-duplex-gated"):
+            label = "路线 2（e2e-simplex）" if self.route == "e2e-simplex" else "路线 3/4（全双工端到端）"
             if self.profile != "chat":
-                raise ValueError("路线 2（e2e-simplex）只支持 --profile chat")
+                raise ValueError(f"{label}只支持 --profile chat")
             if self.lang != "zh":
-                raise ValueError("路线 2（e2e-simplex）目前只支持中文")
+                raise ValueError(f"{label}目前只支持中文")
+        if self.route in ("e2e-duplex", "e2e-duplex-gated") and self.eot_model != "none":
+            raise ValueError("全双工端到端路线不使用外部端点模型（eot.model / --eot-model 须为 none）")
         return self
 
 
@@ -303,8 +337,10 @@ class ModelsConfig(_Section):
 class GeneralConfig(_Section):
     lang: Literal["zh", "en"] | None = Field(default=None, description="等价于 --lang")
     fake: bool | None = Field(default=None, description="等价于 --fake：用假服务，不加载模型")
-    route: Literal["cascade", "e2e-simplex"] | None = Field(
-        default=None, description="等价于 --route：cascade 级联链路，e2e-simplex 单工端到端 + 外部端点")
+    route: Literal["cascade", "e2e-simplex", "e2e-duplex", "e2e-duplex-gated"] | None = Field(
+        default=None,
+        description="等价于 --route：cascade 级联链路，e2e-simplex 单工端到端 + 外部端点，"
+                    "e2e-duplex 纯全双工端到端，e2e-duplex-gated 全双工端到端 + VAD 门控")
     profile: Literal["chat", "support", "companion"] | None = Field(
         default=None,
         description="等价于 --profile：chat 是通用聊天助手，support 是带工具和知识库的售后助手，"
@@ -326,6 +362,24 @@ class E2EConfig(_Section):
     startup_timeout: float | None = Field(default=None, gt=0.0, description="启动健康检查超时（秒）")
     tts_timeout: float | None = Field(default=None, gt=0.0, description="等待一段 TTS 音频的超时（秒）")
     extra_args: list[str] | None = Field(default=None, description="额外传给 llama-omni-server 的参数")
+
+
+class EdgeInConfig(_Section):
+    source_dir: str | None = Field(default=None, description="EdgeIn 源码目录")
+    deps_dir: str | None = Field(default=None, description="EdgeIn 隔离依赖目录")
+    bundle_dir: str | None = Field(default=None, description="EdgeIn 权重目录；默认 <models.root>/edgein-omni-2b-int8-ms")
+    cuda_home: str | None = Field(default=None, description="CUDA 工具链目录（nvcc/头文件）")
+    kernel_dir: str | None = Field(default=None, description="EdgeIn 自定义内核缓存目录")
+    python: str | None = Field(default=None, description="启动 EdgeIn 子进程的 Python；默认当前解释器")
+    host: str | None = Field(default=None, description="服务监听地址")
+    port: int | None = Field(default=None, ge=0, le=65535, description="服务端口；0 表示自动挑空闲端口")
+    threads: int | None = Field(default=None, ge=1, le=16, description="CPU 线程数")
+    startup_timeout: float | None = Field(default=None, gt=0.0, description="启动就绪超时（秒）")
+
+    @field_validator("source_dir", "deps_dir", "bundle_dir", "cuda_home", "kernel_dir", "python")
+    @classmethod
+    def _expand(cls, value: str | None) -> str | None:
+        return _expand_path(value)
 
 
 class ServerConfig(_Section):
@@ -468,6 +522,7 @@ class RawpipeConfig(_Section):
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     e2e: E2EConfig = Field(default_factory=E2EConfig)
+    edgein: EdgeInConfig = Field(default_factory=EdgeInConfig)
     general: GeneralConfig = Field(default_factory=GeneralConfig)
     endpoint: EndpointConfig = Field(default_factory=EndpointConfig)
     eot: EOTConfig = Field(default_factory=EOTConfig)
@@ -508,6 +563,8 @@ class RawpipeConfig(_Section):
             overrides["companion"] = companion
         if e2e := self.e2e.model_dump(exclude_unset=True):
             overrides["e2e"] = e2e
+        if edgein := self.edgein.model_dump(exclude_unset=True):
+            overrides["edgein"] = edgein
         for section, names in (
             (self.general, {"lang": "lang", "fake": "fake", "profile": "profile", "route": "route"}),
             (self.llm, {"backend": "llm_backend", "model_dir": "llm_model_dir", "python": "vllm_python",
